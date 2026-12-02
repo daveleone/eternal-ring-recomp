@@ -1,38 +1,97 @@
 //! Instruction tests built from hand-assembled words, so CI needs no game data.
 
-use r5900::{Class, Insn, disassemble};
+use r5900::{Cond, Flow, Insn, disassemble};
 
-#[test]
-fn jr_ra_is_return() {
-    assert_eq!(Insn(0x03E0_0008).class(), Class::Return);
+const PC: u32 = 0x0010_0000;
+
+fn flow(word: u32) -> Flow {
+    Insn(word).flow(PC)
 }
 
 #[test]
-fn jal_target() {
-    // jal 0x00100040 at 0x00100000
-    let i = Insn(0x0C04_0010);
-    assert_eq!(i.class(), Class::Call);
-    assert_eq!(i.jump_target(0x0010_0000), 0x0010_0040);
-    assert!(i.has_delay_slot());
+fn plain_instructions_continue() {
+    assert_eq!(flow(0), Flow::Next); // nop
+    assert_eq!(flow(0x27BD_FFF0), Flow::Next); // addiu sp, sp, -16
+    assert!(!Flow::Next.has_delay_slot());
 }
 
 #[test]
-fn beql_is_likely() {
-    // beql zero, zero, +4
-    assert_eq!(Insn(0x5000_0001).class(), Class::Branch { likely: true });
+fn jr_and_jalr() {
+    assert_eq!(flow(0x03E0_0008), Flow::JumpRegister { rs: 31, link: None }); // jr ra
+    assert_eq!(flow(0x0320_F809), Flow::JumpRegister { rs: 25, link: Some(31) }); // jalr t9
+    assert!(flow(0x03E0_0008).is_unconditional_exit());
+    assert!(!flow(0x0320_F809).is_unconditional_exit());
 }
 
 #[test]
-fn branch_target_negative() {
-    // bne v0, zero, -1 (branch to self)
-    let i = Insn(0x1440_FFFF);
-    assert_eq!(i.branch_target(0x0010_0100), 0x0010_0100);
+fn j_and_jal_targets() {
+    // jal 0x00100040
+    assert_eq!(flow(0x0C04_0010), Flow::Jump { target: 0x0010_0040, link: true });
+    // j 0x00100040
+    assert_eq!(flow(0x0804_0010), Flow::Jump { target: 0x0010_0040, link: false });
+    assert!(flow(0x0C04_0010).has_delay_slot());
 }
 
 #[test]
-fn disasm_basics() {
-    assert_eq!(disassemble(Insn(0), 0), "nop");
-    assert_eq!(disassemble(Insn(0x27BD_FFF0), 0), "addiu sp, sp, -16");
-    assert_eq!(disassemble(Insn(0x3C02_0035), 0), "lui v0, 0x35");
-    assert_eq!(disassemble(Insn(0x7FBF_0000), 0), "sq ra, 0(sp)");
+fn branch_targets_are_relative_to_the_delay_slot() {
+    // bne v0, zero, -1: branches to itself
+    let Flow::Branch { target, .. } = flow(0x1440_FFFF) else { panic!() };
+    assert_eq!(target, PC);
+    // beq zero, zero, +3
+    let Flow::Branch { target, .. } = flow(0x1000_0003) else { panic!() };
+    assert_eq!(target, PC + 4 + 12);
+}
+
+#[test]
+fn branch_conditions() {
+    let cond = |w| match flow(w) {
+        Flow::Branch { cond, .. } => cond,
+        f => panic!("not a branch: {f:?}"),
+    };
+    assert_eq!(cond(0x1109_0001), Cond::Eq(8, 9)); // beq t0, t1
+    assert_eq!(cond(0x1509_0001), Cond::Ne(8, 9)); // bne t0, t1
+    assert_eq!(cond(0x1900_0001), Cond::Lez(8)); // blez t0
+    assert_eq!(cond(0x1D00_0001), Cond::Gtz(8)); // bgtz t0
+    assert_eq!(cond(0x0500_0001), Cond::Ltz(8)); // bltz t0
+    assert_eq!(cond(0x0501_0001), Cond::Gez(8)); // bgez t0
+    assert_eq!(cond(0x4501_0001), Cond::Cop { cop: 1, set: true }); // bc1t
+    assert_eq!(cond(0x4500_0001), Cond::Cop { cop: 1, set: false }); // bc1f
+}
+
+#[test]
+fn likely_and_link_bits() {
+    let bits = |w| match flow(w) {
+        Flow::Branch { likely, link, .. } => (likely, link),
+        f => panic!("not a branch: {f:?}"),
+    };
+    assert_eq!(bits(0x1109_0001), (false, false)); // beq
+    assert_eq!(bits(0x5109_0001), (true, false)); // beql
+    assert_eq!(bits(0x0502_0001), (true, false)); // bltzl
+    assert_eq!(bits(0x0511_0001), (false, true)); // bgezal
+    assert_eq!(bits(0x0513_0001), (true, true)); // bgezall
+    assert_eq!(bits(0x4503_0001), (true, false)); // bc1tl
+}
+
+#[test]
+fn unconditional_branch_idiom() {
+    let b = flow(0x1000_0003); // beq zero, zero == b
+    assert!(b.is_unconditional_exit());
+    let bal = flow(0x0411_0003); // bgezal zero == bal: returns, so not an exit
+    assert!(!bal.is_unconditional_exit());
+}
+
+#[test]
+fn disassembly() {
+    let d = |w| disassemble(Insn(w), PC);
+    assert_eq!(d(0), "nop");
+    assert_eq!(d(0x27BD_FFF0), "addiu sp, sp, -16");
+    assert_eq!(d(0x3C02_0035), "lui v0, 0x35");
+    assert_eq!(d(0x7FBF_0000), "sq ra, 0(sp)");
+    assert_eq!(d(0x03E0_0008), "jr ra");
+    assert_eq!(d(0x0320_F809), "jalr t9");
+    assert_eq!(d(0x0C04_0010), "jal 0x00100040");
+    assert_eq!(d(0x1000_0003), "b 0x00100010");
+    assert_eq!(d(0x5109_0001), "beql t0, t1, 0x00100008");
+    assert_eq!(d(0x0513_0001), "bgezall t0, 0x00100008");
+    assert_eq!(d(0x4503_0001), "bc1tl 0x00100008");
 }

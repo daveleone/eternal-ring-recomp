@@ -1,8 +1,9 @@
 //! Finding functions in the code.
 //!
-//! First pass (what is here now): every JAL target, the entry point and the
-//! config's manual list each start a function; a function ends where the next
-//! one starts. That is crude but matches how the PS2's GCC lays out code.
+//! First pass (what is here now): every call target (`JAL`, `BGEZAL`, ...),
+//! the entry point and the config's manual list each start a function; a
+//! function ends where the next one starts. That is crude but matches how the
+//! PS2's GCC lays out code.
 //!
 //! Still to do: functions only reached through pointers (scan data for
 //! addresses inside .text that land on plausible prologues), jump tables
@@ -10,7 +11,7 @@
 
 use crate::config::Config;
 use anyhow::{Result, ensure};
-use r5900::{Class, Insn};
+use r5900::{Flow, Insn};
 use std::collections::BTreeMap;
 
 pub struct Code<'a> {
@@ -33,9 +34,17 @@ impl<'a> Code<'a> {
         (self.start..self.end).contains(&addr)
     }
 
+    /// Panics outside the text range; see [`Code::get`].
     pub fn insn(&self, addr: u32) -> Insn {
+        self.get(addr).unwrap_or_else(|| panic!("0x{addr:08X} is outside the code"))
+    }
+
+    pub fn get(&self, addr: u32) -> Option<Insn> {
+        if !self.contains(addr) || !addr.is_multiple_of(4) {
+            return None;
+        }
         let o = (addr - self.base) as usize;
-        Insn(u32::from_le_bytes(self.bytes[o..o + 4].try_into().unwrap()))
+        Some(Insn(u32::from_le_bytes(self.bytes[o..o + 4].try_into().ok()?)))
     }
 
     pub fn addrs(&self) -> impl Iterator<Item = u32> + '_ {
@@ -54,12 +63,12 @@ pub fn find_functions(code: &Code, entry: u32, config: &Config) -> Vec<Function>
     let mut starts: BTreeMap<u32, Option<String>> = BTreeMap::new();
     starts.insert(entry, Some("entry".into()));
     for addr in code.addrs() {
-        let insn = code.insn(addr);
-        if insn.op() == 0x03 && insn.class() == Class::Call {
-            let target = insn.jump_target(addr);
-            if code.contains(target) {
-                starts.entry(target).or_insert(None);
-            }
+        let target = match code.insn(addr).flow(addr) {
+            Flow::Jump { target, link: true } | Flow::Branch { target, link: true, .. } => target,
+            _ => continue,
+        };
+        if code.contains(target) {
+            starts.entry(target).or_insert(None);
         }
     }
     let mut fixed_ends = BTreeMap::new();

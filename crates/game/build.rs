@@ -35,7 +35,8 @@ fn main() {
         .files(&files)
         .std("c11")
         .opt_level(2)
-        .flag_if_supported("-Wno-unused-label")
+        // Functions that only `jr ra` never touch ctx.
+        .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-fno-strict-aliasing")
         .compile("gamecode");
 

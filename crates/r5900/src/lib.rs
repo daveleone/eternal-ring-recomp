@@ -9,9 +9,11 @@
 
 mod decode;
 mod disasm;
+mod flow;
 
-pub use decode::{Class, Insn};
+pub use decode::Insn;
 pub use disasm::disassemble;
+pub use flow::{Cond, Flow};
 
 /// MIPS register names, indexed by register number.
 pub const GPR_NAMES: [&str; 32] = [

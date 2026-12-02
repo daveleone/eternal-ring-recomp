@@ -1,6 +1,6 @@
 # Progress
 
-## Step 0: setup ← current
+## Step 0: setup
 - [x] Repository skeleton, crates, C headers, CI
 - [x] ISO reader + `cargo xtask extract` with hash check
 - [x] ELF reader incl. VU overlay sections
@@ -10,8 +10,9 @@
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
 - [ ] Confirm `ERDATA.BIN` table units, write an unpacker
 
-## Step 1: recompiler (weeks 2–8)
-- [ ] Branches and delay slots (incl. branch-likely)
+## Step 1: recompiler (weeks 2–8) ← current
+- [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
+  (53.1% of instructions translated; tests compile and run the generated C)
 - [ ] Full integer + 64-bit ops, loads/stores incl. unaligned (lwl/lwr/ldl/ldr)
 - [ ] MMI (128-bit), FPU with PS2 clamping, VU0 macro ops
 - [ ] Jump tables, function-pointer discovery

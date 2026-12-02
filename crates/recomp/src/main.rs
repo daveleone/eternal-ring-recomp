@@ -2,11 +2,8 @@
 //!
 //! Usage: recomp <config.toml> <game executable> <output dir>
 
-mod analysis;
-mod codegen;
-mod config;
-
 use anyhow::{Context, Result, bail, ensure};
+use recomp::{analysis, codegen, config};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
@@ -32,12 +29,16 @@ fn main() -> Result<()> {
     let functions = analysis::find_functions(&code, elf.entry, &config);
     eprintln!("recomp: {} functions found", functions.len());
 
-    let stats = codegen::emit(&code, &functions, &config, &PathBuf::from(out_dir))?;
+    let options = codegen::Options {
+        functions_per_file: config.recomp.functions_per_file,
+        hooks: config.hook.iter().map(|h| (h.address, h.runtime.clone())).collect(),
+    };
+    let stats = codegen::emit(&code, &functions, &options, &PathBuf::from(out_dir))?;
     eprintln!(
         "recomp: {} instructions translated, {} left as rt_unimplemented ({:.1}% done)",
         stats.translated,
         stats.unimplemented,
-        100.0 * stats.translated as f64 / (stats.translated + stats.unimplemented).max(1) as f64
+        stats.percent_translated()
     );
     Ok(())
 }
