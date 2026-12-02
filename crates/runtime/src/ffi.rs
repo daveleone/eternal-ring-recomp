@@ -53,8 +53,7 @@ pub unsafe extern "C" fn rt_syscall(ctx: *mut Ctx) {
     rt.kernel.syscall(unsafe { &mut *ctx }, &mut rt.mem);
 }
 
-/// JR/JALR to an address only known at run time (function pointers, jump
-/// tables the recompiler could not resolve).
+/// Jumps and calls the recompiler could not resolve. `ctx.pc` is the jump's address.
 ///
 /// # Safety
 /// Called only from generated code with a valid context.
@@ -62,8 +61,9 @@ pub unsafe extern "C" fn rt_syscall(ctx: *mut Ctx) {
 pub unsafe extern "C" fn rt_call_indirect(ctx: *mut Ctx, addr: u32) {
     let func = unsafe { rt(ctx) }.lookup(addr).unwrap_or_else(|| {
         fatal(format_args!(
-            "indirect call to 0x{addr:08X} from 0x{:08X}: no translated function there.\n\
-             Add it to config/slus_200.15.toml under [[recomp.function]].",
+            "jump from 0x{:08X} to 0x{addr:08X}: no translated function starts there.\n\
+             If it is a function, add it to config/slus_200.15.toml under [[recomp.function]];\n\
+             if it is a switch statement, under [[recomp.jump_table]].",
             unsafe { (*ctx).pc }
         ))
     });
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn rt_call_indirect(ctx: *mut Ctx, addr: u32) {
 /// # Safety
 /// Called only from generated code with a valid context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_unimplemented(_ctx: *mut Ctx, pc: u32, word: u32) {
+pub unsafe extern "C" fn rt_unimplemented(_ctx: *mut Ctx, pc: u32, word: u32) -> ! {
     fatal(format_args!(
         "unimplemented instruction 0x{word:08X} at 0x{pc:08X}: {}",
         r5900::disassemble(r5900::Insn(word), pc)

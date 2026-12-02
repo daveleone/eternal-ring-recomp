@@ -17,8 +17,8 @@ void rt_write16(Ctx *ctx, uint32_t addr, uint16_t v);
 void rt_write32(Ctx *ctx, uint32_t addr, uint32_t v);
 void rt_write64(Ctx *ctx, uint32_t addr, uint64_t v);
 void rt_syscall(Ctx *ctx);
-void rt_call_indirect(Ctx *ctx, uint32_t addr);
-void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word);
+void rt_call_indirect(Ctx *ctx, uint32_t addr); /* ctx->pc = address of the jump */
+_Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word);
 
 /* ---- Function table exported by generated/table.c ---- */
 typedef struct FuncEntry {
@@ -33,6 +33,8 @@ extern const size_t recomp_func_count;
 #define GPR32(ctx, r) ((uint32_t)(ctx)->gpr[(r)].lo)
 /* 32-bit results are sign-extended to 64 bits, as on MIPS. */
 #define SET_GPR32(ctx, r, v) ((ctx)->gpr[(r)].lo = (uint64_t)(int64_t)(int32_t)(uint32_t)(v))
+
+#define FCR31_C (1u << 23) /* FPU condition flag, tested by BC1T/BC1F */
 
 /* ---- Memory ----
  * Fast path: plain physical RAM below 32 MB is accessed directly.
