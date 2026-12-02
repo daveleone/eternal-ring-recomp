@@ -1,11 +1,28 @@
 //! Instruction tests built from hand-assembled words, so CI needs no game data.
 
-use r5900::{Cond, Flow, Insn, disassemble};
+use r5900::{Cond, Flow, Insn, Opcode, disassemble};
 
 const PC: u32 = 0x0010_0000;
 
 fn flow(word: u32) -> Flow {
     Insn(word).flow(PC)
+}
+
+#[test]
+fn opcodes() {
+    let op = |w| Insn(w).opcode();
+    assert_eq!(op(0x0085_102B), Opcode::Sltu);
+    assert_eq!(op(0x0004_103C), Opcode::Dsll32);
+    assert_eq!(op(0x0401_0001), Opcode::Bgez);
+    assert_eq!(op(0x7FBF_0000), Opcode::Sq);
+    assert_eq!(op(0x8888_0003), Opcode::Lwl);
+    assert_eq!(op(0x4100_0001), Opcode::Bc0f);
+    assert_eq!(op(0x4503_0001), Opcode::Bc1tl);
+    assert_eq!(op(0x4600_0000), Opcode::Cop1);
+    assert_eq!(op(0x7000_0000), Opcode::Mmi);
+    assert_eq!(op(0x0000_0001), Opcode::Unknown);
+    assert_eq!(op(0x4504_0001), Opcode::Unknown);
+    assert_eq!(op(0xEC00_0000), Opcode::Unknown);
 }
 
 #[test]
@@ -94,4 +111,12 @@ fn disassembly() {
     assert_eq!(d(0x5109_0001), "beql t0, t1, 0x00100008");
     assert_eq!(d(0x0513_0001), "bgezall t0, 0x00100008");
     assert_eq!(d(0x4503_0001), "bc1tl 0x00100008");
+    assert_eq!(d(0x0085_102B), "sltu v0, a0, a1");
+    assert_eq!(d(0x0004_103C), "dsll32 v0, a0, 0");
+    assert_eq!(d(0x0085_1018), "mult v0, a0, a1");
+    assert_eq!(d(0x0085_0018), "mult a0, a1");
+    assert_eq!(d(0x0080_1025), "move v0, a0");
+    assert_eq!(d(0x0080_1021), "addu v0, a0, zero");
+    assert_eq!(d(0x8888_0003), "lwl t0, 3(a0)");
+    assert_eq!(d(0x4600_0000), ".word 0x46000000");
 }

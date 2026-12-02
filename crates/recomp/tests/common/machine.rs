@@ -6,6 +6,7 @@
 use super::asm::{BASE, at};
 use recomp::analysis::{Code, Function};
 use recomp::codegen::{self, Options};
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,19 +22,51 @@ pub struct Built {
 
 #[derive(Default, Clone)]
 pub struct State {
-    regs: Vec<(u32, u64)>,
+    regs: Vec<(u32, u64, u64)>,
+    memory: Vec<(u32, u64)>,
     fcr31: u32,
 }
 
 impl State {
-    pub fn reg(mut self, reg: u32, value: u64) -> Self {
-        self.regs.push((reg, value));
+    pub fn reg(self, reg: u32, value: u64) -> Self {
+        self.reg128(reg, value, 0)
+    }
+
+    pub fn reg128(mut self, reg: u32, lo: u64, hi: u64) -> Self {
+        self.regs.push((reg, lo, hi));
+        self
+    }
+
+    /// Stores a little-endian doubleword in RAM before the program runs.
+    pub fn mem64(mut self, addr: u32, value: u64) -> Self {
+        self.memory.push((addr, value));
         self
     }
 
     pub fn fcr31(mut self, value: u32) -> Self {
         self.fcr31 = value;
         self
+    }
+}
+
+/// The GPRs after a run. Indexing gives the lower 64 bits.
+pub struct Regs {
+    lo: [u64; 32],
+    hi: [u64; 32],
+}
+
+impl Regs {
+    /// Upper 64 bits of a 128-bit register.
+    pub fn hi(&self, reg: u32) -> u64 {
+        self.hi[reg as usize]
+    }
+}
+
+impl Index<u32> for Regs {
+    type Output = u64;
+
+    fn index(&self, reg: u32) -> &u64 {
+        &self.lo[reg as usize]
     }
 }
 
@@ -75,16 +108,25 @@ impl Program {
 }
 
 impl Built {
-    /// Runs from the first instruction and returns the 32 GPRs (lower 64 bits).
-    pub fn run(&self, state: &State) -> [u64; 32] {
+    /// Runs from the first instruction.
+    pub fn run(&self, state: &State) -> Regs {
         let mut cmd = Command::new(&self.exe);
         cmd.arg(format!("{BASE:x}")).arg(format!("{:x}", state.fcr31));
-        cmd.args(state.regs.iter().map(|(reg, value)| format!("{reg}={value:x}")));
+        cmd.args(state.regs.iter().map(|(reg, lo, hi)| format!("{reg}={lo:x}:{hi:x}")));
+        cmd.args(state.memory.iter().map(|(addr, value)| format!("@{addr:x}={value:x}")));
         let output = cmd.output().expect("running test program");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "test program failed ({}):\n{stdout}\n{}", output.status, self.code());
-        let regs: Vec<u64> = stdout.lines().map(|l| u64::from_str_radix(l.trim(), 16).unwrap()).collect();
-        regs.try_into().expect("harness prints 32 registers")
+
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 32, "harness prints 32 registers:\n{stdout}");
+        let mut regs = Regs { lo: [0; 32], hi: [0; 32] };
+        for (n, line) in lines.iter().enumerate() {
+            let (hi, lo) = line.trim().split_once(' ').expect("upper and lower half");
+            regs.hi[n] = u64::from_str_radix(hi, 16).unwrap();
+            regs.lo[n] = u64::from_str_radix(lo, 16).unwrap();
+        }
+        regs
     }
 
     pub fn code(&self) -> String {
@@ -124,7 +166,8 @@ fn clang() -> PathBuf {
     if cfg!(windows) && llvm.exists() { llvm } else { "clang".into() }
 }
 
-/// Usage: program <entry> <fcr31> [reg=value]..., all hex. Prints the 32 GPRs.
+/// Usage: program <entry> <fcr31> [reg=lo:hi | @addr=doubleword]..., numbers in
+/// hex except `reg`. Prints the 32 GPRs, upper half first.
 const HARNESS: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,6 +188,9 @@ DEFINE_ACCESS(8)
 DEFINE_ACCESS(16)
 DEFINE_ACCESS(32)
 DEFINE_ACCESS(64)
+
+void rt_read128(Ctx *ctx, uint32_t addr, U128 *out) { memcpy(out, ctx->ram + phys(addr), sizeof *out); }
+void rt_write128(Ctx *ctx, uint32_t addr, const U128 *v) { memcpy(ctx->ram + phys(addr), v, sizeof *v); }
 
 /* Lets tests check that ctx->pc is set before the call. */
 void rt_syscall(Ctx *ctx) { GPR64(ctx, 2) = ctx->pc; }
@@ -173,14 +219,24 @@ int main(int argc, char **argv) {
     uint32_t entry = (uint32_t)strtoul(argv[1], NULL, 16);
     ctx.fcr31 = (uint32_t)strtoul(argv[2], NULL, 16);
     for (int i = 3; i < argc; i++) {
-        char *eq;
-        unsigned long reg = strtoul(argv[i], &eq, 10);
-        if (*eq != '=' || reg > 31) return 2;
-        ctx.gpr[reg].lo = strtoull(eq + 1, NULL, 16);
+        char *end;
+        if (argv[i][0] == '@') {
+            uint32_t addr = (uint32_t)strtoul(argv[i] + 1, &end, 16);
+            if (*end != '=' || addr > PS2_RAM_SIZE - 8) return 2;
+            uint64_t value = strtoull(end + 1, NULL, 16);
+            memcpy(ctx.ram + addr, &value, sizeof value);
+            continue;
+        }
+        unsigned long reg = strtoul(argv[i], &end, 10);
+        if (*end != '=' || reg > 31) return 2;
+        ctx.gpr[reg].lo = strtoull(end + 1, &end, 16);
+        if (*end != ':') return 2;
+        ctx.gpr[reg].hi = strtoull(end + 1, NULL, 16);
     }
     ctx.pc = entry;
     rt_call_indirect(&ctx, entry);
-    for (int r = 0; r < 32; r++) printf("%016llx\n", (unsigned long long)ctx.gpr[r].lo);
+    for (int r = 0; r < 32; r++)
+        printf("%016llx %016llx\n", (unsigned long long)ctx.gpr[r].hi, (unsigned long long)ctx.gpr[r].lo);
     return 0;
 }
 "#;

@@ -4,6 +4,7 @@
 //! `ctx->ram` directly. These handle everything else (kernel segments,
 //! scratchpad, hardware registers), plus syscalls and indirect calls.
 
+use crate::ctx::U128;
 use crate::{Ctx, Runtime};
 
 /// # Safety
@@ -42,6 +43,22 @@ write_fn!(rt_write8, u8, write8);
 write_fn!(rt_write16, u16, write16);
 write_fn!(rt_write32, u32, write32);
 write_fn!(rt_write64, u64, write64);
+
+/// # Safety
+/// Called only from generated code with a valid context and `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_read128(ctx: *mut Ctx, addr: u32, out: *mut U128) {
+    let v = unsafe { rt(ctx) }.mem.read128(addr);
+    unsafe { *out = U128 { lo: v as u64, hi: (v >> 64) as u64 } };
+}
+
+/// # Safety
+/// Called only from generated code with a valid context and `value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_write128(ctx: *mut Ctx, addr: u32, value: *const U128) {
+    let U128 { lo, hi } = unsafe { *value };
+    unsafe { rt(ctx) }.mem.write128(addr, (u128::from(hi) << 64) | u128::from(lo));
+}
 
 /// SYSCALL instruction. The PS2 kernel takes the call number in $v1.
 ///
