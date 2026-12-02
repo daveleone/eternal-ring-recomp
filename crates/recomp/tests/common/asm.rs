@@ -18,6 +18,18 @@ pub const S0: u32 = 16;
 pub const T9: u32 = 25;
 pub const RA: u32 = 31;
 
+pub const F0: u32 = 0;
+pub const F1: u32 = 1;
+pub const F2: u32 = 2;
+pub const F3: u32 = 3;
+pub const F4: u32 = 4;
+pub const F5: u32 = 5;
+pub const F6: u32 = 6;
+pub const F7: u32 = 7;
+pub const F8: u32 = 8;
+pub const F9: u32 = 9;
+pub const F10: u32 = 10;
+
 pub const BASE: u32 = 0x0010_0000;
 
 pub fn at(index: usize) -> u32 {
@@ -143,9 +155,84 @@ memory!(
     sdl = 0x2C,
     sdr = 0x2D,
     swr = 0x2E,
+    lwc1 = 0x31,
     ld = 0x37,
+    swc1 = 0x39,
     sd = 0x3F,
 );
+
+fn cop1(fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
+    (0x11 << 26) | (fmt << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+}
+
+/// `name(fd, fs, ft)`
+macro_rules! fpu_three_registers {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(fd: u32, fs: u32, ft: u32) -> u32 {
+            cop1(0x10, ft, fs, fd, $funct)
+        })*
+    };
+}
+fpu_three_registers!(
+    add_s = 0x00,
+    sub_s = 0x01,
+    mul_s = 0x02,
+    div_s = 0x03,
+    rsqrt_s = 0x16,
+    madd_s = 0x1C,
+    msub_s = 0x1D,
+    max_s = 0x28,
+    min_s = 0x29,
+);
+
+/// `name(fs, ft)`: accumulator forms and comparisons.
+macro_rules! fpu_two_sources {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(fs: u32, ft: u32) -> u32 {
+            cop1(0x10, ft, fs, 0, $funct)
+        })*
+    };
+}
+fpu_two_sources!(
+    adda_s = 0x18,
+    suba_s = 0x19,
+    mula_s = 0x1A,
+    madda_s = 0x1E,
+    msuba_s = 0x1F,
+    c_f_s = 0x30,
+    c_eq_s = 0x32,
+    c_lt_s = 0x34,
+    c_le_s = 0x36,
+);
+
+/// `name(fd, fs)`
+macro_rules! fpu_one_source {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(fd: u32, fs: u32) -> u32 {
+            cop1(0x10, 0, fs, fd, $funct)
+        })*
+    };
+}
+fpu_one_source!(abs_s = 0x05, mov_s = 0x06, neg_s = 0x07, cvt_w_s = 0x24);
+
+pub fn sqrt_s(fd: u32, ft: u32) -> u32 {
+    cop1(0x10, ft, 0, fd, 0x04)
+}
+pub fn cvt_s_w(fd: u32, fs: u32) -> u32 {
+    cop1(0x14, 0, fs, fd, 0x20)
+}
+pub fn mfc1(rt: u32, fs: u32) -> u32 {
+    cop1(0x00, rt, fs, 0, 0)
+}
+pub fn cfc1(rt: u32, fs: u32) -> u32 {
+    cop1(0x02, rt, fs, 0, 0)
+}
+pub fn mtc1(rt: u32, fs: u32) -> u32 {
+    cop1(0x04, rt, fs, 0, 0)
+}
+pub fn ctc1(rt: u32, fs: u32) -> u32 {
+    cop1(0x06, rt, fs, 0, 0)
+}
 
 pub fn nop() -> u32 {
     0

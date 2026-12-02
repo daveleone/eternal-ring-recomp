@@ -2,6 +2,7 @@
  * include this header. Runtime functions (rt_*) are implemented in Rust in
  * crates/runtime/src/ffi.rs. */
 #pragma once
+#include <math.h>
 #include <string.h>
 #include "ps2ctx.h"
 
@@ -36,8 +37,6 @@ extern const size_t recomp_func_count;
 #define SEXT32(v) ((uint64_t)(int64_t)(int32_t)(uint32_t)(v))
 /* 32-bit results are sign-extended to 64 bits, as on MIPS. */
 #define SET_GPR32(ctx, r, v) ((ctx)->gpr[(r)].lo = SEXT32(v))
-
-#define FCR31_C (1u << 23) /* FPU condition flag, tested by BC1T/BC1F */
 
 /* ---- Memory ----
  * Fast path: plain physical RAM below 32 MB is accessed directly.
@@ -170,14 +169,195 @@ static inline void ps2_sdr(Ctx *ctx, uint32_t addr, uint64_t rt) {
 }
 
 /* ---- FPU ----
- * The PS2 FPU has no infinities or NaNs: results that would overflow clamp to
- * +/-FLT_MAX. Used by the generated FPU code once it exists. */
-static inline float ps2_clamp(float f) {
+ * The PS2 FPU is not IEEE 754. Operands with a zero exponent (denormals) read
+ * as zero and those with a maximum exponent (infinity, NaN) as +/-FLT_MAX;
+ * results are flushed and clamped the same way. Semantics follow the PCSX2
+ * interpreter. Arithmetic rounds to nearest here, while the hardware rounds
+ * toward zero, so the last bit can differ. */
+#define FCR31_C  (1u << 23) /* condition, tested by BC1T/BC1F */
+#define FCR31_I  (1u << 17) /* invalid operation */
+#define FCR31_D  (1u << 16) /* division by zero */
+#define FCR31_O  (1u << 15) /* overflow */
+#define FCR31_U  (1u << 14) /* underflow */
+#define FCR31_SI (1u << 6)  /* sticky I, D, O, U */
+#define FCR31_SD (1u << 5)
+#define FCR31_SO (1u << 4)
+#define FCR31_SU (1u << 3)
+#define FPU_FCR0 0x2E30u    /* implementation and revision, read by CFC1 */
+
+#define FPU_SIGN 0x80000000u
+#define FPU_EXPONENT 0x7F800000u
+#define FPU_MAX 0x7F7FFFFFu
+
+static inline uint32_t ps2_f2u(float f) {
     uint32_t u;
-    memcpy(&u, &f, 4);
-    if ((u & 0x7F800000u) == 0x7F800000u) {
-        u = (u & 0x80000000u) | 0x7F7FFFFFu;
-        memcpy(&f, &u, 4);
-    }
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+static inline float ps2_u2f(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof f);
     return f;
+}
+
+static inline float ps2_fpu_operand(float f) {
+    uint32_t u = ps2_f2u(f);
+    switch (u & FPU_EXPONENT) {
+    case 0:
+        return ps2_u2f(u & FPU_SIGN);
+    case FPU_EXPONENT:
+        return ps2_u2f((u & FPU_SIGN) | FPU_MAX);
+    default:
+        return f;
+    }
+}
+
+/* With `flags`, overflow and underflow set O/SO and U/SU, and clear O and U
+ * when they do not happen. */
+static inline float ps2_fpu_result(Ctx *ctx, float f, int flags) {
+    uint32_t u = ps2_f2u(f);
+    if ((u & ~FPU_SIGN) == FPU_EXPONENT) {
+        if (flags) ctx->fcr31 |= FCR31_O | FCR31_SO;
+        return ps2_u2f((u & FPU_SIGN) | FPU_MAX);
+    }
+    if (flags) ctx->fcr31 &= ~FCR31_O;
+    if ((u & FPU_EXPONENT) == 0 && (u & ~(FPU_SIGN | FPU_EXPONENT)) != 0) {
+        if (flags) ctx->fcr31 |= FCR31_U | FCR31_SU;
+        return ps2_u2f(u & FPU_SIGN);
+    }
+    if (flags) ctx->fcr31 &= ~FCR31_U;
+    return f;
+}
+
+static inline float ps2_add_s(Ctx *ctx, float a, float b) {
+    return ps2_fpu_result(ctx, ps2_fpu_operand(a) + ps2_fpu_operand(b), 1);
+}
+
+static inline float ps2_sub_s(Ctx *ctx, float a, float b) {
+    return ps2_fpu_result(ctx, ps2_fpu_operand(a) - ps2_fpu_operand(b), 1);
+}
+
+static inline float ps2_mul_s(Ctx *ctx, float a, float b) {
+    return ps2_fpu_result(ctx, ps2_fpu_operand(a) * ps2_fpu_operand(b), 1);
+}
+
+/* Separate statements keep the compiler from fusing the multiply and add. */
+static inline float ps2_madd_s(Ctx *ctx, float a, float b) {
+    float product = ps2_fpu_operand(ps2_fpu_operand(a) * ps2_fpu_operand(b));
+    return ps2_fpu_result(ctx, ps2_fpu_operand(ctx->acc) + product, 1);
+}
+
+static inline float ps2_msub_s(Ctx *ctx, float a, float b) {
+    float product = ps2_fpu_operand(ps2_fpu_operand(a) * ps2_fpu_operand(b));
+    return ps2_fpu_result(ctx, ps2_fpu_operand(ctx->acc) - product, 1);
+}
+
+/* Unlike MADD.S/MSUB.S, the accumulating forms do not convert ACC or the product. */
+static inline float ps2_madda_s(Ctx *ctx, float a, float b) {
+    float product = ps2_fpu_operand(a) * ps2_fpu_operand(b);
+    return ps2_fpu_result(ctx, ctx->acc + product, 1);
+}
+
+static inline float ps2_msuba_s(Ctx *ctx, float a, float b) {
+    float product = ps2_fpu_operand(a) * ps2_fpu_operand(b);
+    return ps2_fpu_result(ctx, ctx->acc - product, 1);
+}
+
+/* A zero or denormal divisor gives +/-FLT_MAX and sets D, or I for 0/0. */
+static inline float ps2_div_s(Ctx *ctx, float a, float b) {
+    uint32_t n = ps2_f2u(a), d = ps2_f2u(b);
+    if ((d & FPU_EXPONENT) == 0) {
+        ctx->fcr31 |= (n & FPU_EXPONENT) == 0 ? FCR31_I | FCR31_SI : FCR31_D | FCR31_SD;
+        return ps2_u2f(((n ^ d) & FPU_SIGN) | FPU_MAX);
+    }
+    return ps2_fpu_result(ctx, ps2_fpu_operand(a) / ps2_fpu_operand(b), 0);
+}
+
+/* A negative operand sets I and uses its magnitude. */
+static inline float ps2_sqrt_s(Ctx *ctx, float f) {
+    uint32_t u = ps2_f2u(f);
+    ctx->fcr31 &= ~(FCR31_I | FCR31_D);
+    if (u & FPU_SIGN) ctx->fcr31 |= FCR31_I | FCR31_SI;
+    if ((u & FPU_EXPONENT) == 0) return 0.0f;
+    return sqrtf(fabsf(ps2_fpu_operand(f)));
+}
+
+/* fs / sqrt(ft). A zero divisor gives FLT_MAX with the sign of fs. */
+static inline float ps2_rsqrt_s(Ctx *ctx, float a, float b) {
+    uint32_t n = ps2_f2u(a), d = ps2_f2u(b);
+    ctx->fcr31 &= ~(FCR31_I | FCR31_D);
+    if (d & FPU_SIGN) ctx->fcr31 |= FCR31_I | FCR31_SI;
+    if ((d & FPU_EXPONENT) == 0) {
+        ctx->fcr31 |= (n & FPU_EXPONENT) == 0 ? FCR31_I | FCR31_SI : FCR31_D | FCR31_SD;
+        return ps2_u2f((n & FPU_SIGN) | FPU_MAX);
+    }
+    float root = sqrtf(fabsf(ps2_fpu_operand(b)));
+    return ps2_fpu_result(ctx, ps2_fpu_operand(a) / root, 0);
+}
+
+static inline float ps2_abs_s(Ctx *ctx, float f) {
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    return ps2_u2f(ps2_f2u(f) & ~FPU_SIGN);
+}
+
+static inline float ps2_neg_s(Ctx *ctx, float f) {
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    return ps2_u2f(ps2_f2u(f) ^ FPU_SIGN);
+}
+
+/* MAX.S/MIN.S compare the bit patterns as integers, reversed when both are
+ * negative, so every pattern is ordered and +0 > -0. */
+static inline float ps2_max_s(Ctx *ctx, float a, float b) {
+    int32_t x = (int32_t)ps2_f2u(a), y = (int32_t)ps2_f2u(b);
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    int both_negative = x < 0 && y < 0;
+    return ps2_u2f((uint32_t)((x > y) != both_negative ? x : y));
+}
+
+static inline float ps2_min_s(Ctx *ctx, float a, float b) {
+    int32_t x = (int32_t)ps2_f2u(a), y = (int32_t)ps2_f2u(b);
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    int both_negative = x < 0 && y < 0;
+    return ps2_u2f((uint32_t)((x < y) != both_negative ? x : y));
+}
+
+static inline void ps2_fpu_condition(Ctx *ctx, int condition) {
+    if (condition)
+        ctx->fcr31 |= FCR31_C;
+    else
+        ctx->fcr31 &= ~FCR31_C;
+}
+
+static inline void ps2_c_eq_s(Ctx *ctx, float a, float b) {
+    ps2_fpu_condition(ctx, ps2_fpu_operand(a) == ps2_fpu_operand(b));
+}
+
+static inline void ps2_c_lt_s(Ctx *ctx, float a, float b) {
+    ps2_fpu_condition(ctx, ps2_fpu_operand(a) < ps2_fpu_operand(b));
+}
+
+static inline void ps2_c_le_s(Ctx *ctx, float a, float b) {
+    ps2_fpu_condition(ctx, ps2_fpu_operand(a) <= ps2_fpu_operand(b));
+}
+
+/* The source register holds the bits of a 32-bit integer. */
+static inline float ps2_cvt_s_w(float f) {
+    return (float)(int32_t)ps2_f2u(f);
+}
+
+/* Truncates; magnitudes of 2^31 and above, infinities and NaNs saturate. */
+static inline float ps2_cvt_w_s(float f) {
+    uint32_t u = ps2_f2u(f);
+    int32_t w;
+    if ((u & FPU_EXPONENT) <= 0x4E800000u)
+        w = (int32_t)f;
+    else
+        w = (u & FPU_SIGN) ? INT32_MIN : INT32_MAX;
+    return ps2_u2f((uint32_t)w);
+}
+
+/* CFC1 of FCR31 keeps only the flags; bits 24 and 0 always read as set. */
+static inline uint32_t ps2_read_fcr31(const Ctx *ctx) {
+    return (ctx->fcr31 & 0x0083C078u) | 0x01000001u;
 }

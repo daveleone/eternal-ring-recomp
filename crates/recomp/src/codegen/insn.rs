@@ -4,6 +4,7 @@ use r5900::{Insn, Opcode};
 pub(super) fn translate(insn: Insn) -> Option<String> {
     use Opcode::*;
     let (rs, rt, rd, sa) = (insn.rs(), insn.rt(), insn.rd(), insn.sa());
+    let (fs, ft, fd) = (insn.fs(), insn.ft(), insn.fd());
     let (imm, simm) = (insn.imm(), insn.simm());
     let addr = address(rs, simm);
 
@@ -85,6 +86,40 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         Sdr => format!("ps2_sdr(ctx, {addr}, {});", dword(rt)),
         Sq => format!("MEM_WRITE128(ctx, ({addr}) & ~15u, ctx->gpr[{rt}]);"),
 
+        Lwc1 => format!("{} = ps2_u2f(MEM_READ32(ctx, {addr}));", fpr(ft)),
+        Swc1 => format!("MEM_WRITE32(ctx, {addr}, ps2_f2u({}));", fpr(ft)),
+        Mfc1 => set32(rt, format!("ps2_f2u({})", fpr(fs))),
+        Mtc1 => format!("{} = ps2_u2f({});", fpr(fs), word(rt)),
+        Cfc1 if fs >= 16 => set32(rt, "ps2_read_fcr31(ctx)".into()),
+        Cfc1 => set32(rt, "FPU_FCR0".into()),
+        Ctc1 if fs == 31 => format!("ctx->fcr31 = {};", word(rt)),
+        Ctc1 => ";".into(),
+
+        AddS => fpu(&fpr(fd), "ps2_add_s", &[fs, ft]),
+        SubS => fpu(&fpr(fd), "ps2_sub_s", &[fs, ft]),
+        MulS => fpu(&fpr(fd), "ps2_mul_s", &[fs, ft]),
+        DivS => fpu(&fpr(fd), "ps2_div_s", &[fs, ft]),
+        MaddS => fpu(&fpr(fd), "ps2_madd_s", &[fs, ft]),
+        MsubS => fpu(&fpr(fd), "ps2_msub_s", &[fs, ft]),
+        AddaS => fpu(ACC, "ps2_add_s", &[fs, ft]),
+        SubaS => fpu(ACC, "ps2_sub_s", &[fs, ft]),
+        MulaS => fpu(ACC, "ps2_mul_s", &[fs, ft]),
+        MaddaS => fpu(ACC, "ps2_madda_s", &[fs, ft]),
+        MsubaS => fpu(ACC, "ps2_msuba_s", &[fs, ft]),
+        SqrtS => fpu(&fpr(fd), "ps2_sqrt_s", &[ft]),
+        RsqrtS => fpu(&fpr(fd), "ps2_rsqrt_s", &[fs, ft]),
+        AbsS => fpu(&fpr(fd), "ps2_abs_s", &[fs]),
+        NegS => fpu(&fpr(fd), "ps2_neg_s", &[fs]),
+        MaxS => fpu(&fpr(fd), "ps2_max_s", &[fs, ft]),
+        MinS => fpu(&fpr(fd), "ps2_min_s", &[fs, ft]),
+        MovS => format!("{} = {};", fpr(fd), fpr(fs)),
+        CvtSW => format!("{} = ps2_cvt_s_w({});", fpr(fd), fpr(fs)),
+        CvtWS => format!("{} = ps2_cvt_w_s({});", fpr(fd), fpr(fs)),
+        CfS => "ctx->fcr31 &= ~FCR31_C;".into(),
+        CEqS => format!("ps2_c_eq_s(ctx, {}, {});", fpr(fs), fpr(ft)),
+        CLtS => format!("ps2_c_lt_s(ctx, {}, {});", fpr(fs), fpr(ft)),
+        CLeS => format!("ps2_c_le_s(ctx, {}, {});", fpr(fs), fpr(ft)),
+
         _ => return None,
     };
     Some(stmt)
@@ -97,6 +132,18 @@ fn multiply(helper: &str, rd: usize, rs: usize, rt: usize) -> String {
         0 => call,
         _ => format!("{call} {}", set64(rd, "ctx->lo.lo".into())),
     }
+}
+
+const ACC: &str = "ctx->acc";
+
+/// `dest = helper(ctx, $f...);`
+fn fpu(dest: &str, helper: &str, sources: &[usize]) -> String {
+    let args: Vec<String> = sources.iter().map(|&reg| fpr(reg)).collect();
+    format!("{dest} = {helper}(ctx, {});", args.join(", "))
+}
+
+fn fpr(reg: usize) -> String {
+    format!("ctx->fpr[{reg}]")
 }
 
 fn word(reg: usize) -> String {

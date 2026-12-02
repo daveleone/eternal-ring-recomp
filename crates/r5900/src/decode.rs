@@ -35,6 +35,19 @@ impl Insn {
     pub fn simm(self) -> i32 {
         self.0 as u16 as i16 as i32
     }
+    /// FPU register fields of COP1 instructions.
+    #[inline]
+    pub fn ft(self) -> usize {
+        self.rt()
+    }
+    #[inline]
+    pub fn fs(self) -> usize {
+        self.rd()
+    }
+    #[inline]
+    pub fn fd(self) -> usize {
+        self.sa() as usize
+    }
     #[inline]
     pub fn target(self) -> u32 {
         self.0 & 0x03FF_FFFF

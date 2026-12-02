@@ -18,7 +18,11 @@ fn opcodes() {
     assert_eq!(op(0x8888_0003), Opcode::Lwl);
     assert_eq!(op(0x4100_0001), Opcode::Bc0f);
     assert_eq!(op(0x4503_0001), Opcode::Bc1tl);
-    assert_eq!(op(0x4600_0000), Opcode::Cop1);
+    assert_eq!(op(0x4602_0800), Opcode::AddS);
+    assert_eq!(op(0x4680_0820), Opcode::CvtSW);
+    assert_eq!(op(0x4442_F800), Opcode::Cfc1);
+    assert_eq!(op(0x4620_0000), Opcode::Unknown);
+    assert_eq!(op(0x4A00_0000), Opcode::Cop2);
     assert_eq!(op(0x7000_0000), Opcode::Mmi);
     assert_eq!(op(0x0000_0001), Opcode::Unknown);
     assert_eq!(op(0x4504_0001), Opcode::Unknown);
@@ -118,5 +122,12 @@ fn disassembly() {
     assert_eq!(d(0x0080_1025), "move v0, a0");
     assert_eq!(d(0x0080_1021), "addu v0, a0, zero");
     assert_eq!(d(0x8888_0003), "lwl t0, 3(a0)");
-    assert_eq!(d(0x4600_0000), ".word 0x46000000");
+    assert_eq!(d(0x4602_0800), "add.s $f0, $f1, $f2");
+    assert_eq!(d(0x4604_00C4), "sqrt.s $f3, $f4");
+    assert_eq!(d(0x4602_081E), "madda.s $f1, $f2");
+    assert_eq!(d(0x4602_0834), "c.lt.s $f1, $f2");
+    assert_eq!(d(0x4680_0820), "cvt.s.w $f0, $f1");
+    assert_eq!(d(0x4402_6000), "mfc1 v0, $f12");
+    assert_eq!(d(0x4442_F800), "cfc1 v0, $31");
+    assert_eq!(d(0x4A00_0000), ".word 0x4A000000");
 }

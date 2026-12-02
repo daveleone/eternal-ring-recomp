@@ -48,8 +48,15 @@ opcodes! {
     Sb => "sb", Sh => "sh", Swl => "swl", Sw => "sw", Sdl => "sdl", Sdr => "sdr", Swr => "swr",
     Cache => "cache", Lwc1 => "lwc1", Pref => "pref", Lqc2 => "lqc2", Ld => "ld",
     Swc1 => "swc1", Sqc2 => "sqc2", Sd => "sd",
+    // COP1 (FPU)
+    Mfc1 => "mfc1", Cfc1 => "cfc1", Mtc1 => "mtc1", Ctc1 => "ctc1",
+    AddS => "add.s", SubS => "sub.s", MulS => "mul.s", DivS => "div.s", SqrtS => "sqrt.s", AbsS => "abs.s",
+    MovS => "mov.s", NegS => "neg.s", RsqrtS => "rsqrt.s", AddaS => "adda.s", SubaS => "suba.s",
+    MulaS => "mula.s", MaddS => "madd.s", MsubS => "msub.s", MaddaS => "madda.s", MsubaS => "msuba.s",
+    CvtWS => "cvt.w.s", MaxS => "max.s", MinS => "min.s",
+    CfS => "c.f.s", CEqS => "c.eq.s", CLtS => "c.lt.s", CLeS => "c.le.s", CvtSW => "cvt.s.w",
     // Not decoded further yet
-    Cop0 => "cop0", Cop1 => "cop1", Cop2 => "cop2", Mmi => "mmi",
+    Cop0 => "cop0", Cop2 => "cop2", Mmi => "mmi",
     Unknown => "unknown",
 }
 
@@ -73,7 +80,7 @@ impl Insn {
             0x0D => Ori,
             0x0E => Xori,
             0x0F => Lui,
-            op @ 0x10..=0x12 => coprocessor(op - 0x10, self.rs(), self.rt()),
+            op @ 0x10..=0x12 => coprocessor(op - 0x10, self),
             0x14 => Beql,
             0x15 => Bnel,
             0x16 => Blezl,
@@ -195,13 +202,49 @@ fn regimm(rt: usize) -> Opcode {
     }
 }
 
-fn coprocessor(cop: u32, rs: usize, rt: usize) -> Opcode {
+fn coprocessor(cop: u32, insn: Insn) -> Opcode {
     use Opcode::*;
     const BRANCHES: [[Opcode; 4]; 3] =
         [[Bc0f, Bc0t, Bc0fl, Bc0tl], [Bc1f, Bc1t, Bc1fl, Bc1tl], [Bc2f, Bc2t, Bc2fl, Bc2tl]];
-    match (rs, rt) {
-        (0x08, 0..=3) => BRANCHES[cop as usize][rt],
-        (0x08, _) => Unknown,
-        _ => [Cop0, Cop1, Cop2][cop as usize],
+    match (cop, insn.rs()) {
+        (_, 0x08) => BRANCHES[cop as usize].get(insn.rt()).copied().unwrap_or(Unknown),
+        (0, _) => Cop0,
+        (1, fmt) => fpu(fmt, insn.funct()),
+        _ => Cop2,
+    }
+}
+
+fn fpu(fmt: usize, funct: u32) -> Opcode {
+    use Opcode::*;
+    match (fmt, funct) {
+        (0x00, _) => Mfc1,
+        (0x02, _) => Cfc1,
+        (0x04, _) => Mtc1,
+        (0x06, _) => Ctc1,
+        (0x10, 0x00) => AddS,
+        (0x10, 0x01) => SubS,
+        (0x10, 0x02) => MulS,
+        (0x10, 0x03) => DivS,
+        (0x10, 0x04) => SqrtS,
+        (0x10, 0x05) => AbsS,
+        (0x10, 0x06) => MovS,
+        (0x10, 0x07) => NegS,
+        (0x10, 0x16) => RsqrtS,
+        (0x10, 0x18) => AddaS,
+        (0x10, 0x19) => SubaS,
+        (0x10, 0x1A) => MulaS,
+        (0x10, 0x1C) => MaddS,
+        (0x10, 0x1D) => MsubS,
+        (0x10, 0x1E) => MaddaS,
+        (0x10, 0x1F) => MsubaS,
+        (0x10, 0x24) => CvtWS,
+        (0x10, 0x28) => MaxS,
+        (0x10, 0x29) => MinS,
+        (0x10, 0x30) => CfS,
+        (0x10, 0x32) => CEqS,
+        (0x10, 0x34) => CLtS,
+        (0x10, 0x36) => CLeS,
+        (0x14, 0x20) => CvtSW,
+        _ => Unknown,
     }
 }
