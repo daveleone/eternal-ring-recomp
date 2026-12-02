@@ -13,7 +13,9 @@
 ## Step 1: recompiler (weeks 2–8) ← current
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
   (53.1% of instructions translated; tests compile and run the generated C)
-- [ ] Full integer + 64-bit ops, loads/stores incl. unaligned (lwl/lwr/ldl/ldr)
+- [x] Full integer + 64-bit ops, HI/LO, mult/div, loads/stores incl. `lq`/`sq` and
+  unaligned (81.7% translated; startup runs until `ei` (COP0) at 0x0010008C;
+  93% of what is left is FPU: COP1 arithmetic and `lwc1`/`swc1`)
 - [ ] MMI (128-bit), FPU with PS2 clamping, VU0 macro ops
 - [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls

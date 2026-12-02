@@ -95,6 +95,9 @@ impl Memory {
     pub fn read64(&self, a: u32) -> u64 {
         u64::from_le_bytes(self.bytes(a))
     }
+    pub fn read128(&self, a: u32) -> u128 {
+        u128::from_le_bytes(self.bytes(a))
+    }
     pub fn write8(&mut self, a: u32, v: u8) {
         self.store(a, v.to_le_bytes())
     }
@@ -105,6 +108,9 @@ impl Memory {
         self.store(a, v.to_le_bytes())
     }
     pub fn write64(&mut self, a: u32, v: u64) {
+        self.store(a, v.to_le_bytes())
+    }
+    pub fn write128(&mut self, a: u32, v: u128) {
         self.store(a, v.to_le_bytes())
     }
 }
@@ -127,6 +133,15 @@ mod tests {
         m.write32(0x7000_0010, 7);
         assert_eq!(m.read32(0x0000_0010), 0);
         assert_eq!(m.read32(0x7000_0010), 7);
+    }
+
+    #[test]
+    fn quadwords_are_little_endian() {
+        let mut m = Memory::new();
+        m.write128(0x7000_0020, 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100);
+        assert_eq!(m.read64(0x7000_0020), 0x0706_0504_0302_0100);
+        assert_eq!(m.read64(0x7000_0028), 0x0F0E_0D0C_0B0A_0908);
+        assert_eq!(m.read128(0x7000_0020) >> 64, 0x0F0E_0D0C_0B0A_0908);
     }
 
     #[test]

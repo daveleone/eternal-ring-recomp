@@ -1,4 +1,4 @@
-use crate::Insn;
+use crate::{Insn, Opcode};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flow {
@@ -65,41 +65,34 @@ impl Flow {
 
 impl Insn {
     pub fn flow(self, pc: u32) -> Flow {
+        use Opcode::*;
         let branch = |cond, likely, link| Flow::Branch { cond, target: self.branch_target(pc), likely, link };
         let (rs, rt) = (self.rs(), self.rt());
-        match self.op() {
-            0x00 => match self.funct() {
-                0x08 => Flow::JumpRegister { rs, link: None },
-                0x09 => Flow::JumpRegister { rs, link: Some(self.rd()) },
-                0x0C => Flow::Syscall,
-                0x0D => Flow::Break,
-                _ => Flow::Next,
-            },
-            // REGIMM
-            0x01 => match rt {
-                0x00 => branch(Cond::Ltz(rs), false, false),
-                0x01 => branch(Cond::Gez(rs), false, false),
-                0x02 => branch(Cond::Ltz(rs), true, false),
-                0x03 => branch(Cond::Gez(rs), true, false),
-                0x10 => branch(Cond::Ltz(rs), false, true),
-                0x11 => branch(Cond::Gez(rs), false, true),
-                0x12 => branch(Cond::Ltz(rs), true, true),
-                0x13 => branch(Cond::Gez(rs), true, true),
-                _ => Flow::Next,
-            },
-            0x02 => Flow::Jump { target: self.jump_target(pc), link: false },
-            0x03 => Flow::Jump { target: self.jump_target(pc), link: true },
-            0x04 => branch(Cond::Eq(rs, rt), false, false),
-            0x05 => branch(Cond::Ne(rs, rt), false, false),
-            0x06 => branch(Cond::Lez(rs), false, false),
-            0x07 => branch(Cond::Gtz(rs), false, false),
-            0x14 => branch(Cond::Eq(rs, rt), true, false),
-            0x15 => branch(Cond::Ne(rs, rt), true, false),
-            0x16 => branch(Cond::Lez(rs), true, false),
-            0x17 => branch(Cond::Gtz(rs), true, false),
-            // BCxF, BCxT, BCxFL, BCxTL
-            op @ 0x10..=0x12 if rs == 0x08 => {
-                let cop = (op - 0x10) as u8;
+        match self.opcode() {
+            Jr => Flow::JumpRegister { rs, link: None },
+            Jalr => Flow::JumpRegister { rs, link: Some(self.rd()) },
+            Syscall => Flow::Syscall,
+            Break => Flow::Break,
+            J => Flow::Jump { target: self.jump_target(pc), link: false },
+            Jal => Flow::Jump { target: self.jump_target(pc), link: true },
+            Beq => branch(Cond::Eq(rs, rt), false, false),
+            Bne => branch(Cond::Ne(rs, rt), false, false),
+            Blez => branch(Cond::Lez(rs), false, false),
+            Bgtz => branch(Cond::Gtz(rs), false, false),
+            Bltz => branch(Cond::Ltz(rs), false, false),
+            Bgez => branch(Cond::Gez(rs), false, false),
+            Beql => branch(Cond::Eq(rs, rt), true, false),
+            Bnel => branch(Cond::Ne(rs, rt), true, false),
+            Blezl => branch(Cond::Lez(rs), true, false),
+            Bgtzl => branch(Cond::Gtz(rs), true, false),
+            Bltzl => branch(Cond::Ltz(rs), true, false),
+            Bgezl => branch(Cond::Gez(rs), true, false),
+            Bltzal => branch(Cond::Ltz(rs), false, true),
+            Bgezal => branch(Cond::Gez(rs), false, true),
+            Bltzall => branch(Cond::Ltz(rs), true, true),
+            Bgezall => branch(Cond::Gez(rs), true, true),
+            Bc0f | Bc0t | Bc0fl | Bc0tl | Bc1f | Bc1t | Bc1fl | Bc1tl | Bc2f | Bc2t | Bc2fl | Bc2tl => {
+                let cop = (self.op() - 0x10) as u8;
                 branch(Cond::Cop { cop, set: rt & 1 != 0 }, rt & 2 != 0, false)
             }
             _ => Flow::Next,

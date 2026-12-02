@@ -7,8 +7,13 @@ pub const ZERO: u32 = 0;
 pub const V0: u32 = 2;
 pub const V1: u32 = 3;
 pub const A0: u32 = 4;
+pub const A1: u32 = 5;
+pub const A2: u32 = 6;
+pub const A3: u32 = 7;
 pub const T0: u32 = 8;
 pub const T1: u32 = 9;
+pub const T2: u32 = 10;
+pub const T3: u32 = 11;
 pub const S0: u32 = 16;
 pub const T9: u32 = 25;
 pub const RA: u32 = 31;
@@ -35,23 +40,136 @@ fn regimm(rs: u32, kind: u32, from: usize, to: usize) -> u32 {
     i_type(0x01, rs, kind, offset(from, to))
 }
 
+/// `name(rd, rs, rt)`
+macro_rules! three_registers {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(rd: u32, rs: u32, rt: u32) -> u32 {
+            r_type(rs, rt, rd, $funct)
+        })*
+    };
+}
+three_registers!(
+    movz = 0x0A,
+    movn = 0x0B,
+    mult = 0x18,
+    multu = 0x19,
+    addu = 0x21,
+    subu = 0x23,
+    and = 0x24,
+    or = 0x25,
+    xor = 0x26,
+    nor = 0x27,
+    slt = 0x2A,
+    sltu = 0x2B,
+    daddu = 0x2D,
+    dsubu = 0x2F,
+);
+
+/// `name(rd, rt, sa)`
+macro_rules! shifts {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(rd: u32, rt: u32, sa: u32) -> u32 {
+            r_type(0, rt, rd, $funct) | (sa << 6)
+        })*
+    };
+}
+shifts!(
+    sll = 0x00,
+    srl = 0x02,
+    sra = 0x03,
+    dsll = 0x38,
+    dsrl = 0x3A,
+    dsra = 0x3B,
+    dsll32 = 0x3C,
+    dsrl32 = 0x3E,
+    dsra32 = 0x3F
+);
+
+/// `name(rd, rt, rs)`
+macro_rules! variable_shifts {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(rd: u32, rt: u32, rs: u32) -> u32 {
+            r_type(rs, rt, rd, $funct)
+        })*
+    };
+}
+variable_shifts!(sllv = 0x04, srlv = 0x06, srav = 0x07, dsllv = 0x14, dsrlv = 0x16, dsrav = 0x17);
+
+/// `name(rt, rs, imm)`, sign-extended immediate.
+macro_rules! arithmetic_immediates {
+    ($($name:ident = $op:literal),* $(,)?) => {
+        $(pub fn $name(rt: u32, rs: u32, imm: i16) -> u32 {
+            i_type($op, rs, rt, imm as u16)
+        })*
+    };
+}
+arithmetic_immediates!(addiu = 0x09, slti = 0x0A, sltiu = 0x0B, daddiu = 0x19);
+
+/// `name(rt, rs, imm)`, zero-extended immediate.
+macro_rules! logical_immediates {
+    ($($name:ident = $op:literal),* $(,)?) => {
+        $(pub fn $name(rt: u32, rs: u32, imm: u16) -> u32 {
+            i_type($op, rs, rt, imm)
+        })*
+    };
+}
+logical_immediates!(andi = 0x0C, ori = 0x0D, xori = 0x0E);
+
+/// `name(rt, offset, base)`, as in `lw rt, offset(base)`.
+macro_rules! memory {
+    ($($name:ident = $op:literal),* $(,)?) => {
+        $(pub fn $name(rt: u32, offset: i16, base: u32) -> u32 {
+            i_type($op, base, rt, offset as u16)
+        })*
+    };
+}
+memory!(
+    ldl = 0x1A,
+    ldr = 0x1B,
+    lq = 0x1E,
+    sq = 0x1F,
+    lb = 0x20,
+    lh = 0x21,
+    lwl = 0x22,
+    lw = 0x23,
+    lbu = 0x24,
+    lhu = 0x25,
+    lwr = 0x26,
+    lwu = 0x27,
+    sb = 0x28,
+    sh = 0x29,
+    swl = 0x2A,
+    sw = 0x2B,
+    sdl = 0x2C,
+    sdr = 0x2D,
+    swr = 0x2E,
+    ld = 0x37,
+    sd = 0x3F,
+);
+
 pub fn nop() -> u32 {
     0
-}
-pub fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
-    i_type(0x09, rs, rt, imm as u16)
-}
-pub fn ori(rt: u32, rs: u32, imm: u16) -> u32 {
-    i_type(0x0D, rs, rt, imm)
 }
 pub fn lui(rt: u32, imm: u16) -> u32 {
     i_type(0x0F, 0, rt, imm)
 }
-pub fn addu(rd: u32, rs: u32, rt: u32) -> u32 {
-    r_type(rs, rt, rd, 0x21)
+pub fn div(rs: u32, rt: u32) -> u32 {
+    r_type(rs, rt, 0, 0x1A)
 }
-pub fn or(rd: u32, rs: u32, rt: u32) -> u32 {
-    r_type(rs, rt, rd, 0x25)
+pub fn divu(rs: u32, rt: u32) -> u32 {
+    r_type(rs, rt, 0, 0x1B)
+}
+pub fn mfhi(rd: u32) -> u32 {
+    r_type(0, 0, rd, 0x10)
+}
+pub fn mthi(rs: u32) -> u32 {
+    r_type(rs, 0, 0, 0x11)
+}
+pub fn mflo(rd: u32) -> u32 {
+    r_type(0, 0, rd, 0x12)
+}
+pub fn mtlo(rs: u32) -> u32 {
+    r_type(rs, 0, 0, 0x13)
 }
 pub fn syscall() -> u32 {
     0x0C
