@@ -39,6 +39,10 @@ fn main() {
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-fno-strict-aliasing")
         .compile("gamecode");
+    // sqrtf and friends; the Windows C runtime has them built in.
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
+        println!("cargo::rustc-link-lib=m");
+    }
 
     println!("cargo::rustc-cfg=has_game_code");
 }

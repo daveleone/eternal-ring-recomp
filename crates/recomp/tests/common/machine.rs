@@ -147,6 +147,7 @@ fn compile(dir: &Path, generated: &Path, exe: &Path) {
         .args(sources)
         .arg("-o")
         .arg(exe)
+        .args(if cfg!(windows) { &[][..] } else { &["-lm"][..] })
         .output()
         .expect("running clang (install LLVM or set ER_CC)");
     assert!(

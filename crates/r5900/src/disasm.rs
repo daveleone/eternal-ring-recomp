@@ -7,6 +7,7 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
     let name = op.mnemonic();
     let [rs, rt, rd] = [insn.rs(), insn.rt(), insn.rd()].map(|r| GPR_NAMES[r]);
     let (sa, imm, simm) = (insn.sa(), insn.imm(), insn.simm());
+    let [fs, ft, fd] = [insn.fs(), insn.ft(), insn.fd()];
     let branch = insn.branch_target(pc);
 
     match op {
@@ -47,6 +48,13 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         }
         J | Jal => format!("{name} 0x{:08X}", insn.jump_target(pc)),
 
-        Cop0 | Cop1 | Cop2 | Mmi | Unknown => format!(".word 0x{:08X}", insn.0),
+        AddS | SubS | MulS | DivS | MaxS | MinS | MaddS | MsubS | RsqrtS => format!("{name} $f{fd}, $f{fs}, $f{ft}"),
+        AddaS | SubaS | MulaS | MaddaS | MsubaS | CfS | CEqS | CLtS | CLeS => format!("{name} $f{fs}, $f{ft}"),
+        SqrtS => format!("{name} $f{fd}, $f{ft}"),
+        AbsS | MovS | NegS | CvtWS | CvtSW => format!("{name} $f{fd}, $f{fs}"),
+        Mfc1 | Mtc1 => format!("{name} {rt}, $f{fs}"),
+        Cfc1 | Ctc1 => format!("{name} {rt}, ${fs}"),
+
+        Cop0 | Cop2 | Mmi | Unknown => format!(".word 0x{:08X}", insn.0),
     }
 }

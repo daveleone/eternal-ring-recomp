@@ -16,7 +16,10 @@
 - [x] Full integer + 64-bit ops, HI/LO, mult/div, loads/stores incl. `lq`/`sq` and
   unaligned (81.7% translated; startup runs until `ei` (COP0) at 0x0010008C;
   93% of what is left is FPU: COP1 arithmetic and `lwc1`/`swc1`)
-- [ ] MMI (128-bit), FPU with PS2 clamping, VU0 macro ops
+- [x] FPU (COP1) with PS2 operand/result clamping, denormal flushing and flags
+  (98.7% translated). Rounds to nearest, while the hardware rounds toward zero.
+  Left: VU0 macro ops (COP2 incl. `lqc2`/`sqc2`), MMI, COP0, `break`, `mtsab`
+- [ ] MMI (128-bit), VU0 macro ops, COP0
 - [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
