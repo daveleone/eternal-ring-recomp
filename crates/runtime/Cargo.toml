@@ -1,0 +1,17 @@
+[package]
+name = "runtime"
+description = "The PS2 environment that the recompiled game code runs inside"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+formats.workspace = true
+r5900.workspace = true
+# Added as each subsystem lands:
+# wgpu, winit   -> gs/ (renderer, window)
+# gilrs         -> sif/pad (controllers)
+# cpal          -> audio/
+# ffmpeg-next   -> fmv (cutscenes)

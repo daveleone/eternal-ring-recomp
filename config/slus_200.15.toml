@@ -1,0 +1,60 @@
+# Per-game configuration for Eternal Ring (USA).
+# Everything game-specific lives here so the recompiler itself stays generic.
+
+[game]
+name = "Eternal Ring (USA)"
+serial = "SLUS_200.15"
+# SHA-256 of the main executable as found on the disc. `cargo xtask extract`
+# refuses any other file, so other regions/revisions fail early and clearly.
+elf_sha256 = "fd87861406402f113329a2b05d267528b8d51f48c20024239cf6d5b91c8e4a6d"
+elf_size = 2485924
+entry = 0x00100008
+
+# Files `cargo xtask extract` copies out of the disc image into game/.
+[extract]
+files = [
+    "SLUS_200.15",
+    "SYSTEM.CNF",
+    "IOPRP165.IMG",
+    "ERDATA.BIN",
+    "IOP/FSIOPSND.IRX",
+    "IOP/LIBSD.IRX",
+    "IOP/MCMAN.IRX",
+    "IOP/MCSERV.IRX",
+    "IOP/MODHSYN.IRX",
+    "IOP/MODMIDI.IRX",
+    "IOP/PADMAN.IRX",
+    "IOP/SDRDRV.IRX",
+    "IOP/SIO2MAN.IRX",
+    "VOICE/VOICEALL.ADX",
+    "AGETEC.PSS",
+    "ERDEMO.PSS",
+    "EROPEN.PSS",
+    "STAFF.PSS",
+    "TEXT0.PSS",
+    "TEXT1.PSS",
+]
+
+[recomp]
+# Address range of .text (the only executable section).
+text_start = 0x00100000
+text_end = 0x001F0354
+# Number of functions per generated .c file (more files = more parallel clang jobs).
+functions_per_file = 64
+
+# Function boundaries the analysis gets wrong or misses. Filled in as we go.
+# [[recomp.function]]
+# address = 0x00123456
+# size = 0x120        # optional
+# name = "main_loop"  # optional, for readability
+
+# Jump tables (switch statements) the analysis cannot resolve on its own.
+# [[recomp.jump_table]]
+# jr_address = 0x00123500
+# table_address = 0x00360000
+# entries = 12
+
+# Functions replaced by Rust implementations in the runtime instead of being translated.
+# [[hook]]
+# address = 0x00140000
+# runtime = "fmv_play"

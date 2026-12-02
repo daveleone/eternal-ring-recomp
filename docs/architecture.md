@@ -1,0 +1,51 @@
+# Architecture
+
+```
+your ISO ──xtask extract──► game/            (SLUS_200.15, IRX modules, ERDATA.BIN, videos)
+game/SLUS_200.15 + config ──recomp──► generated/*.c
+generated/*.c ──clang──┐
+crates/runtime (Rust) ─┴─► eternal-ring executable
+```
+
+## The recompiler (`crates/recomp`)
+
+1. **Analysis** finds function boundaries: JAL targets, the entry point, and
+   manual entries from the config. Later: pointer scanning, jump tables, tail calls.
+2. **Codegen** turns each function into `void f_XXXXXXXX(Ctx *ctx)`, one C label
+   per instruction. Instructions it cannot translate yet become
+   `rt_unimplemented(ctx, pc, word)`, so the output always compiles and the
+   runtime names the next instruction to implement.
+3. `generated/table.c` lists every function, sorted by address, for indirect calls.
+
+## The boundary between C and Rust
+
+- All CPU state lives in `Ctx` (`crates/runtime/src/ctx.rs` = `include/ps2ctx.h`).
+  Both sides check the layout.
+- RAM accesses below 32 MB are done inline in C against `ctx->ram`.
+- Everything else calls `rt_*` functions exported by `crates/runtime/src/ffi.rs`:
+  other memory regions and hardware registers, syscalls, indirect calls.
+
+## The runtime (`crates/runtime`)
+
+| Module | Job | Approach |
+|---|---|---|
+| `mem` | EE memory map | RAM + scratchpad, hardware writes routed to devices |
+| `kernel` | EE kernel syscalls | Reimplemented in Rust (threads, semaphores, vsync handler) |
+| `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started |
+| `vu` | VU1 microprograms (4 of them) | Hand translation, checked against an interpreter |
+| `gs` | Graphics | wgpu renderer for what the game draws |
+| `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card |
+| `audio` | Music, sound effects, voice | Original sound modules on an IOP interpreter + SPU2 |
+| `fmv` | .PSS cutscenes | Hooked and played with ffmpeg |
+
+## Why C output
+
+Translated code is ~600k instructions of flat register shuffling. rustc is
+slow on code shaped like that, and Rust's checks add nothing there. clang (not
+MSVC) because of 128-bit integers and vector extensions.
+
+## Rules
+
+- Game-specific facts live in `config/`, not in code.
+- Nothing derived from the disc is committed: `game/` and `generated/` are ignored.
+- CI builds and tests without any game data.

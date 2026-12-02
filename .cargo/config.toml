@@ -1,0 +1,3 @@
+[alias]
+# cargo xtask extract <iso> | recomp | run
+xtask = "run --quiet --package xtask --"

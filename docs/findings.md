@@ -1,0 +1,48 @@
+# Disc analysis: Eternal Ring (USA)
+
+First look at the disc, before any code was written.
+
+## Executable: `SLUS_200.15`
+
+- SHA-256 `fd87861406402f113329a2b05d267528b8d51f48c20024239cf6d5b91c8e4a6d`, 2,485,924 bytes
+- Entry point `0x00100008`; one loadable segment at `0x00100000`
+- `.text` is `0x00100000`–`0x001F0354` (~960 KB, ~618k instructions)
+- **No symbol table** (stripped). Section headers are still present.
+- ~1,740 distinct JAL targets (rough function count)
+- ~360 non-return `jr` (jump tables / tail calls), ~210 `jalr` (function pointers)
+- Instruction mix: ~23,100 FPU (COP1), ~1,700 VU0 macro (COP2), ~630 MMI, ~450 `lq`/`sq`
+- Built with Sony's SDK 1.6 (2000): libgraph, libdma, libkernl, libpad, libmc,
+  libcdvd, libipu, libmpeg, libsdr. No third-party engine.
+- No `LoadExecPS2` or other executables on disc: **no code overlays**.
+
+## VU1 microprograms
+
+Four, linked in as `.DVP.overlay..*` sections:
+
+| VU address | Size | Instructions |
+|---|---|---|
+| 0x0000 | 0x4A0 | 148 |
+| 0x1000 | 0x538 | 167 |
+| 0x2000 | 0x6E0 | 220 |
+| 0x3000 | 0x490 | 146 |
+
+All four fit in VU1 micro memory at once, so they are probably uploaded once.
+
+## IOP modules (`IOP/`)
+
+| Module | Origin | Plan |
+|---|---|---|
+| PADMAN, SIO2MAN | Sony | Replace (controllers) |
+| MCMAN, MCSERV | Sony | Replace (memory card → files) |
+| LIBSD, SDRDRV, MODHSYN, MODMIDI | Sony | Run on IOP interpreter (audio) |
+| FSIOPSND | FromSoftware | Run on IOP interpreter (audio). Kept its function names: `fsSnd_Init`, `fsSnd_Loop`, `adsOpen`, `adsStart`, `seFlush`… |
+
+Also `IOPRP165.IMG` (IOP kernel module replacement image).
+
+## Data
+
+- `ERDATA.BIN` (422 MB): starts with a table of `(offset, size)` u32 pairs, each
+  offset = previous offset + size, `(0, 0)` for empty slots, first entry
+  `(0, 0x520)` covering the table itself. **Unit not confirmed** (bytes vs sectors).
+- `VOICE/VOICEALL.ADX` (446 MB): CRI ADX audio, streamed.
+- Six `.PSS` videos (Sony MPEG-2).

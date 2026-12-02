@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/r5900",
+    "crates/formats",
+    "crates/recomp",
+    "crates/runtime",
+    "crates/game",
+    "crates/xtask",
+]
+default-members = ["crates/game"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+r5900 = { path = "crates/r5900" }
+formats = { path = "crates/formats" }
+runtime = { path = "crates/runtime" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+sha2 = "0.10"
+cc = "1"
+
+[profile.dev]
+# The generated game code is huge; some optimisation keeps debug builds playable.
+opt-level = 1
+
+[profile.release]
+debug = "line-tables-only"

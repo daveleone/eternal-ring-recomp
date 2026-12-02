@@ -1,0 +1,23 @@
+# Progress
+
+## Step 0: setup ← current
+- [x] Repository skeleton, crates, C headers, CI
+- [x] ISO reader + `cargo xtask extract` with hash check
+- [x] ELF reader incl. VU overlay sections
+- [x] First-pass function finder, C emitter skeleton (small integer subset)
+- [x] First full `extract → recomp → build` run on a real machine
+  (2026-12-02: 1,718 functions, 38.6% of instructions translated; stops at
+  `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
+- [ ] Confirm `ERDATA.BIN` table units, write an unpacker
+
+## Step 1: recompiler (weeks 2–8)
+- [ ] Branches and delay slots (incl. branch-likely)
+- [ ] Full integer + 64-bit ops, loads/stores incl. unaligned (lwl/lwr/ldl/ldr)
+- [ ] MMI (128-bit), FPU with PS2 clamping, VU0 macro ops
+- [ ] Jump tables, function-pointer discovery
+- Milestone: compiles, reaches the main loop with stubbed syscalls
+
+## Step 2: kernel and I/O replacements (months 2–4)
+## Step 3: graphics (months 3–6)
+## Step 4: audio
+## Step 5: cutscenes, widescreen, frame rate, controls

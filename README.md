@@ -1,0 +1,52 @@
+# eternal-ring-recomp
+
+A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC program.
+
+> **Status:** project skeleton. Nothing is playable yet. See [docs/progress.md](docs/progress.md).
+
+This repository contains **no game code or data**. You build the port from your own
+copy of the game: the tools read your disc image, translate the game's code locally,
+and compile it into a native executable on your machine.
+
+## Requirements
+
+- Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it automatically)
+- **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
+- **clang** (LLVM), used to compile the generated C code
+- A disc image of *Eternal Ring* (USA) dumped from your own disc
+
+## Building
+
+```sh
+# 1. Copy the game files out of your disc image (checks it is the supported version)
+cargo xtask extract path/to/game
+
+# 2. Translate the game's code into C (written to generated/)
+cargo xtask recomp
+
+# 3. Build and run
+cargo xtask run
+```
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `crates/r5900` | R5900 (PS2 main CPU) instruction decoder and disassembler |
+| `crates/formats` | Readers for ISO 9660, ELF, VU overlay sections, IRX modules, `ERDATA.BIN` |
+| `crates/recomp` | The recompiler: finds functions and emits C |
+| `crates/runtime` | The PS2 environment the translated code runs in (memory, kernel, graphics, audio, I/O) |
+| `crates/game` | The final executable: links the runtime with the generated C |
+| `crates/xtask` | Project commands (`extract`, `recomp`, `run`) |
+| `include/` | C headers shared by the generated code and the runtime |
+| `config/` | Per-game configuration (hashes, function overrides, jump tables, hooks) |
+| `docs/` | Architecture notes, disc analysis findings, progress log |
+
+`game/` (your extracted files) and `generated/` (recompiler output) are created locally
+and are ignored by git.
+
+## Legal
+
+This project is not affiliated with or endorsed by FromSoftware or Sony. Do not commit
+or distribute game files, extracted data, or generated code: all of these are derived
+from copyrighted material.

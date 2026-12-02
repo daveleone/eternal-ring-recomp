@@ -1,0 +1,10 @@
+[package]
+name = "formats"
+description = "Readers for PS2 disc and file formats: ISO 9660, ELF, DVP overlays, IRX, ERDATA.BIN"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true

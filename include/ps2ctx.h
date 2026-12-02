@@ -1,0 +1,54 @@
+/* CPU state shared between the generated C code and the Rust runtime.
+ *
+ * Must match crates/runtime/src/ctx.rs byte for byte. The _Static_asserts
+ * below and the Rust test `layout_matches_c_header` check the same offsets;
+ * change one side, change the other. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct U128 {
+    _Alignas(16) uint64_t lo;
+    uint64_t hi;
+} U128;
+
+typedef struct Ctx {
+    U128 gpr[32];
+    U128 hi, lo;          /* upper halves are HI1/LO1 */
+    uint32_t sa;
+    uint32_t pc;
+    uint32_t fcr31;
+    uint32_t _pad0;
+    float fpr[32];
+    float acc;
+    uint32_t _pad1[3];
+    float vf[32][4];      /* VU0 float registers (COP2 macro mode) */
+    float vu_acc[4];
+    uint32_t vi[16];      /* VU0 integer registers */
+    float vu_q;
+    float vu_p;
+    uint32_t vu_status;
+    uint32_t vu_mac;
+    uint32_t vu_clip;
+    uint32_t _pad2;
+    uint8_t *ram;         /* 32 MB main RAM */
+    uint8_t *scratchpad;  /* 16 KB scratchpad */
+    void *rt;             /* owning Rust Runtime, opaque here */
+} Ctx;
+
+_Static_assert(offsetof(Ctx, hi) == 512, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, lo) == 528, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, sa) == 544, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, pc) == 548, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, fcr31) == 552, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, fpr) == 560, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, acc) == 688, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vf) == 704, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_acc) == 1216, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vi) == 1232, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_q) == 1296, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_clip) == 1312, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, ram) == 1320, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, scratchpad) == 1328, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, rt) == 1336, "Ctx layout drifted from ctx.rs");
+_Static_assert(sizeof(Ctx) == 1344, "Ctx layout drifted from ctx.rs");

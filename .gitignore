@@ -1,0 +1,28 @@
+# Build output
+/target/
+
+# Game data and anything derived from it. Never commit these.
+/game/
+/generated/
+*.iso
+*.ISO
+*.bin
+*.BIN
+*.elf
+*.ELF
+/SLUS_*
+*.IRX
+*.irx
+*.PSS
+*.ADX
+
+# Saves, logs, dumps produced at runtime
+/saves/
+*.log
+*.gsdump
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

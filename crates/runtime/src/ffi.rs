@@ -1,0 +1,91 @@
+//! Functions the generated C code calls. Declared in `include/ps2recomp.h`.
+//!
+//! Plain RAM loads and stores never reach these: the header's macros access
+//! `ctx->ram` directly. These handle everything else (kernel segments,
+//! scratchpad, hardware registers), plus syscalls and indirect calls.
+
+use crate::{Ctx, Runtime};
+
+/// # Safety
+/// `ctx` must be the live context created by [`Runtime::run`].
+unsafe fn rt<'a>(ctx: *mut Ctx) -> &'a mut Runtime {
+    // SAFETY: guaranteed by the caller; `rt` is set before any generated code runs.
+    unsafe { &mut *((*ctx).rt as *mut Runtime) }
+}
+
+macro_rules! read_fn {
+    ($name:ident, $ty:ty, $method:ident) => {
+        /// # Safety
+        /// Called only from generated code with a valid context.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(ctx: *mut Ctx, addr: u32) -> $ty {
+            unsafe { rt(ctx) }.mem.$method(addr)
+        }
+    };
+}
+macro_rules! write_fn {
+    ($name:ident, $ty:ty, $method:ident) => {
+        /// # Safety
+        /// Called only from generated code with a valid context.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(ctx: *mut Ctx, addr: u32, value: $ty) {
+            unsafe { rt(ctx) }.mem.$method(addr, value)
+        }
+    };
+}
+
+read_fn!(rt_read8, u8, read8);
+read_fn!(rt_read16, u16, read16);
+read_fn!(rt_read32, u32, read32);
+read_fn!(rt_read64, u64, read64);
+write_fn!(rt_write8, u8, write8);
+write_fn!(rt_write16, u16, write16);
+write_fn!(rt_write32, u32, write32);
+write_fn!(rt_write64, u64, write64);
+
+/// SYSCALL instruction. The PS2 kernel takes the call number in $v1.
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_syscall(ctx: *mut Ctx) {
+    let rt = unsafe { rt(ctx) };
+    rt.kernel.syscall(unsafe { &mut *ctx }, &mut rt.mem);
+}
+
+/// JR/JALR to an address only known at run time (function pointers, jump
+/// tables the recompiler could not resolve).
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_call_indirect(ctx: *mut Ctx, addr: u32) {
+    let func = unsafe { rt(ctx) }.lookup(addr).unwrap_or_else(|| {
+        fatal(format_args!(
+            "indirect call to 0x{addr:08X} from 0x{:08X}: no translated function there.\n\
+             Add it to config/slus_200.15.toml under [[recomp.function]].",
+            unsafe { (*ctx).pc }
+        ))
+    });
+    unsafe { func(ctx) }
+}
+
+/// Instructions the recompiler does not translate yet.
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_unimplemented(_ctx: *mut Ctx, pc: u32, word: u32) {
+    fatal(format_args!(
+        "unimplemented instruction 0x{word:08X} at 0x{pc:08X}: {}",
+        r5900::disassemble(r5900::Insn(word), pc)
+    ));
+}
+
+/// Stop the game with a message. Panicking is not an option here: these
+/// functions are called from C, and a panic cannot unwind through C frames
+/// (it aborts with a confusing second message).
+fn fatal(msg: std::fmt::Arguments) -> ! {
+    eprintln!("eternal-ring: stopped: {msg}");
+    std::process::exit(2);
+}
