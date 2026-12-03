@@ -113,8 +113,8 @@ impl FunctionWriter<'_> {
                 self.line(1, "rt_syscall(ctx);");
             }
             Flow::Break => {
-                self.count(false);
-                self.line(1, unimplemented(addr, insn));
+                self.count(true);
+                self.line(1, format!("rt_break(ctx, 0x{addr:08X}u, {});", insn.code()));
             }
             Flow::Branch { .. } | Flow::Jump { .. } | Flow::JumpRegister { .. } => {
                 unreachable!("instructions with a delay slot are handled by control_flow")

@@ -110,11 +110,7 @@ impl Program {
 impl Built {
     /// Runs from the first instruction.
     pub fn run(&self, state: &State) -> Regs {
-        let mut cmd = Command::new(&self.exe);
-        cmd.arg(format!("{BASE:x}")).arg(format!("{:x}", state.fcr31));
-        cmd.args(state.regs.iter().map(|(reg, lo, hi)| format!("{reg}={lo:x}:{hi:x}")));
-        cmd.args(state.memory.iter().map(|(addr, value)| format!("@{addr:x}={value:x}")));
-        let output = cmd.output().expect("running test program");
+        let output = self.command(state).output().expect("running test program");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "test program failed ({}):\n{stdout}\n{}", output.status, self.code());
 
@@ -127,6 +123,22 @@ impl Built {
             regs.lo[n] = u64::from_str_radix(lo, 16).unwrap();
         }
         regs
+    }
+
+    fn command(&self, state: &State) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg(format!("{BASE:x}")).arg(format!("{:x}", state.fcr31));
+        cmd.args(state.regs.iter().map(|(reg, lo, hi)| format!("{reg}={lo:x}:{hi:x}")));
+        cmd.args(state.memory.iter().map(|(addr, value)| format!("@{addr:x}={value:x}")));
+        cmd
+    }
+
+    /// Runs a program expected to stop the game; returns what it printed.
+    pub fn stops(&self, state: &State) -> String {
+        let output = self.command(state).output().expect("running test program");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!output.status.success(), "test program should have stopped:\n{stdout}\n{}", self.code());
+        stdout
     }
 
     pub fn code(&self) -> String {
@@ -166,6 +178,9 @@ fn clang() -> PathBuf {
     let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
     if cfg!(windows) && llvm.exists() { llvm } else { "clang".into() }
 }
+
+/// What the harness's `rt_cycles` advances by on each call.
+pub const CYCLES_PER_CALL: u64 = 100;
 
 /// Usage: program <entry> <fcr31> [reg=lo:hi | @addr=doubleword]..., numbers in
 /// hex except `reg`. Prints the 32 GPRs, upper half first.
@@ -211,6 +226,19 @@ _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word) {
     (void)ctx;
     printf("unimplemented instruction %08x at %08x\n", word, pc);
     exit(3);
+}
+
+_Noreturn void rt_break(Ctx *ctx, uint32_t pc, uint32_t code) {
+    (void)ctx;
+    printf("break %u at %08x\n", code, pc);
+    exit(5);
+}
+
+/* Advances by CYCLES_PER_CALL (machine.rs) each time, so tests can predict Count. */
+uint32_t rt_cycles(Ctx *ctx) {
+    static uint32_t cycles;
+    (void)ctx;
+    return cycles += 100;
 }
 
 int main(int argc, char **argv) {

@@ -19,7 +19,10 @@
 - [x] FPU (COP1) with PS2 operand/result clamping, denormal flushing and flags
   (98.7% translated). Rounds to nearest, while the hardware rounds toward zero.
   Left: VU0 macro ops (COP2 incl. `lqc2`/`sqc2`), MMI, COP0, `break`, `mtsab`
-- [ ] MMI (128-bit), VU0 macro ops, COP0
+- [x] COP0: EI/DI, MFC0/MTC0 (Count runs at the EE clock from host time), plus
+  `break` (stops with its code) and the SA register (`mfsa`/`mtsa`/`mtsab`/`mtsah`).
+  ERET, TLB ops and the debug/performance counter registers stay unimplemented
+- [ ] MMI (128-bit), VU0 macro ops
 - [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 

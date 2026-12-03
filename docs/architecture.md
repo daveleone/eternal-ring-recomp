@@ -23,7 +23,8 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
   Both sides check the layout.
 - RAM accesses below 32 MB are done inline in C against `ctx->ram`.
 - Everything else calls `rt_*` functions exported by `crates/runtime/src/ffi.rs`:
-  other memory regions and hardware registers, syscalls, indirect calls.
+  other memory regions and hardware registers, syscalls, indirect calls,
+  `break` traps and the clock behind the COP0 Count register.
 
 ## The runtime (`crates/runtime`)
 

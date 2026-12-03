@@ -22,6 +22,16 @@ fn opcodes() {
     assert_eq!(op(0x4680_0820), Opcode::CvtSW);
     assert_eq!(op(0x4442_F800), Opcode::Cfc1);
     assert_eq!(op(0x4620_0000), Opcode::Unknown);
+    assert_eq!(op(0x4002_6000), Opcode::Mfc0);
+    assert_eq!(op(0x4082_4800), Opcode::Mtc0);
+    assert_eq!(op(0x4200_0038), Opcode::Ei);
+    assert_eq!(op(0x4200_0039), Opcode::Di);
+    assert_eq!(op(0x4200_0018), Opcode::Eret);
+    assert_eq!(op(0x4200_0002), Opcode::Tlbwi);
+    assert_eq!(op(0x4002_C801), Opcode::Unknown); // mfpc v0, 0: selector bits not decoded
+    assert_eq!(op(0x4200_0000), Opcode::Unknown);
+    assert_eq!(op(0x0000_01CD), Opcode::Break);
+    assert_eq!(op(0x0500_0000 | (0x18 << 16)), Opcode::Mtsab);
     assert_eq!(op(0x4A00_0000), Opcode::Cop2);
     assert_eq!(op(0x7000_0000), Opcode::Mmi);
     assert_eq!(op(0x0000_0001), Opcode::Unknown);
@@ -129,5 +139,11 @@ fn disassembly() {
     assert_eq!(d(0x4680_0820), "cvt.s.w $f0, $f1");
     assert_eq!(d(0x4402_6000), "mfc1 v0, $f12");
     assert_eq!(d(0x4442_F800), "cfc1 v0, $31");
+    assert_eq!(d(0x4002_6000), "mfc0 v0, $12");
+    assert_eq!(d(0x4082_4800), "mtc0 v0, $9");
+    assert_eq!(d(0x4200_0038), "ei");
+    assert_eq!(d(0x0000_01CD), "break 7");
+    assert_eq!(d(0x0000_000D), "break");
+    assert_eq!(d(0x4002_C801), ".word 0x4002C801");
     assert_eq!(d(0x4A00_0000), ".word 0x4A000000");
 }

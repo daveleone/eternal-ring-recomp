@@ -48,6 +48,11 @@ impl Insn {
     pub fn fd(self) -> usize {
         self.sa() as usize
     }
+    /// Code field of BREAK and SYSCALL.
+    #[inline]
+    pub fn code(self) -> u32 {
+        (self.0 >> 6) & 0xF_FFFF
+    }
     #[inline]
     pub fn target(self) -> u32 {
         self.0 & 0x03FF_FFFF

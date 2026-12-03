@@ -234,6 +234,41 @@ pub fn ctc1(rt: u32, fs: u32) -> u32 {
     cop1(0x06, rt, fs, 0, 0)
 }
 
+fn cop0(rs: u32, rt: u32, rd: u32, funct: u32) -> u32 {
+    (0x10 << 26) | (rs << 21) | (rt << 16) | (rd << 11) | funct
+}
+pub fn mfc0(rt: u32, rd: u32) -> u32 {
+    cop0(0x00, rt, rd, 0)
+}
+pub fn mtc0(rt: u32, rd: u32) -> u32 {
+    cop0(0x04, rt, rd, 0)
+}
+pub fn ei() -> u32 {
+    cop0(0x10, 0, 0, 0x38)
+}
+pub fn di() -> u32 {
+    cop0(0x10, 0, 0, 0x39)
+}
+pub fn eret() -> u32 {
+    cop0(0x10, 0, 0, 0x18)
+}
+
+pub fn mfsa(rd: u32) -> u32 {
+    r_type(0, 0, rd, 0x28)
+}
+pub fn mtsa(rs: u32) -> u32 {
+    r_type(rs, 0, 0, 0x29)
+}
+pub fn mtsab(rs: u32, imm: u16) -> u32 {
+    i_type(0x01, rs, 0x18, imm)
+}
+pub fn mtsah(rs: u32, imm: u16) -> u32 {
+    i_type(0x01, rs, 0x19, imm)
+}
+pub fn brk(code: u32) -> u32 {
+    (code << 6) | 0x0D
+}
+
 pub fn nop() -> u32 {
     0
 }
