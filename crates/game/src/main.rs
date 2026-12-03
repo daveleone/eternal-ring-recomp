@@ -68,5 +68,6 @@ fn main() -> Result<()> {
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.load_elf(&elf)?;
+    rt.sif.cdvd.insert(runtime::disc::Disc::open(&game_dir)?);
     rt.run(elf.entry)
 }

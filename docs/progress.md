@@ -8,7 +8,8 @@
 - [x] First full `extract → recomp → build` run on a real machine
   (1,718 functions, 38.6% of instructions translated; stops at
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
-- [ ] Confirm `ERDATA.BIN` table units, write an unpacker
+- [x] Confirm `ERDATA.BIN` table units: sectors, after a 16-sector header (see findings)
+- [ ] `ERDATA.BIN` unpacker (`formats::erdata` needs fixing first)
 
 ## Step 1: recompiler
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
@@ -72,7 +73,15 @@
   `[game]` lines. Startup gets through the IOP reboot (`sceSifResetIop`,
   0x001D3A98) and module loading, then loops on `sceCdSearchFile`
   (0x001D8700) for `\ERDATA.BIN;1` in 0x001C1580: no service answers yet
-- [ ] SIF services: CDVDFSV (search, read), LOADFILE, FILEIO, PADMAN, MCSERV
+- [x] CDVDFSV: a disc made from the files in `game/`, laid out in path order
+  (not the real disc's sector numbers: the game only reads relative to what
+  `sceCdSearchFile` returns). Init, disk ready, disc type (PS2 DVD), file
+  search, 2048-byte sector reads straight into the EE buffer, seek/standby/
+  stop/pause; server 0x596 (held until an event) stays pending. The game finds
+  `\ERDATA.BIN;1` and loads its table, gets through libmc's init (MCSERV's
+  version check fails: "libmc: too old release of mcserv.irx") and stops at
+  the first VU0 instruction, `cfc2 v0, $28` (VU0 FBRST) at 0x001D5218
+- [ ] SIF services: LOADFILE, FILEIO, PADMAN, MCSERV
 - [ ] Threads, semaphores, the vsync interrupt
 ## Step 3: graphics
 ## Step 4: audio

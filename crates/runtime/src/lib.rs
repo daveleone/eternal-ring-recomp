@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod ctx;
+pub mod disc;
 pub mod dmac;
 pub mod ffi;
 pub mod fmv;

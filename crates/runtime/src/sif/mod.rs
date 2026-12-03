@@ -12,6 +12,7 @@
 //! Everything except audio is replaced by plain Rust, so no IOP code runs
 //! for them.
 
+pub mod cdvd;
 mod dma;
 pub mod rpc;
 
@@ -52,6 +53,7 @@ pub struct Sif {
     system: [u32; SYSTEM_COUNT],
     dma: dma::Dma,
     pub rpc: rpc::Rpc,
+    pub cdvd: cdvd::Cdvd,
 }
 
 impl Default for Sif {
@@ -63,6 +65,7 @@ impl Default for Sif {
             system: [0; SYSTEM_COUNT],
             dma: dma::Dma::default(),
             rpc: rpc::Rpc::default(),
+            cdvd: cdvd::Cdvd::default(),
         }
     }
 }

@@ -2,13 +2,47 @@
 //! `sceSifCallRpc`. The game reaches every IOP module through these.
 //!
 //! On the PS2 a call goes to the IOP as a command and the reply arrives later,
-//! by DMA, in an interrupt. Here every call is answered before it returns:
-//! the client structure is left as the reply would leave it, and the end
-//! function, if any, runs as the interrupt would run it.
+//! by DMA, in an interrupt. Here every call is answered before it returns, by
+//! the service for its server ID: the client structure is left as the reply
+//! would leave it, and the end function, if any, runs as the interrupt would
+//! run it.
 
-use crate::sif::Sif;
+use crate::mem::Memory;
 use crate::{Ctx, Runtime, ctx::reg};
 use std::collections::BTreeSet;
+
+/// One `sceSifCallRpc`, as a service sees it. Buffers are EE addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    pub server: u32,
+    pub function: u32,
+    pub send: u32,
+    pub send_size: u32,
+    pub receive: u32,
+    pub receive_size: u32,
+}
+
+impl Call {
+    /// Writes a result into the receive buffer, cut to its size.
+    pub fn reply(&self, mem: &mut Memory, data: &[u8]) {
+        let n = data.len().min(self.receive_size as usize);
+        if self.receive != 0 {
+            mem.write_bytes(self.receive, &data[..n]);
+        }
+    }
+}
+
+/// How a service answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    /// The IOP holds the call until something happens that nothing here
+    /// emulates: its end function does not run.
+    Pending,
+    /// No service for it yet: logged, then treated as done with the receive
+    /// buffer untouched.
+    Unhandled,
+}
 
 /// `sceSifClientData` fields the reply sets.
 mod client {
@@ -79,27 +113,37 @@ pub fn bind(ctx: &mut Ctx, rt: &mut Runtime) {
 /// mode asks.
 pub fn call(ctx: &mut Ctx, rt: &mut Runtime) {
     let client = ctx.arg(0);
-    let function = ctx.arg(1);
-    let (send_size, receive_size) = (ctx.arg(4), ctx.arg(6));
     let end_func = ctx.arg(7);
     // The ninth argument is on the stack.
     let end_param = rt.mem.read32(ctx.gpr[reg::SP].lo as u32);
-
-    let server = rt.mem.read32(client + client::SERVER);
+    let call = Call {
+        server: rt.mem.read32(client + client::SERVER),
+        function: ctx.arg(1),
+        send: ctx.arg(3),
+        send_size: ctx.arg(4),
+        receive: ctx.arg(5),
+        receive_size: ctx.arg(6),
+    };
     rt.mem.write32(client + client::PACKET, 0);
     rt.mem.write32(client + client::END_FUNC, end_func);
     rt.mem.write32(client + client::END_PARAM, end_param);
 
-    let Sif { rpc, .. } = &mut rt.sif;
-    if rpc.first_time(server, Some(function)) {
+    let reply = match call.server {
+        0x8000_0592..=0x8000_059A => rt.sif.cdvd.call(&mut rt.mem, &call),
+        _ => Reply::Unhandled,
+    };
+    if reply == Reply::Unhandled && rt.sif.rpc.first_time(call.server, Some(call.function)) {
         eprintln!(
-            "[sif] RPC 0x{server:08X} ({}) function {function}: not implemented \
-             (sends {send_size} bytes, receives {receive_size})",
-            module(server)
+            "[sif] RPC 0x{:08X} ({}) function {}: not implemented (sends {} bytes, receives {})",
+            call.server,
+            module(call.server),
+            call.function,
+            call.send_size,
+            call.receive_size
         );
     }
 
-    if end_func != 0 {
+    if end_func != 0 && reply != Reply::Pending {
         rt.queue_callback(end_func, end_param);
     }
     ctx.set_return(0);
@@ -182,6 +226,31 @@ mod tests {
 
         call(&mut ctx(&[CLIENT, 5, 0, 0, 0, 0, 0, 0]), &mut rt);
         assert_eq!(rt.next_callback(), None, "no end function");
+    }
+
+    #[test]
+    fn pending_call_keeps_its_end_function() {
+        let mut rt = runtime();
+        bind(&mut ctx(&[CLIENT, 0x8000_0596, 0]), &mut rt);
+        call(&mut ctx(&[CLIENT, 1, 1, 0, 0, 0, 0, 0x001D_8090]), &mut rt);
+        assert_eq!(rt.next_callback(), None);
+    }
+
+    #[test]
+    fn calls_reach_the_service() {
+        let mut rt = runtime();
+        bind(&mut ctx(&[CLIENT, 0x8000_059A, 0]), &mut rt);
+        rt.mem.write32(0x0001_0000, 0);
+        call(&mut ctx(&[CLIENT, 0, 0, 0x0001_0010, 4, 0x0001_0000, 4, 0]), &mut rt);
+        assert_eq!(rt.mem.read32(0x0001_0000), 2, "sceCdDiskReady: ready");
+    }
+
+    #[test]
+    fn reply_is_cut_to_the_receive_size() {
+        let mut mem = Memory::new();
+        let call = Call { server: 0, function: 0, send: 0, send_size: 0, receive: 0x100, receive_size: 2 };
+        call.reply(&mut mem, &[1, 2, 3, 4]);
+        assert_eq!(mem.read32(0x100), 0x0201);
     }
 
     /// Adds its argument to $s0 and clobbers what an interrupt handler may.

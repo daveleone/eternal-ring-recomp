@@ -41,8 +41,12 @@ Also `IOPRP165.IMG` (IOP kernel module replacement image).
 
 ## Data
 
-- `ERDATA.BIN` (422 MB): starts with a table of `(offset, size)` u32 pairs, each
-  offset = previous offset + size, `(0, 0)` for empty slots, first entry
-  `(0, 0x520)` covering the table itself. **Unit not confirmed** (bytes vs sectors).
+- `ERDATA.BIN` (422 MB): a 16-sector (32 KB) header holding a table of 4096
+  `(offset, size)` u32 pairs, `(0, 0)` for empty slots (469 used), then the
+  data. Offsets and sizes are in 2048-byte sectors, offsets counted from the
+  end of the header: the game reads entry `i` with
+  `sceCdRead(lsn + 16 + offset, size, ...)` (0x001C16C0), and the last entry
+  ends exactly at the end of the file. Entry 0 is data (1,312 sectors), not
+  the table, as first assumed (`formats::erdata` still assumes it).
 - `VOICE/VOICEALL.ADX` (446 MB): CRI ADX audio, streamed.
 - Six `.PSS` videos (Sony MPEG-2).

@@ -83,6 +83,26 @@ impl Memory {
         }
     }
 
+    /// `len` bytes from `addr` on.
+    pub fn read_bytes(&self, addr: u32, len: usize) -> Vec<u8> {
+        match Self::region(addr) {
+            Region::Ram(o) if o + len <= RAM_SIZE => self.ram[o..o + len].to_vec(),
+            _ => (0..len as u32).map(|i| self.read8(addr.wrapping_add(i))).collect(),
+        }
+    }
+
+    /// Stores `data` from `addr` on, as DMA into RAM would.
+    pub fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        match Self::region(addr) {
+            Region::Ram(o) if o + data.len() <= RAM_SIZE => self.ram[o..o + data.len()].copy_from_slice(data),
+            _ => {
+                for (i, &b) in data.iter().enumerate() {
+                    self.write8(addr.wrapping_add(i as u32), b);
+                }
+            }
+        }
+    }
+
     pub fn read8(&self, a: u32) -> u8 {
         u8::from_le_bytes(self.bytes(a))
     }
@@ -142,6 +162,15 @@ mod tests {
         assert_eq!(m.read64(0x7000_0020), 0x0706_0504_0302_0100);
         assert_eq!(m.read64(0x7000_0028), 0x0F0E_0D0C_0B0A_0908);
         assert_eq!(m.read128(0x7000_0020) >> 64, 0x0F0E_0D0C_0B0A_0908);
+    }
+
+    #[test]
+    fn byte_runs_through_the_uncached_mirror() {
+        let mut m = Memory::new();
+        m.write_bytes(0x2010_0001, b"abc");
+        assert_eq!(m.read_bytes(0x0010_0000, 5), b"\0abc\0");
+        // Past the end of RAM: byte by byte, into hardware space.
+        assert_eq!(m.read_bytes(RAM_SIZE as u32 - 1, 2), [0, 0]);
     }
 
     #[test]
