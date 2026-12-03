@@ -6,11 +6,11 @@
 - [x] ELF reader incl. VU overlay sections
 - [x] First-pass function finder, C emitter skeleton (small integer subset)
 - [x] First full `extract → recomp → build` run on a real machine
-  (2026-12-02: 1,718 functions, 38.6% of instructions translated; stops at
+  (1,718 functions, 38.6% of instructions translated; stops at
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
 - [ ] Confirm `ERDATA.BIN` table units, write an unpacker
 
-## Step 1: recompiler (weeks 2–8) ← current
+## Step 1: recompiler ← current
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
   (53.1% of instructions translated; tests compile and run the generated C)
 - [x] Full integer + 64-bit ops, HI/LO, mult/div, loads/stores incl. `lq`/`sq` and
@@ -23,7 +23,7 @@
 - [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
-## Step 2: kernel and I/O replacements (months 2–4)
-## Step 3: graphics (months 3–6)
+## Step 2: kernel and I/O replacements
+## Step 3: graphics
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
