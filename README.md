@@ -2,7 +2,11 @@
 
 A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC program.
 
-> **Status:** project skeleton. Nothing is playable yet. See [docs/progress.md](docs/progress.md).
+> **Status:** early recompiler work. Nothing is playable yet. The recompiler translates
+> 98.9% of the game's instructions; the result compiles and starts running, but stops
+> during startup. The main gaps are the VU0 vector instructions, finding every function
+> (jump tables, function pointers, tail calls) and the PS2 kernel. See
+> [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
@@ -19,7 +23,7 @@ and compile it into a native executable on your machine.
 
 ```sh
 # 1. Copy the game files out of your disc image (checks it is the supported version)
-cargo xtask extract path/to/game
+cargo xtask extract path/to/eternal-ring.iso
 
 # 2. Translate the game's code into C (written to generated/)
 cargo xtask recomp
@@ -44,6 +48,11 @@ cargo xtask run
 
 `game/` (your extracted files) and `generated/` (recompiler output) are created locally
 and are ignored by git.
+
+## Tests
+
+`cargo test` needs no game data: the recompiler tests assemble small instruction
+sequences, translate them, and compile and run the generated C with clang.
 
 ## Legal
 
