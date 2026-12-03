@@ -8,7 +8,8 @@
 - [x] First full `extract → recomp → build` run on a real machine
   (1,718 functions, 38.6% of instructions translated; stops at
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
-- [ ] Confirm `ERDATA.BIN` table units, write an unpacker
+- [x] Confirm `ERDATA.BIN` table units: sectors, after a 16-sector header (see findings)
+- [ ] `ERDATA.BIN` unpacker (`formats::erdata` needs fixing first)
 
 ## Step 1: recompiler
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
@@ -58,7 +59,29 @@
   (0x001D1BC0): it sends the IOP the RPC init command through SifSetDma (119,
   unimplemented) and loops on `sceSifGetSreg(0)` (0x001D3FE0), waiting for the
   IOP's reply
-- [ ] SIF: the SDK's RPC calls replaced in Rust (hooks)
+- [x] Hooks: a `[[hook]]` function becomes a stub calling `rt_hook`, so direct
+  calls and calls through pointers reach the runtime; names are checked at
+  startup. Callbacks a hook queues (RPC end functions) run when it returns,
+  with the game's registers put back, like an interrupt handler
+- [x] SIF RPC client hooked: `sceSifInitRpc` (0x001D1BC0; still runs the game's
+  `sceSifInitCmd` once per initialisation), `sceSifBindRpc` (0x001D21F8),
+  `sceSifCallRpc` (0x001D23A8). Calls finish at once and are logged by server
+  ID: CDVDFSV, LOADFILE, FILEIO, IOP heap, PADMAN, MCSERV, SDRDRV, FSIOPSND
+  (0x1010). SifSetDma/SifDmaStat (119/118) finish at once: commands to the IOP
+  are logged, other data is dropped until IOP memory exists. The console
+  `write` (0x001D0660, Deci2 on a dev kit) prints the game's `printf` as
+  `[game]` lines. Startup gets through the IOP reboot (`sceSifResetIop`,
+  0x001D3A98) and module loading, then loops on `sceCdSearchFile`
+  (0x001D8700) for `\ERDATA.BIN;1` in 0x001C1580: no service answers yet
+- [x] CDVDFSV: a disc made from the files in `game/`, laid out in path order
+  (not the real disc's sector numbers: the game only reads relative to what
+  `sceCdSearchFile` returns). Init, disk ready, disc type (PS2 DVD), file
+  search, 2048-byte sector reads straight into the EE buffer, seek/standby/
+  stop/pause; server 0x596 (held until an event) stays pending. The game finds
+  `\ERDATA.BIN;1` and loads its table, gets through libmc's init (MCSERV's
+  version check fails: "libmc: too old release of mcserv.irx") and stops at
+  the first VU0 instruction, `cfc2 v0, $28` (VU0 FBRST) at 0x001D5218
+- [ ] SIF services: LOADFILE, FILEIO, PADMAN, MCSERV
 - [ ] Threads, semaphores, the vsync interrupt
 ## Step 3: graphics
 ## Step 4: audio

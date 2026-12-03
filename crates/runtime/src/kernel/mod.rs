@@ -15,13 +15,10 @@ pub use names::name;
 pub use thread::MainThread;
 
 use crate::Ctx;
+use crate::ctx::reg::{A0, V1};
 use crate::mem::{Memory, RAM_SIZE};
 use crate::sif::Sif;
 use std::collections::BTreeMap;
-
-const V0: usize = 2;
-const V1: usize = 3;
-const A0: usize = 4;
 
 pub struct Kernel {
     /// The game's `argv`: the BOOT2 path from SYSTEM.CNF, as when booted from disc.
@@ -70,9 +67,12 @@ impl Kernel {
             62 => self.main_thread_or_default().heap_end as i32,
             // The caches are not emulated.
             100 | -104 => 0,
-            // SifSetDChain: points the SIF0 DMA channel at the EE's command
-            // buffer. The IOP's modules are replaced, so nothing arrives by DMA.
-            120 | -120 => 0,
+            // SifStopDma, SifSetDChain: stop the SIF0 DMA channel, point it at
+            // the EE's command buffer. The IOP's modules are replaced, so
+            // nothing arrives by DMA.
+            107 | 120 | -120 => 0,
+            118 | -118 => sif.dma_stat(arg[0]),
+            119 | -119 => sif.set_dma(mem, arg[0], arg[1]) as i32,
             121 => {
                 sif.set_reg(arg[0], arg[1]);
                 0
@@ -93,8 +93,7 @@ impl Kernel {
                 0
             }
         };
-        // Results are 32-bit, sign-extended like every 32-bit value in a register.
-        ctx.gpr[V0].lo = i64::from(result) as u64;
+        ctx.set_return(result);
     }
 
     /// A game that calls `SetupHeap` first gets a stack-less main thread.
@@ -113,8 +112,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const T0: usize = 8;
+    use crate::ctx::reg::{T0, V0};
 
     struct Machine {
         kernel: Kernel,
@@ -187,6 +185,14 @@ mod tests {
         m.syscall(121, &[0x8000_0001, 0x01B7_6758]);
         assert_eq!(m.syscall(122, &[0x8000_0001]), 0x01B7_6758);
         assert_eq!(m.syscall(120, &[]), 0);
+    }
+
+    #[test]
+    fn sif_dma_is_done_at_once() {
+        let mut m = Machine::new();
+        let id = m.syscall(119, &[0x0001_0000, 0]);
+        assert_ne!(id, 0);
+        assert_eq!(m.syscall(118, &[id as u32]), u64::MAX);
     }
 
     #[test]

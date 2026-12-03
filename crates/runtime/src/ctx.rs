@@ -26,7 +26,19 @@ pub const STATUS_AT_ENTRY: u32 = 0x7000_0C01;
 /// Processor revision read from PRId (R5900 rev 2.0, as in PCSX2).
 pub const PRID: u32 = 0x2E20;
 
+/// GPR numbers, as the code uses them (the EE's EABI).
+pub mod reg {
+    pub const V0: usize = 2;
+    pub const V1: usize = 3;
+    /// Arguments 0-3; arguments 4-7 are in $t0-$t3, the registers that follow.
+    pub const A0: usize = 4;
+    pub const T0: usize = 8;
+    pub const SP: usize = 29;
+    pub const RA: usize = 31;
+}
+
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub struct Ctx {
     /// General-purpose registers. `gpr[0]` must always read as zero.
     pub gpr: [U128; 32],
@@ -105,6 +117,19 @@ impl Ctx {
             scratchpad: core::ptr::null_mut(),
             rt: core::ptr::null_mut(),
         }
+    }
+}
+
+impl Ctx {
+    /// Argument `n` (0-7) of a call: $a0-$a3, then $t0-$t3.
+    pub fn arg(&self, n: usize) -> u32 {
+        assert!(n < 8, "argument {n} is on the stack");
+        self.gpr[reg::A0 + n].lo as u32
+    }
+
+    /// Returns a 32-bit result in $v0, sign-extended like every 32-bit value in a register.
+    pub fn set_return(&mut self, value: i32) {
+        self.gpr[reg::V0].lo = i64::from(value) as u64;
     }
 }
 

@@ -21,6 +21,7 @@ void rt_read128(Ctx *ctx, uint32_t addr, U128 *out);
 void rt_write128(Ctx *ctx, uint32_t addr, const U128 *v);
 void rt_syscall(Ctx *ctx);
 void rt_call_indirect(Ctx *ctx, uint32_t addr); /* ctx->pc = address of the jump */
+void rt_hook(Ctx *ctx, uint32_t index);         /* index into recomp_hooks */
 _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word);
 _Noreturn void rt_break(Ctx *ctx, uint32_t pc, uint32_t code);
 uint32_t rt_cycles(Ctx *ctx); /* EE cycles since start (294.912 MHz), wrapping */
@@ -32,6 +33,14 @@ typedef struct FuncEntry {
 } FuncEntry;
 extern const FuncEntry recomp_funcs[];
 extern const size_t recomp_func_count;
+
+/* Functions replaced by the runtime: `name` is the runtime's implementation. */
+typedef struct HookEntry {
+    uint32_t addr;
+    const char *name;
+} HookEntry;
+extern const HookEntry recomp_hooks[];
+extern const size_t recomp_hook_count;
 
 /* ---- Registers ---- */
 #define GPR64(ctx, r) ((ctx)->gpr[(r)].lo)
