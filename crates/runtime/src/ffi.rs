@@ -4,7 +4,7 @@
 //! `ctx->ram` directly. These handle everything else (kernel segments,
 //! scratchpad, hardware registers), plus syscalls and indirect calls.
 
-use crate::ctx::U128;
+use crate::ctx::{U128, reg};
 use crate::{Ctx, Runtime};
 
 /// # Safety
@@ -85,6 +85,41 @@ pub unsafe extern "C" fn rt_call_indirect(ctx: *mut Ctx, addr: u32) {
         ))
     });
     unsafe { func(ctx) }
+}
+
+/// A hooked function: `index` is its place in the generated `recomp_hooks`.
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_hook(ctx: *mut Ctx, index: u32) {
+    let rt = unsafe { rt(ctx) };
+    let hook = rt.hook(index).unwrap_or_else(|| fatal(format_args!("no hook number {index}")));
+    hook(unsafe { &mut *ctx }, rt);
+    unsafe { run_callbacks(ctx) };
+}
+
+/// Runs the callbacks hooks queued, the way the kernel runs an interrupt
+/// handler: on the game's stack (below its frame, so nothing live), with
+/// every register put back afterwards.
+///
+/// # Safety
+/// `ctx` must be the live context created by [`Runtime::run`].
+pub(crate) unsafe fn run_callbacks(ctx: *mut Ctx) {
+    // Each `rt(ctx)` borrow ends before game code runs, as that code makes its own.
+    while let Some(cb) = unsafe { rt(ctx) }.next_callback() {
+        let func = unsafe { rt(ctx) }
+            .lookup(cb.func)
+            .unwrap_or_else(|| fatal(format_args!("callback 0x{:08X}: no translated function starts there", cb.func)));
+        let saved = unsafe { (*ctx).clone() };
+        unsafe {
+            (*ctx).gpr[reg::A0].lo = i64::from(cb.arg as i32) as u64;
+            (*ctx).gpr[reg::RA].lo = 0;
+            (*ctx).pc = cb.func;
+            func(ctx);
+            *ctx = saved;
+        }
+    }
 }
 
 /// Instructions the recompiler does not translate yet.

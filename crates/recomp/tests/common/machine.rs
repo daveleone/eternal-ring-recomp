@@ -7,12 +7,16 @@ use super::asm::{BASE, at};
 use recomp::analysis::{self, Analysis, Code, Function};
 use recomp::codegen::{self, Options};
 use recomp::config::Recomp;
+use std::collections::BTreeMap;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct Program {
     words: Vec<u32>,
+    /// Function start -> runtime name. The harness's `rt_hook` sets $v0 to the
+    /// hook's address and $v1 to the length of its name.
+    hooks: BTreeMap<u32, String>,
     /// `None`: found by the recompiler's analysis.
     function_starts: Option<Vec<usize>>,
     /// The words after these are data, loaded into RAM at their address.
@@ -81,12 +85,23 @@ impl Program {
     }
 
     pub fn with_functions(words: &[u32], function_starts: &[usize]) -> Self {
-        Program { words: words.to_vec(), function_starts: Some(function_starts.to_vec()), code_words: words.len() }
+        Program {
+            words: words.to_vec(),
+            hooks: BTreeMap::new(),
+            function_starts: Some(function_starts.to_vec()),
+            code_words: words.len(),
+        }
     }
 
     /// Code then data, with functions found by the analysis from the first instruction.
     pub fn analyzed(code: &[u32], data: &[u32]) -> Self {
-        Program { words: [code, data].concat(), function_starts: None, code_words: code.len() }
+        Program { words: [code, data].concat(), hooks: BTreeMap::new(), function_starts: None, code_words: code.len() }
+    }
+
+    /// Replaces the function starting at instruction `index` with a hook.
+    pub fn hook(mut self, index: usize, name: &str) -> Self {
+        self.hooks.insert(at(index), name.to_string());
+        self
     }
 
     pub fn analysis(&self) -> Analysis {
@@ -102,16 +117,21 @@ impl Program {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// Writes the generated C into `dir`.
+    pub fn emit(&self, dir: &Path) -> anyhow::Result<codegen::Stats> {
+        let bytes = self.bytes();
+        let code = Code::new(BASE, &bytes, BASE, at(self.code_words)).unwrap();
+        let options = Options { functions_per_file: 64, hooks: self.hooks.clone() };
+        codegen::emit(&code, &self.analysis(), &options, dir)
+    }
+
     /// `name` must be unique per test: it names the build directory.
     pub fn build(&self, name: &str) -> Built {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("exec").join(name);
         let generated = dir.join("generated");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let bytes = self.bytes();
-        let code = Code::new(BASE, &bytes, BASE, at(self.code_words)).unwrap();
-        let options = Options { functions_per_file: 64, hooks: Default::default() };
-        codegen::emit(&code, &self.analysis(), &options, &generated).unwrap();
+        self.emit(&generated).unwrap();
 
         std::fs::write(dir.join("harness.c"), HARNESS).unwrap();
         let exe = dir.join(if cfg!(windows) { "program.exe" } else { "program" });
@@ -169,6 +189,10 @@ impl Built {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(!output.status.success(), "test program should have stopped:\n{stdout}\n{}", self.code());
         stdout
+    }
+
+    pub fn generated(&self) -> &Path {
+        &self.generated
     }
 
     pub fn code(&self) -> String {
@@ -250,6 +274,12 @@ void rt_call_indirect(Ctx *ctx, uint32_t addr) {
     }
     printf("no function at %08x (jump from %08x)\n", addr, ctx->pc);
     exit(4);
+}
+
+void rt_hook(Ctx *ctx, uint32_t index) {
+    if (index >= recomp_hook_count) exit(6);
+    GPR64(ctx, 2) = recomp_hooks[index].addr;
+    GPR64(ctx, 3) = strlen(recomp_hooks[index].name);
 }
 
 _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word) {

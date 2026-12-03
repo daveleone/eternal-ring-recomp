@@ -1,14 +1,18 @@
 //! C code generation: `funcs.h` (prototypes), `funcs_NNN.c` (one
 //! `void f_XXXXXXXX(Ctx *ctx)` per function) and `table.c` (all functions by
-//! address, for the runtime). Untranslated instructions become
+//! address, and the hooks, for the runtime). Untranslated instructions become
 //! `rt_unimplemented`, so the output always compiles.
+//!
+//! A hooked function becomes a stub that calls `rt_hook` with its index in
+//! `recomp_hooks`. It stays in the function table, so calls reach it
+//! directly and through pointers alike.
 
 mod function;
 mod insn;
 mod mmi;
 
 use crate::analysis::{Analysis, Code, Function, JumpTable};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -35,7 +39,8 @@ impl Stats {
 
 struct Program<'a> {
     code: &'a Code<'a>,
-    /// Starts of functions translated to C; jumps elsewhere go through the runtime.
+    /// Starts of functions in the generated code (hook stubs included); jumps
+    /// elsewhere go through the runtime.
     translated: HashSet<u32>,
     /// Keyed by the address of the `jr`.
     jump_tables: &'a BTreeMap<u32, JumpTable>,
@@ -46,20 +51,35 @@ pub fn emit(code: &Code, analysis: &Analysis, options: &Options, out_dir: &Path)
     remove_old_output(out_dir)?;
 
     let functions = &analysis.functions;
-    let translated: Vec<&Function> = functions.iter().filter(|f| !options.hooks.contains_key(&f.start)).collect();
+    for (&addr, name) in &options.hooks {
+        ensure!(
+            functions.iter().any(|f| f.start == addr),
+            "hook at 0x{addr:08X}: no function starts there (add it under [[recomp.function]])"
+        );
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "hook at 0x{addr:08X}: `{name}` is not a valid runtime name (letters, digits, _)"
+        );
+    }
+    // A hook's index in `recomp_hooks`.
+    let hook_index: BTreeMap<u32, usize> = options.hooks.keys().enumerate().map(|(i, &a)| (a, i)).collect();
     let program =
-        Program { code, translated: translated.iter().map(|f| f.start).collect(), jump_tables: &analysis.jump_tables };
+        Program { code, translated: functions.iter().map(|f| f.start).collect(), jump_tables: &analysis.jump_tables };
 
-    write(out_dir, "funcs.h", &prototypes(&translated))?;
-    write(out_dir, "table.c", &table(&translated))?;
+    write(out_dir, "funcs.h", &prototypes(functions))?;
+    write(out_dir, "table.c", &table(functions, &options.hooks))?;
 
     let mut stats = Stats::default();
     for (n, chunk) in functions.chunks(options.functions_per_file.max(1)).enumerate() {
         let mut c = format!("{HEADER}#include \"funcs.h\"\n");
         for f in chunk {
             c.push('\n');
-            match options.hooks.get(&f.start) {
-                Some(runtime) => writeln!(c, "// f_{:08X}: hooked, implemented by runtime `{runtime}`", f.start)?,
+            match hook_index.get(&f.start) {
+                Some(i) => writeln!(
+                    c,
+                    "// Hooked: runtime `{}`.\nvoid f_{:08X}(Ctx *ctx) {{ rt_hook(ctx, {i}u); }}",
+                    options.hooks[&f.start], f.start
+                )?,
                 None => function::emit(&mut c, &program, f, &mut stats),
             }
         }
@@ -83,7 +103,7 @@ fn write(out_dir: &Path, name: &str, contents: &str) -> Result<()> {
     std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))
 }
 
-fn prototypes(functions: &[&Function]) -> String {
+fn prototypes(functions: &[Function]) -> String {
     let mut h = format!("{HEADER}#pragma once\n#include \"ps2recomp.h\"\n\n");
     for f in functions {
         let _ = writeln!(h, "void f_{:08X}(Ctx *ctx);", f.start);
@@ -91,11 +111,21 @@ fn prototypes(functions: &[&Function]) -> String {
     h
 }
 
-fn table(functions: &[&Function]) -> String {
+fn table(functions: &[Function], hooks: &BTreeMap<u32, String>) -> String {
     let mut t = format!("{HEADER}#include \"funcs.h\"\n\nconst FuncEntry recomp_funcs[] = {{\n");
     for f in functions {
         let _ = writeln!(t, "    {{0x{0:08X}u, f_{0:08X}}},", f.start);
     }
     t.push_str("};\nconst size_t recomp_func_count = sizeof(recomp_funcs) / sizeof(recomp_funcs[0]);\n");
+
+    // C has no empty arrays: without hooks the table holds one unused entry.
+    t.push_str("\nconst HookEntry recomp_hooks[] = {\n");
+    for (addr, name) in hooks {
+        let _ = writeln!(t, "    {{0x{addr:08X}u, \"{name}\"}},");
+    }
+    if hooks.is_empty() {
+        t.push_str("    {0u, \"\"},\n");
+    }
+    let _ = writeln!(t, "}};\nconst size_t recomp_hook_count = {};", hooks.len());
     t
 }

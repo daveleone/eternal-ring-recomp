@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, bail};
-use runtime::{FuncEntry, Runtime};
+use runtime::{FuncEntry, HookEntry, Runtime};
+use std::ffi::CStr;
 use std::path::PathBuf;
 
 #[cfg(has_game_code)]
 unsafe extern "C" {
     static recomp_funcs: [FuncEntry; 0];
     static recomp_func_count: usize;
+    static recomp_hooks: [HookEntry; 0];
+    static recomp_hook_count: usize;
 }
 
 fn translated_functions() -> &'static [FuncEntry] {
@@ -19,6 +22,26 @@ fn translated_functions() -> &'static [FuncEntry] {
     {
         &[]
     }
+}
+
+/// The generated hook table as `(address, runtime name)`.
+fn hooks() -> Result<Vec<(u32, &'static str)>> {
+    #[cfg(has_game_code)]
+    let table: &[HookEntry] = {
+        // SAFETY: generated/table.c defines both symbols; the table is
+        // `recomp_hook_count` entries long and never modified.
+        unsafe { std::slice::from_raw_parts((&raw const recomp_hooks).cast::<HookEntry>(), recomp_hook_count) }
+    };
+    #[cfg(not(has_game_code))]
+    let table: &[HookEntry] = &[];
+    table
+        .iter()
+        .map(|h| {
+            // SAFETY: each name is a string literal in generated/table.c.
+            let name = unsafe { CStr::from_ptr(h.name) }.to_str();
+            Ok((h.addr, name.with_context(|| format!("hook at 0x{:08X} has a name that is not UTF-8", h.addr))?))
+        })
+        .collect()
 }
 
 fn main() -> Result<()> {
@@ -43,7 +66,7 @@ fn main() -> Result<()> {
         formats::system_cnf::boot_path(&cnf).with_context(|| format!("no BOOT2 in {}", cnf_path.display()))?;
 
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
-    let mut rt = Runtime::new(funcs, boot_path);
+    let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.load_elf(&elf)?;
     rt.run(elf.entry)
 }

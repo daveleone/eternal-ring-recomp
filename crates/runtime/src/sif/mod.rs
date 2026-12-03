@@ -12,6 +12,9 @@
 //! Everything except audio is replaced by plain Rust, so no IOP code runs
 //! for them.
 
+mod dma;
+pub mod rpc;
+
 /// `SifGetReg`/`SifSetReg` numbers of the hardware registers (0x1000_F200...).
 const MSCOM: u32 = 1;
 const SMCOM: u32 = 2;
@@ -47,11 +50,20 @@ pub struct Sif {
     /// The kernel's registers (`0x8000_0000 | n`): the command and RPC
     /// libraries keep their state here, so it survives a reinitialisation.
     system: [u32; SYSTEM_COUNT],
+    dma: dma::Dma,
+    pub rpc: rpc::Rpc,
 }
 
 impl Default for Sif {
     fn default() -> Self {
-        Sif { mscom: 0, msflag: 0, smflag: BOOTED, system: [0; SYSTEM_COUNT] }
+        Sif {
+            mscom: 0,
+            msflag: 0,
+            smflag: BOOTED,
+            system: [0; SYSTEM_COUNT],
+            dma: dma::Dma::default(),
+            rpc: rpc::Rpc::default(),
+        }
     }
 }
 

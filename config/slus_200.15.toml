@@ -56,6 +56,22 @@ functions_per_file = 64
 # entries = 12
 
 # Functions replaced by Rust implementations in the runtime instead of being translated.
-# [[hook]]
-# address = 0x00140000
-# runtime = "fmv_play"
+# `runtime` names the implementation (crates/runtime/src/hooks.rs).
+
+# SIF RPC client (Sony's libkernl): every call to the IOP's modules goes through these.
+[[hook]]
+address = 0x001D1BC0 # sceSifInitRpc
+runtime = "sif_init_rpc"
+
+[[hook]]
+address = 0x001D21F8 # sceSifBindRpc
+runtime = "sif_bind_rpc"
+
+[[hook]]
+address = 0x001D23A8 # sceSifCallRpc
+runtime = "sif_call_rpc"
+
+# The C library's console write (fd 1 and 2), sent to the debugger over Deci2.
+[[hook]]
+address = 0x001D0660
+runtime = "tty_write"
