@@ -293,7 +293,9 @@ fn written(insn: Insn) -> [Option<usize>; 2] {
         | SubS | MulS | DivS | SqrtS | AbsS | MovS | NegS | RsqrtS | AddaS | SubaS | MulaS | MaddS | MsubS | MaddaS
         | MsubaS | CvtWS | MaxS | MinS | CfS | CEqS | CLtS | CLeS | CvtSW | Ei | Di => [None, None],
         Addi | Addiu | Slti | Sltiu | Andi | Ori | Xori | Lui | Daddi | Daddiu | Lb | Lh | Lwl | Lw | Lbu | Lhu
-        | Lwr | Lwu | Ld | Ldl | Ldr | Lq | Mfc1 | Cfc1 | Mfc0 => [Some(insn.rt()), None],
+        | Lwr | Lwu | Ld | Ldl | Ldr | Lq | Mfc1 | Cfc1 | Mfc0 | Qmfc2 | Cfc2 => [Some(insn.rt()), None],
+        // The rest of COP2 is VU0, with registers of its own.
+        _ if insn.op() == 0x12 => [None, None],
         // SPECIAL and MMI instructions write rd if anything.
         _ if insn.op() == 0x00 || insn.op() == 0x1C => [Some(insn.rd()), None],
         _ => [Some(insn.rd()), Some(insn.rt())],

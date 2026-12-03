@@ -48,6 +48,28 @@ impl Insn {
     pub fn fd(self) -> usize {
         self.sa() as usize
     }
+    /// VU0 macro instructions (COP2) use the FPU's register fields, `ft`,
+    /// `fs` and `fd`, for VF and VI registers alike, plus the ones below.
+    ///
+    /// The lanes written, x = 8, y = 4, z = 2, w = 1 (the order of the MAC flags).
+    #[inline]
+    pub fn dest(self) -> u32 {
+        (self.0 >> 21) & 0xF
+    }
+    /// The lane of `ft` broadcast to every lane (x = 0 ... w = 3).
+    #[inline]
+    pub fn bc(self) -> usize {
+        (self.0 & 3) as usize
+    }
+    /// The lanes of `fs` and `ft` that VDIV, VSQRT and VRSQRT read.
+    #[inline]
+    pub fn fsf(self) -> usize {
+        ((self.0 >> 21) & 3) as usize
+    }
+    #[inline]
+    pub fn ftf(self) -> usize {
+        ((self.0 >> 23) & 3) as usize
+    }
     /// Code field of BREAK and SYSCALL.
     #[inline]
     pub fn code(self) -> u32 {

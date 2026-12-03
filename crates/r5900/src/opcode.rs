@@ -86,8 +86,30 @@ opcodes! {
     Pmadduw => "pmadduw", Psravw => "psravw", Pmthi => "pmthi", Pmtlo => "pmtlo", Pinteh => "pinteh",
     Pmultuw => "pmultuw", Pdivuw => "pdivuw", Pcpyud => "pcpyud", Por => "por", Pnor => "pnor",
     Pexch => "pexch", Pcpyh => "pcpyh", Pexcw => "pexcw",
-    // Not decoded further yet
-    Cop2 => "cop2",
+    // COP2 (VU0 macro mode). Transfers, then upper (FMAC) and lower instructions;
+    // for the ...Bc forms the disassembler adds the broadcast lane to the name.
+    Qmfc2 => "qmfc2", Cfc2 => "cfc2", Qmtc2 => "qmtc2", Ctc2 => "ctc2",
+    VaddBc => "vadd", VsubBc => "vsub", VmaddBc => "vmadd", VmsubBc => "vmsub",
+    VmaxBc => "vmax", VminiBc => "vmini", VmulBc => "vmul",
+    Vaddq => "vaddq", Vsubq => "vsubq", Vmulq => "vmulq", Vmaddq => "vmaddq", Vmsubq => "vmsubq",
+    Vaddi => "vaddi", Vsubi => "vsubi", Vmuli => "vmuli", Vmaddi => "vmaddi", Vmsubi => "vmsubi",
+    Vmaxi => "vmaxi", Vminii => "vminii",
+    Vadd => "vadd", Vsub => "vsub", Vmul => "vmul", Vmadd => "vmadd", Vmsub => "vmsub",
+    Vmax => "vmax", Vmini => "vmini", Vopmsub => "vopmsub",
+    VaddaBc => "vadda", VsubaBc => "vsuba", VmulaBc => "vmula", VmaddaBc => "vmadda", VmsubaBc => "vmsuba",
+    Vaddaq => "vaddaq", Vsubaq => "vsubaq", Vmulaq => "vmulaq", Vmaddaq => "vmaddaq", Vmsubaq => "vmsubaq",
+    Vaddai => "vaddai", Vsubai => "vsubai", Vmulai => "vmulai", Vmaddai => "vmaddai", Vmsubai => "vmsubai",
+    Vadda => "vadda", Vsuba => "vsuba", Vmula => "vmula", Vmadda => "vmadda", Vmsuba => "vmsuba",
+    Vopmula => "vopmula",
+    Vitof0 => "vitof0", Vitof4 => "vitof4", Vitof12 => "vitof12", Vitof15 => "vitof15",
+    Vftoi0 => "vftoi0", Vftoi4 => "vftoi4", Vftoi12 => "vftoi12", Vftoi15 => "vftoi15",
+    Vabs => "vabs", Vclipw => "vclipw", Vnop => "vnop", Vmove => "vmove", Vmr32 => "vmr32",
+    Vdiv => "vdiv", Vsqrt => "vsqrt", Vrsqrt => "vrsqrt", Vwaitq => "vwaitq",
+    Viadd => "viadd", Visub => "visub", Viaddi => "viaddi", Viand => "viand", Vior => "vior",
+    Vlqi => "vlqi", Vsqi => "vsqi", Vlqd => "vlqd", Vsqd => "vsqd",
+    Vmtir => "vmtir", Vmfir => "vmfir", Vilwr => "vilwr", Viswr => "viswr",
+    Vrnext => "vrnext", Vrget => "vrget", Vrinit => "vrinit", Vrxor => "vrxor",
+    Vcallms => "vcallms", Vcallmsr => "vcallmsr",
     Unknown => "unknown",
 }
 
@@ -241,7 +263,125 @@ fn coprocessor(cop: u32, insn: Insn) -> Opcode {
         (_, 0x08) => BRANCHES[cop as usize].get(insn.rt()).copied().unwrap_or(Unknown),
         (0, _) => cop0(insn),
         (1, fmt) => fpu(fmt, insn.funct()),
-        _ => Cop2,
+        _ => cop2(insn),
+    }
+}
+
+/// COP2: register transfers, or with the CO bit (25) a VU0 macro instruction.
+/// Transfers carry an interlock bit (bit 0) that does not change what they do.
+fn cop2(insn: Insn) -> Opcode {
+    use Opcode::*;
+    if insn.0 & (1 << 25) != 0 {
+        return match insn.funct() {
+            0x3C..=0x3F => vu_special2((insn.funct() & 3) | (insn.sa() << 2)),
+            funct => vu_special1(funct),
+        };
+    }
+    match insn.rs() {
+        0x01 => Qmfc2,
+        0x02 => Cfc2,
+        0x05 => Qmtc2,
+        0x06 => Ctc2,
+        _ => Unknown,
+    }
+}
+
+fn vu_special1(funct: u32) -> Opcode {
+    use Opcode::*;
+    match funct {
+        0x00..=0x03 => VaddBc,
+        0x04..=0x07 => VsubBc,
+        0x08..=0x0B => VmaddBc,
+        0x0C..=0x0F => VmsubBc,
+        0x10..=0x13 => VmaxBc,
+        0x14..=0x17 => VminiBc,
+        0x18..=0x1B => VmulBc,
+        0x1C => Vmulq,
+        0x1D => Vmaxi,
+        0x1E => Vmuli,
+        0x1F => Vminii,
+        0x20 => Vaddq,
+        0x21 => Vmaddq,
+        0x22 => Vaddi,
+        0x23 => Vmaddi,
+        0x24 => Vsubq,
+        0x25 => Vmsubq,
+        0x26 => Vsubi,
+        0x27 => Vmsubi,
+        0x28 => Vadd,
+        0x29 => Vmadd,
+        0x2A => Vmul,
+        0x2B => Vmax,
+        0x2C => Vsub,
+        0x2D => Vmsub,
+        0x2E => Vopmsub,
+        0x2F => Vmini,
+        0x30 => Viadd,
+        0x31 => Visub,
+        0x32 => Viaddi,
+        0x34 => Viand,
+        0x35 => Vior,
+        0x38 => Vcallms,
+        0x39 => Vcallmsr,
+        _ => Unknown,
+    }
+}
+
+/// Function fields 0x3C-0x3F: the low two bits and bits 10-6 together pick the instruction.
+fn vu_special2(index: u32) -> Opcode {
+    use Opcode::*;
+    match index {
+        0x00..=0x03 => VaddaBc,
+        0x04..=0x07 => VsubaBc,
+        0x08..=0x0B => VmaddaBc,
+        0x0C..=0x0F => VmsubaBc,
+        0x10 => Vitof0,
+        0x11 => Vitof4,
+        0x12 => Vitof12,
+        0x13 => Vitof15,
+        0x14 => Vftoi0,
+        0x15 => Vftoi4,
+        0x16 => Vftoi12,
+        0x17 => Vftoi15,
+        0x18..=0x1B => VmulaBc,
+        0x1C => Vmulaq,
+        0x1D => Vabs,
+        0x1E => Vmulai,
+        0x1F => Vclipw,
+        0x20 => Vaddaq,
+        0x21 => Vmaddaq,
+        0x22 => Vaddai,
+        0x23 => Vmaddai,
+        0x24 => Vsubaq,
+        0x25 => Vmsubaq,
+        0x26 => Vsubai,
+        0x27 => Vmsubai,
+        0x28 => Vadda,
+        0x29 => Vmadda,
+        0x2A => Vmula,
+        0x2C => Vsuba,
+        0x2D => Vmsuba,
+        0x2E => Vopmula,
+        0x2F => Vnop,
+        0x30 => Vmove,
+        0x31 => Vmr32,
+        0x34 => Vlqi,
+        0x35 => Vsqi,
+        0x36 => Vlqd,
+        0x37 => Vsqd,
+        0x38 => Vdiv,
+        0x39 => Vsqrt,
+        0x3A => Vrsqrt,
+        0x3B => Vwaitq,
+        0x3C => Vmtir,
+        0x3D => Vmfir,
+        0x3E => Vilwr,
+        0x3F => Viswr,
+        0x40 => Vrnext,
+        0x41 => Vrget,
+        0x42 => Vrinit,
+        0x43 => Vrxor,
+        _ => Unknown,
     }
 }
 

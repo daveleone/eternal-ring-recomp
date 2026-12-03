@@ -307,6 +307,7 @@ int main(int argc, char **argv) {
     if (argc < 3 || !ctx.ram) return 2;
     uint32_t entry = (uint32_t)strtoul(argv[1], NULL, 16);
     ctx.fcr31 = (uint32_t)strtoul(argv[2], NULL, 16);
+    ctx.vf[0][3] = 1.0f; /* VF0 is (0, 0, 0, 1), as in Ctx::new */
     for (int i = 3; i < argc; i++) {
         char *end;
         if (argv[i][0] == '@') {
