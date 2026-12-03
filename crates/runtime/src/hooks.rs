@@ -1,7 +1,7 @@
 //! Game functions the runtime replaces. `[[hook]]` in the config names one
 //! of these; the recompiler then emits a stub that calls `rt_hook`.
 
-use crate::{Ctx, Runtime, sif, tty};
+use crate::{Ctx, Runtime, fmv, sif, tty};
 
 /// Runs in place of the game's function; the game's caller resumes when it
 /// returns. Arguments and results are in `Ctx`, as for the original.
@@ -12,6 +12,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("sif_bind_rpc", sif::rpc::bind),
     ("sif_call_rpc", sif::rpc::call),
     ("tty_write", tty::write),
+    ("fmv_play", fmv::play),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {

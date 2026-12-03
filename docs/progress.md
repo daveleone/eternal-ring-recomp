@@ -133,8 +133,16 @@
   thread that only yields (0x001C5798) and the decoder thread (0x001C8B48),
   which polls the IPU (`IPU_CMD`, `IPU_CTRL`) for MPEG data that never
   comes. The game's vblank handler 0x001C6E30 runs at the field rate
+- [x] Movies skipped: the game's movie player (0x001C4FF0, `play(name,
+  buffer, size, flag)`) is hooked and returns as if the movie had ended;
+  every caller goes on the same way. Startup gets through the logo
+  (`AGETEC.PSS`) and, 5 s later, the intro (`EROPEN.PSS`), then waits 22 s
+  as a title screen does when nobody presses Start, and starts over: the
+  logo and the demo (`ERDEMO.PSS`), then the logo and the intro. It draws
+  all along (GIF and VIF1 DMA, GS registers), which nothing shows yet.
+  Sound setup sends SDRDRV and FSIOPSND calls that nothing answers
 - [ ] SIF services: LOADFILE, FILEIO, PADMAN
-- [ ] Movies: the IPU decodes MPEG-2 from the `.PSS` files
 ## Step 3: graphics
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
+- [ ] Movies played with ffmpeg from the movie player's hook

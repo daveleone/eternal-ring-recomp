@@ -75,3 +75,8 @@ runtime = "sif_call_rpc"
 [[hook]]
 address = 0x001D0660
 runtime = "tty_write"
+
+# The game's movie player: every .PSS goes through it, so the IPU never runs.
+[[hook]]
+address = 0x001C4FF0
+runtime = "fmv_play"
