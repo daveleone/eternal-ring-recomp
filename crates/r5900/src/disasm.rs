@@ -26,7 +26,8 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         Mthi | Mtlo | Mtsa | Jr => format!("{name} {rs}"),
         Jalr => format!("{name} {rd}, {rs}"),
         Div | Divu | Tge | Tgeu | Tlt | Tltu | Teq | Tne => format!("{name} {rs}, {rt}"),
-        Syscall | Break | Sync => name.into(),
+        Break if insn.code() != 0 => format!("{name} {}", insn.code()),
+        Syscall | Break | Sync | Tlbr | Tlbwi | Tlbwr | Tlbp | Eret | Ei | Di => name.into(),
 
         Addi | Addiu | Slti | Sltiu | Daddi | Daddiu => format!("{name} {rt}, {rs}, {simm}"),
         Andi | Ori | Xori => format!("{name} {rt}, {rs}, 0x{imm:X}"),
@@ -54,7 +55,8 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         AbsS | MovS | NegS | CvtWS | CvtSW => format!("{name} $f{fd}, $f{fs}"),
         Mfc1 | Mtc1 => format!("{name} {rt}, $f{fs}"),
         Cfc1 | Ctc1 => format!("{name} {rt}, ${fs}"),
+        Mfc0 | Mtc0 => format!("{name} {rt}, ${}", insn.rd()),
 
-        Cop0 | Cop2 | Mmi | Unknown => format!(".word 0x{:08X}", insn.0),
+        Cop2 | Mmi | Unknown => format!(".word 0x{:08X}", insn.0),
     }
 }

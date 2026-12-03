@@ -99,6 +99,30 @@ pub unsafe extern "C" fn rt_unimplemented(_ctx: *mut Ctx, pc: u32, word: u32) ->
     ));
 }
 
+/// BREAK instruction: a trap the game only reaches when something went wrong.
+/// GCC emits `break 7` after a division whose divisor turned out to be zero.
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_break(_ctx: *mut Ctx, pc: u32, code: u32) -> ! {
+    let reason = match code {
+        6 => " (overflow check)",
+        7 => " (division by zero check)",
+        _ => "",
+    };
+    fatal(format_args!("break {code} at 0x{pc:08X}{reason}"));
+}
+
+/// EE cycles since the runtime started, for the COP0 Count register.
+///
+/// # Safety
+/// Called only from generated code with a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cycles(ctx: *mut Ctx) -> u32 {
+    unsafe { rt(ctx) }.cycles()
+}
+
 /// Stop the game with a message. Panicking is not an option here: these
 /// functions are called from C, and a panic cannot unwind through C frames
 /// (it aborts with a confusing second message).

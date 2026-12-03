@@ -14,6 +14,18 @@ pub struct U128 {
     pub hi: u64,
 }
 
+pub const COP0_COUNT: usize = 9;
+pub const COP0_STATUS: usize = 12;
+pub const COP0_PRID: usize = 15;
+
+/// Status.EIE: master interrupt enable, set by EI and cleared by DI.
+pub const STATUS_EIE: u32 = 1 << 16;
+/// Status when the game starts: COP0-2 usable, INT0 (INTC) and INT1 (DMAC)
+/// unmasked, IE set, EIE clear. The startup code enables interrupts with EI.
+pub const STATUS_AT_ENTRY: u32 = 0x7000_0C01;
+/// Processor revision read from PRId (R5900 rev 2.0, as in PCSX2).
+pub const PRID: u32 = 0x2E20;
+
 #[repr(C, align(16))]
 pub struct Ctx {
     /// General-purpose registers. `gpr[0]` must always read as zero.
@@ -21,7 +33,8 @@ pub struct Ctx {
     /// HI/LO. The upper halves are the R5900's HI1/LO1 (pipeline 1 multiply/divide).
     pub hi: U128,
     pub lo: U128,
-    /// Shift amount register (QFSRV).
+    /// Shift amount register for QFSRV, in bytes (0-15). MFSA/MTSA only save
+    /// and restore it, so the unit is ours to choose.
     pub sa: u32,
     /// Address of the instruction being executed, kept up to date at calls and
     /// at anything that may need it (syscalls, exceptions, debug output).
@@ -45,6 +58,9 @@ pub struct Ctx {
     pub vu_mac: u32,
     pub vu_clip: u32,
     pub _pad2: u32,
+    /// COP0 registers, indexed by register number. `cop0[COP0_COUNT]` holds an
+    /// offset: Count reads as that plus the cycles elapsed (`rt_cycles`).
+    pub cop0: [u32; 32],
     /// Base of the 32 MB of main RAM, for the fast path in generated loads/stores.
     pub ram: *mut u8,
     /// Base of the 16 KB scratchpad RAM.
@@ -79,6 +95,12 @@ impl Ctx {
             vu_mac: 0,
             vu_clip: 0,
             _pad2: 0,
+            cop0: {
+                let mut cop0 = [0; 32];
+                cop0[COP0_STATUS] = STATUS_AT_ENTRY;
+                cop0[COP0_PRID] = PRID;
+                cop0
+            },
             ram: core::ptr::null_mut(),
             scratchpad: core::ptr::null_mut(),
             rt: core::ptr::null_mut(),
@@ -113,9 +135,10 @@ mod tests {
         assert_eq!(offset_of!(Ctx, vi), 1232);
         assert_eq!(offset_of!(Ctx, vu_q), 1296);
         assert_eq!(offset_of!(Ctx, vu_clip), 1312);
-        assert_eq!(offset_of!(Ctx, ram), 1320);
-        assert_eq!(offset_of!(Ctx, scratchpad), 1328);
-        assert_eq!(offset_of!(Ctx, rt), 1336);
-        assert_eq!(size_of::<Ctx>(), 1344);
+        assert_eq!(offset_of!(Ctx, cop0), 1320);
+        assert_eq!(offset_of!(Ctx, ram), 1448);
+        assert_eq!(offset_of!(Ctx, scratchpad), 1456);
+        assert_eq!(offset_of!(Ctx, rt), 1464);
+        assert_eq!(size_of::<Ctx>(), 1472);
     }
 }

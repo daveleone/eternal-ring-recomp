@@ -15,7 +15,7 @@ typedef struct U128 {
 typedef struct Ctx {
     U128 gpr[32];
     U128 hi, lo;          /* upper halves are HI1/LO1 */
-    uint32_t sa;
+    uint32_t sa;          /* QFSRV shift amount, in bytes (0-15) */
     uint32_t pc;
     uint32_t fcr31;
     uint32_t _pad0;
@@ -31,6 +31,7 @@ typedef struct Ctx {
     uint32_t vu_mac;
     uint32_t vu_clip;
     uint32_t _pad2;
+    uint32_t cop0[32];    /* COP0 registers; see COP0_* in ps2recomp.h */
     uint8_t *ram;         /* 32 MB main RAM */
     uint8_t *scratchpad;  /* 16 KB scratchpad */
     void *rt;             /* owning Rust Runtime, opaque here */
@@ -48,7 +49,8 @@ _Static_assert(offsetof(Ctx, vu_acc) == 1216, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vi) == 1232, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vu_q) == 1296, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vu_clip) == 1312, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, ram) == 1320, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, scratchpad) == 1328, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, rt) == 1336, "Ctx layout drifted from ctx.rs");
-_Static_assert(sizeof(Ctx) == 1344, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, cop0) == 1320, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, ram) == 1448, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, scratchpad) == 1456, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, rt) == 1464, "Ctx layout drifted from ctx.rs");
+_Static_assert(sizeof(Ctx) == 1472, "Ctx layout drifted from ctx.rs");

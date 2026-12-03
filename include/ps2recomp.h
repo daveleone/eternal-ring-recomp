@@ -22,6 +22,8 @@ void rt_write128(Ctx *ctx, uint32_t addr, const U128 *v);
 void rt_syscall(Ctx *ctx);
 void rt_call_indirect(Ctx *ctx, uint32_t addr); /* ctx->pc = address of the jump */
 _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word);
+_Noreturn void rt_break(Ctx *ctx, uint32_t pc, uint32_t code);
+uint32_t rt_cycles(Ctx *ctx); /* EE cycles since start (294.912 MHz), wrapping */
 
 /* ---- Function table exported by generated/table.c ---- */
 typedef struct FuncEntry {
@@ -77,6 +79,24 @@ static inline void MEM_WRITE128(Ctx *ctx, uint32_t a, U128 v) {
         memcpy(ctx->ram + a, &v, sizeof v);
     else
         rt_write128(ctx, a, &v);
+}
+
+/* ---- COP0 ----
+ * Registers live in ctx->cop0. EI/DI only flip Status.EIE (privilege is not
+ * modelled); the runtime checks it before delivering an interrupt. Count is
+ * derived from host time: ctx->cop0[COP0_COUNT] holds the offset that MTC0
+ * sets. The debug and performance counter registers are not supported. */
+#define COP0_COUNT  9
+#define COP0_STATUS 12
+#define COP0_PRID   15
+#define STATUS_EIE  (1u << 16)
+
+static inline uint32_t ps2_mfc0_count(Ctx *ctx) {
+    return ctx->cop0[COP0_COUNT] + rt_cycles(ctx);
+}
+
+static inline void ps2_mtc0_count(Ctx *ctx, uint32_t v) {
+    ctx->cop0[COP0_COUNT] = v - rt_cycles(ctx);
 }
 
 /* ---- Multiply and divide ----

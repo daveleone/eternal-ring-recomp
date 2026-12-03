@@ -48,6 +48,9 @@ opcodes! {
     Sb => "sb", Sh => "sh", Swl => "swl", Sw => "sw", Sdl => "sdl", Sdr => "sdr", Swr => "swr",
     Cache => "cache", Lwc1 => "lwc1", Pref => "pref", Lqc2 => "lqc2", Ld => "ld",
     Swc1 => "swc1", Sqc2 => "sqc2", Sd => "sd",
+    // COP0 (system control)
+    Mfc0 => "mfc0", Mtc0 => "mtc0", Tlbr => "tlbr", Tlbwi => "tlbwi", Tlbwr => "tlbwr", Tlbp => "tlbp",
+    Eret => "eret", Ei => "ei", Di => "di",
     // COP1 (FPU)
     Mfc1 => "mfc1", Cfc1 => "cfc1", Mtc1 => "mtc1", Ctc1 => "ctc1",
     AddS => "add.s", SubS => "sub.s", MulS => "mul.s", DivS => "div.s", SqrtS => "sqrt.s", AbsS => "abs.s",
@@ -56,7 +59,7 @@ opcodes! {
     CvtWS => "cvt.w.s", MaxS => "max.s", MinS => "min.s",
     CfS => "c.f.s", CEqS => "c.eq.s", CLtS => "c.lt.s", CLeS => "c.le.s", CvtSW => "cvt.s.w",
     // Not decoded further yet
-    Cop0 => "cop0", Cop2 => "cop2", Mmi => "mmi",
+    Cop2 => "cop2", Mmi => "mmi",
     Unknown => "unknown",
 }
 
@@ -208,9 +211,28 @@ fn coprocessor(cop: u32, insn: Insn) -> Opcode {
         [[Bc0f, Bc0t, Bc0fl, Bc0tl], [Bc1f, Bc1t, Bc1fl, Bc1tl], [Bc2f, Bc2t, Bc2fl, Bc2tl]];
     match (cop, insn.rs()) {
         (_, 0x08) => BRANCHES[cop as usize].get(insn.rt()).copied().unwrap_or(Unknown),
-        (0, _) => Cop0,
+        (0, _) => cop0(insn),
         (1, fmt) => fpu(fmt, insn.funct()),
         _ => Cop2,
+    }
+}
+
+/// MFC0/MTC0 of the debug (24) and performance counter (25) registers carry
+/// a selector in the low bits (MFBPC, MFPC...); those are not decoded.
+fn cop0(insn: Insn) -> Opcode {
+    use Opcode::*;
+    let plain_move = insn.0 & 0x7FF == 0;
+    match (insn.rs(), insn.funct()) {
+        (0x00, _) if plain_move => Mfc0,
+        (0x04, _) if plain_move => Mtc0,
+        (0x10, 0x01) => Tlbr,
+        (0x10, 0x02) => Tlbwi,
+        (0x10, 0x06) => Tlbwr,
+        (0x10, 0x08) => Tlbp,
+        (0x10, 0x18) => Eret,
+        (0x10, 0x38) => Ei,
+        (0x10, 0x39) => Di,
+        _ => Unknown,
     }
 }
 

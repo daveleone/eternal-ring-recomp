@@ -55,6 +55,11 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         Mflo => set64(rd, "ctx->lo.lo".into()),
         Mthi => format!("ctx->hi.lo = {};", dword(rs)),
         Mtlo => format!("ctx->lo.lo = {};", dword(rs)),
+        Mfsa => set64(rd, "ctx->sa".into()),
+        Mtsa => format!("ctx->sa = {};", word(rs)),
+        Mtsab => format!("ctx->sa = ({} ^ 0x{:X}u) & 15;", word(rs), imm & 15),
+        Mtsah => format!("ctx->sa = (({} ^ 0x{:X}u) & 7) << 1;", word(rs), imm & 7),
+
         Mult => multiply("ps2_mult", rd, rs, rt),
         Multu => multiply("ps2_multu", rd, rs, rt),
         Div => format!("ps2_div(ctx, {}, {});", word(rs), word(rt)),
@@ -94,6 +99,15 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         Cfc1 => set32(rt, "FPU_FCR0".into()),
         Ctc1 if fs == 31 => format!("ctx->fcr31 = {};", word(rt)),
         Ctc1 => ";".into(),
+
+        Mfc0 | Mtc0 if matches!(rd, COP0_DEBUG | COP0_PERF) => return None,
+        Mfc0 if rd == COP0_COUNT => set32(rt, "ps2_mfc0_count(ctx)".into()),
+        Mfc0 => set32(rt, format!("ctx->cop0[{rd}]")),
+        Mtc0 if rd == COP0_COUNT => format!("ps2_mtc0_count(ctx, {});", word(rt)),
+        Mtc0 if rd == COP0_PRID => ";".into(), // read-only
+        Mtc0 => format!("ctx->cop0[{rd}] = {};", word(rt)),
+        Ei => "ctx->cop0[COP0_STATUS] |= STATUS_EIE;".into(),
+        Di => "ctx->cop0[COP0_STATUS] &= ~STATUS_EIE;".into(),
 
         AddS => fpu(&fpr(fd), "ps2_add_s", &[fs, ft]),
         SubS => fpu(&fpr(fd), "ps2_sub_s", &[fs, ft]),
@@ -135,6 +149,11 @@ fn multiply(helper: &str, rd: usize, rs: usize, rt: usize) -> String {
 }
 
 const ACC: &str = "ctx->acc";
+
+const COP0_COUNT: usize = 9;
+const COP0_PRID: usize = 15;
+const COP0_DEBUG: usize = 24;
+const COP0_PERF: usize = 25;
 
 /// `dest = helper(ctx, $f...);`
 fn fpu(dest: &str, helper: &str, sources: &[usize]) -> String {

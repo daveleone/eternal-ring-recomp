@@ -21,6 +21,10 @@ pub use ctx::Ctx;
 
 use anyhow::{Context, Result};
 use mem::Memory;
+use std::time::{Duration, Instant};
+
+/// EE core clock.
+const EE_CLOCK_HZ: u128 = 294_912_000;
 
 /// A translated function: takes the CPU context, returns when the original returned.
 pub type RecompFn = unsafe extern "C" fn(*mut Ctx);
@@ -37,13 +41,14 @@ pub struct Runtime {
     pub mem: Memory,
     funcs: Vec<FuncEntry>,
     pub kernel: kernel::Kernel,
+    started: Instant,
 }
 
 impl Runtime {
     pub fn new(funcs: &[FuncEntry]) -> Self {
         let mut funcs = funcs.to_vec();
         funcs.sort_by_key(|f| f.addr);
-        Runtime { mem: Memory::new(), funcs, kernel: kernel::Kernel::default() }
+        Runtime { mem: Memory::new(), funcs, kernel: kernel::Kernel::default(), started: Instant::now() }
     }
 
     /// Load the executable's segments into RAM. Code is already translated;
@@ -59,6 +64,11 @@ impl Runtime {
         self.funcs.binary_search_by_key(&addr, |f| f.addr).ok().map(|i| self.funcs[i].func)
     }
 
+    /// EE cycles since the runtime was created, wrapping like the 32-bit Count register.
+    pub fn cycles(&self) -> u32 {
+        cycles_in(self.started.elapsed())
+    }
+
     /// Run the game from `entry`. Returns only if the game exits.
     pub fn run(&mut self, entry: u32) -> Result<()> {
         let func =
@@ -72,5 +82,22 @@ impl Runtime {
         // stay valid for the whole call (self outlives it).
         unsafe { func(&mut *ctx) };
         Ok(())
+    }
+}
+
+fn cycles_in(elapsed: Duration) -> u32 {
+    (elapsed.as_nanos() * EE_CLOCK_HZ / 1_000_000_000) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycles_count_at_the_ee_clock_and_wrap() {
+        assert_eq!(cycles_in(Duration::from_millis(1)), 294_912);
+        assert_eq!(cycles_in(Duration::from_secs(1)), 294_912_000);
+        // 2^32 cycles take about 14.56 s.
+        assert_eq!(cycles_in(Duration::from_secs(15)), (15 * 294_912_000u64 - (1 << 32)) as u32);
     }
 }
