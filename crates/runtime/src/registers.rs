@@ -1,5 +1,8 @@
 //! Hardware registers the runtime implements; the rest go to [`crate::mem::Memory`].
 
+use crate::dmac::{self, Dmac};
+use crate::gif::{self, Path};
+use crate::vif::{self, Vif};
 use crate::{Runtime, intc, video};
 
 fn physical(addr: u32) -> u32 {
@@ -12,7 +15,10 @@ impl Runtime {
             intc::STAT => u64::from(self.intc.stat),
             intc::MASK => u64::from(self.kernel.intc.enabled & intc::CAUSES),
             video::GS_CSR => self.video.csr(),
-            _ => return None,
+            dmac::STAT => u64::from(self.dmac.stat | (self.kernel.dmac.enabled & dmac::CHANNEL_BITS) << 16),
+            a if Dmac::owns(a) => u64::from(self.dmac.read(a)),
+            a if Vif::owns(a) => u64::from(self.vif.read(a)),
+            a => return self.gif.read(a).map(u64::from).or_else(|| self.gs.read_privileged(a)),
         })
     }
 
@@ -21,8 +27,32 @@ impl Runtime {
             intc::STAT => self.intc.stat &= !(value as u32),
             intc::MASK => self.kernel.intc.enabled ^= value as u32 & intc::CAUSES,
             video::GS_CSR => self.video.write_csr(value),
+            // Status bits clear on 1s, mask bits flip on 1s.
+            dmac::STAT => {
+                self.dmac.stat &= !(value as u32 & 0xFFFF);
+                self.kernel.dmac.enabled ^= (value as u32 >> 16) & dmac::CHANNEL_BITS;
+            }
+            a if Dmac::owns(a) => {
+                if let Some(ch) = self.dmac.write(a, value as u32) {
+                    self.run_dma(ch);
+                }
+            }
+            a if Vif::owns(a) => self.vif.write_register(a, value as u32),
+            a => return self.gif.write_register(a, value as u32) || self.gs.write_privileged(a, value),
+        }
+        true
+    }
+
+    pub(crate) fn write_register128(&mut self, addr: u32, value: u128) -> bool {
+        match physical(addr) {
+            gif::FIFO => self.gif.write(Path::Three, &mut self.gs, &[value]),
+            vif::VIF1_FIFO => {
+                let words: [u32; 4] = std::array::from_fn(|i| (value >> (32 * i)) as u32);
+                self.vif.vif1(&mut self.gif, &mut self.gs, &words);
+            }
             _ => return false,
         }
+        self.gs_events();
         true
     }
 }
@@ -30,6 +60,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gs::reg;
 
     #[test]
     fn intc_stat_clears_and_mask_flips_on_1s() {
@@ -45,9 +76,44 @@ mod tests {
     }
 
     #[test]
+    fn dmac_stat_holds_the_kernels_mask() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        rt.kernel.dmac.enable(dmac::GIF as u32);
+        rt.dmac.stat = 0b110;
+        // What this game writes at startup: clear every status bit.
+        rt.write_register(dmac::STAT, 0xFF1F);
+        assert_eq!(rt.read_register(dmac::STAT), Some(1 << (16 + dmac::GIF)));
+        rt.write_register(dmac::STAT, 1 << (16 + dmac::GIF));
+        assert!(!rt.kernel.dmac.is_enabled(dmac::GIF as u32));
+    }
+
+    #[test]
+    fn gif_dma_reaches_the_gs() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        // A+D packet: FINISH.
+        rt.mem.write128(0x2000, 1 | 1 << 15 | 1 << 60 | 0xE << 64);
+        rt.mem.write128(0x2010, u128::from(reg::FINISH) << 64);
+        rt.write_register(0x1000_A010, 0x2000);
+        rt.write_register(0x1000_A020, 2);
+        rt.write_register(0x1000_A000, 0x101);
+        assert_eq!(rt.read_register(0x1000_A000), Some(0x1), "done");
+        assert_eq!(rt.read_register(dmac::STAT), Some(1 << dmac::GIF));
+        assert_eq!(rt.video.csr() & 2, 2, "FINISH");
+    }
+
+    #[test]
+    fn fifo_writes() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        assert!(rt.write_register128(gif::FIFO, 1 | 1 << 15 | 1 << 60 | 0xE << 64));
+        assert!(rt.write_register128(0xB000_6000, 9 | u128::from(reg::FOG) << 64));
+        assert_eq!(rt.gs.reg(reg::FOG), 9);
+        assert!(!rt.write_register128(0x1000_4000, 0));
+    }
+
+    #[test]
     fn other_hardware_is_left_to_memory() {
         let mut rt = Runtime::new(&[], &[], "").unwrap();
-        assert_eq!(rt.read_register(0x1000_A000), None);
-        assert!(!rt.write_register(0x1000_A000, 1));
+        assert_eq!(rt.read_register(0x1000_0000), None);
+        assert!(!rt.write_register(0x1000_0000, 1));
     }
 }

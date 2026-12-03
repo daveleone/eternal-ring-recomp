@@ -23,6 +23,8 @@ pub const STATUS_EXL: u32 = 1 << 1;
 pub const STATUS_ERL: u32 = 1 << 2;
 /// IM2: INT0, the INTC's line.
 pub const STATUS_IM_INT0: u32 = 1 << 10;
+/// IM3: INT1, the DMAC's line.
+pub const STATUS_IM_INT1: u32 = 1 << 11;
 /// Status.EIE: master interrupt enable, set by EI and cleared by DI.
 pub const STATUS_EIE: u32 = 1 << 16;
 /// Status when the game starts: COP0-2 usable, INT0 (INTC) and INT1 (DMAC)

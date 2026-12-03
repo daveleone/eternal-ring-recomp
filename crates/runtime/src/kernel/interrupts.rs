@@ -1,6 +1,5 @@
 //! Interrupt handlers the game registers: by INTC cause (vsync, timers,
-//! VIF/GIF...) and by DMA channel. Only registered for now; calling them
-//! comes with interrupt delivery.
+//! VIF/GIF...) and by DMA channel. [`crate::intc`] calls them.
 
 /// INTC causes and DMA channels are both numbered below this.
 const SOURCES: u32 = 16;

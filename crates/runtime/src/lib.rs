@@ -63,6 +63,8 @@ pub struct Callback {
     pub arg: u32,
 }
 
+pub type VblankHook = Box<dyn FnMut(&gs::Gs)>;
+
 pub struct Runtime {
     pub mem: Memory,
     funcs: Vec<FuncEntry>,
@@ -72,7 +74,12 @@ pub struct Runtime {
     pub intc: intc::Intc,
     pub video: video::Video,
     pub sif: sif::Sif,
+    pub dmac: dmac::Dmac,
+    pub gif: gif::Gif,
+    pub vif: vif::Vif,
+    pub gs: gs::Gs,
     pub tty: tty::Tty,
+    on_vblank: Option<VblankHook>,
     /// Queued by hooks; run when the hook returns.
     callbacks: VecDeque<Callback>,
     /// The kernel's threads, as coroutines.
@@ -102,11 +109,26 @@ impl Runtime {
             intc: intc::Intc::default(),
             video: video::Video::default(),
             sif: sif::Sif::default(),
+            dmac: dmac::Dmac::default(),
+            gif: gif::Gif::default(),
+            vif: vif::Vif::default(),
+            gs: gs::Gs::default(),
             tty: tty::Tty::default(),
+            on_vblank: None,
             callbacks: VecDeque::new(),
             fibers: fibers::Fibers::default(),
             started: Instant::now(),
         })
+    }
+
+    pub fn on_vblank(&mut self, hook: impl FnMut(&gs::Gs) + 'static) {
+        self.on_vblank = Some(Box::new(hook));
+    }
+
+    fn vblank(&mut self) {
+        if let Some(hook) = &mut self.on_vblank {
+            hook(&self.gs);
+        }
     }
 
     pub fn hook(&self, index: u32) -> Option<hooks::Hook> {

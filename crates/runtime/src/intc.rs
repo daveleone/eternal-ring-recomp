@@ -6,7 +6,8 @@
 //! one handler per cause.
 
 use crate::Runtime;
-use crate::ctx::{STATUS_EIE, STATUS_ERL, STATUS_EXL, STATUS_IE, STATUS_IM_INT0};
+use crate::ctx::{STATUS_EIE, STATUS_ERL, STATUS_EXL, STATUS_IE, STATUS_IM_INT0, STATUS_IM_INT1};
+use crate::dmac;
 use crate::kernel::Handler;
 use std::collections::VecDeque;
 
@@ -53,28 +54,47 @@ pub struct Intc {
     pub busy: bool,
 }
 
-fn accepts(status: u32) -> bool {
-    let on = STATUS_IE | STATUS_EIE | STATUS_IM_INT0;
+fn accepts(status: u32, line: u32) -> bool {
+    let on = STATUS_IE | STATUS_EIE | line;
     status & on == on && status & (STATUS_EXL | STATUS_ERL) == 0
 }
 
 impl Runtime {
-    /// Catches the devices up with the host clock, then returns the next handler to call.
+    /// Catches the devices up with the host clock, then returns the next
+    /// handler to call: the INTC's (INT0) first, then the DMAC's (INT1).
     pub(crate) fn next_interrupt(&mut self, status: u32) -> Option<Handler> {
-        self.intc.stat |= self.video.update(self.started.elapsed(), &mut self.mem);
+        let raised = self.video.update(self.started.elapsed(), &mut self.mem);
+        if raised & (1 << cause::VBLANK_START) != 0 {
+            self.vblank();
+        }
+        self.intc.stat |= raised;
         if self.intc.busy {
             return None;
         }
-        while self.intc.queue.is_empty() && accepts(status) {
-            let pending = self.intc.stat & self.kernel.intc.enabled & CAUSES;
-            if pending == 0 {
+        while self.intc.queue.is_empty() {
+            let intc = self.intc.stat & self.kernel.intc.enabled & CAUSES;
+            let dmac = self.dmac.stat & self.kernel.dmac.enabled & dmac::CHANNEL_BITS;
+            let (source, handlers) = if intc != 0 && accepts(status, STATUS_IM_INT0) {
+                let cause = intc.trailing_zeros();
+                self.intc.stat &= !(1 << cause);
+                (cause, &self.kernel.intc)
+            } else if dmac != 0 && accepts(status, STATUS_IM_INT1) {
+                let channel = dmac.trailing_zeros();
+                self.dmac.stat &= !(1 << channel);
+                (channel, &self.kernel.dmac)
+            } else {
                 break;
-            }
-            let cause = pending.trailing_zeros();
-            self.intc.stat &= !(1 << cause);
-            self.intc.queue.extend(self.kernel.intc.list.iter().filter(|h| h.source == cause).cloned());
+            };
+            self.intc.queue.extend(handlers.list.iter().filter(|h| h.source == source).cloned());
         }
         self.intc.queue.pop_front()
+    }
+
+    pub(crate) fn gs_events(&mut self) {
+        let events = self.gs.take_events();
+        if events != 0 {
+            self.intc.stat |= self.video.gs_events(events);
+        }
     }
 }
 
@@ -125,5 +145,29 @@ mod tests {
         rt.intc.busy = false;
         assert_eq!(rt.next_interrupt(ENABLED).map(|h| h.func), Some(0x0010_0000));
         assert_eq!(rt.next_interrupt(ENABLED), None);
+    }
+
+    #[test]
+    fn dma_handlers_run_after_intc_ones_and_clear_their_channel() {
+        let mut rt = runtime(20);
+        rt.kernel.intc.add(cause::VBLANK_START, 0x0010_0000, 0, 0);
+        rt.kernel.intc.enable(cause::VBLANK_START);
+        rt.kernel.dmac.add(dmac::GIF as u32, 0x0010_0100, 0, 0);
+        rt.kernel.dmac.enable(dmac::GIF as u32);
+        rt.dmac.stat = 1 << dmac::GIF | 1 << dmac::VIF1;
+        let handlers: Vec<(u32, u32)> =
+            std::iter::from_fn(|| rt.next_interrupt(ENABLED).map(|h| (h.func, h.source))).collect();
+        assert_eq!(handlers, [(0x0010_0000, cause::VBLANK_START), (0x0010_0100, dmac::GIF as u32)]);
+        assert_eq!(rt.dmac.stat, 1 << dmac::VIF1, "no handler enabled for VIF1");
+    }
+
+    #[test]
+    fn dma_interrupts_wait_for_int1() {
+        let mut rt = runtime(0);
+        rt.kernel.dmac.add(dmac::GIF as u32, 0x0010_0100, 0, 0);
+        rt.kernel.dmac.enable(dmac::GIF as u32);
+        rt.dmac.stat = 1 << dmac::GIF;
+        assert_eq!(rt.next_interrupt(ENABLED & !STATUS_IM_INT1), None);
+        assert!(rt.next_interrupt(ENABLED).is_some());
     }
 }

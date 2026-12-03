@@ -26,6 +26,9 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 sha2 = "0.10"
 cc = "1"
+pollster = "1"
+wgpu = "30"
+winit = "0.30"
 
 [profile.dev]
 # The generated game code is huge; some optimisation keeps debug builds playable.

@@ -80,15 +80,17 @@ pub unsafe extern "C" fn rt_read128(ctx: *mut Ctx, addr: u32, out: *mut U128) {
 /// Called only from generated code with a valid context and `value`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_write128(ctx: *mut Ctx, addr: u32, value: *const U128) {
-    let hardware = Memory::is_hardware(addr);
-    if hardware {
-        unsafe { take_interrupts(ctx) };
-    }
     let U128 { lo, hi } = unsafe { *value };
-    unsafe { rt(ctx) }.mem.write128(addr, (u128::from(hi) << 64) | u128::from(lo));
-    if hardware {
-        unsafe { take_interrupts(ctx) };
+    let value = (u128::from(hi) << 64) | u128::from(lo);
+    if !Memory::is_hardware(addr) {
+        return unsafe { rt(ctx) }.mem.write128(addr, value);
     }
+    unsafe { take_interrupts(ctx) };
+    let rt = unsafe { rt(ctx) };
+    if !rt.write_register128(addr, value) {
+        rt.mem.write128(addr, value);
+    }
+    unsafe { take_interrupts(ctx) };
 }
 
 /// SYSCALL instruction. The PS2 kernel takes the call number in $v1.
@@ -173,7 +175,7 @@ pub(crate) unsafe fn take_interrupts(ctx: *mut Ctx) {
         let Some(handler) = unsafe { rt(ctx) }.next_interrupt(status) else { break };
         let func = unsafe { rt(ctx) }.lookup(handler.func).unwrap_or_else(|| {
             fatal(format_args!(
-                "interrupt handler 0x{:08X} (INTC cause {}): no translated function starts there",
+                "interrupt handler 0x{:08X} (INTC cause or DMA channel {}): no translated function starts there",
                 handler.func, handler.source
             ))
         });
