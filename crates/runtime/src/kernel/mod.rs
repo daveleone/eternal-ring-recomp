@@ -1,38 +1,180 @@
 //! High-level replacement for the PS2 EE kernel.
 //!
 //! The game calls the kernel through SYSCALL with the call number in $v1 and
-//! arguments in $a0-$a3. Instead of running Sony's kernel we implement the
-//! calls the game actually uses: threads, semaphores, interrupt handlers
-//! (notably the vsync handler), and memory setup.
+//! arguments in $a0-$a3 (and $t0). Instead of running Sony's kernel we
+//! implement the calls the game actually uses: threads, semaphores,
+//! interrupt handlers (notably the vsync handler), and memory setup.
+//! Negative call numbers are the variants interrupt handlers use.
 
-use crate::{Ctx, mem::Memory};
+mod interrupts;
+mod names;
+mod thread;
+
+pub use interrupts::{Handler, Handlers};
+pub use names::name;
+pub use thread::MainThread;
+
+use crate::Ctx;
+use crate::mem::{Memory, RAM_SIZE};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+const V0: usize = 2;
+const V1: usize = 3;
+const A0: usize = 4;
+
 pub struct Kernel {
+    /// The game's `argv`: the BOOT2 path from SYSTEM.CNF, as when booted from disc.
+    argv: Vec<String>,
+    /// Set up by the startup code (`SetupThread`).
+    pub main_thread: Option<MainThread>,
+    /// Handlers by INTC cause.
+    pub intc: Handlers,
+    /// Handlers by DMA channel.
+    pub dmac: Handlers,
     /// How many times each unimplemented syscall was hit, for the log.
     unknown: BTreeMap<i32, u64>,
 }
 
-const V0: usize = 2;
-const V1: usize = 3;
-
 impl Kernel {
-    #[allow(clippy::match_single_binding)] // arms get added per syscall
-    pub fn syscall(&mut self, ctx: &mut Ctx, _mem: &mut Memory) {
-        // Syscall numbers are signed: negative numbers are the interrupt-safe "i" variants.
+    pub fn new(boot_path: &str) -> Self {
+        Kernel {
+            argv: vec![boot_path.to_string()],
+            main_thread: None,
+            intc: Handlers::default(),
+            dmac: Handlers::default(),
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    pub fn syscall(&mut self, ctx: &mut Ctx, mem: &mut Memory) {
         let num = ctx.gpr[V1].lo as u32 as i32;
-        let result: i64 = match num {
-            // Filled in as the game reaches each call. See docs/progress.md.
+        // $a0-$a3, then $t0.
+        let arg: [u32; 5] = std::array::from_fn(|i| ctx.gpr[A0 + i].lo as u32);
+        let result: i32 = match num {
+            16 => self.intc.add(arg[0], arg[1], arg[2], arg[3]),
+            17 => self.intc.remove(arg[0], arg[1] as i32),
+            18 => self.dmac.add(arg[0], arg[1], arg[2], arg[3]),
+            19 => self.dmac.remove(arg[0], arg[1] as i32),
+            20 | -26 => self.intc.enable(arg[0]),
+            21 | -27 => self.intc.disable(arg[0]),
+            22 | -28 => self.dmac.enable(arg[0]),
+            23 | -29 => self.dmac.disable(arg[0]),
+            60 => {
+                let argv: Vec<&str> = self.argv.iter().map(String::as_str).collect();
+                let (main, sp) = thread::setup(mem, arg, &argv);
+                self.main_thread = Some(main);
+                sp as i32
+            }
+            61 => thread::setup_heap(self.main_thread_or_default(), arg[0], arg[1]) as i32,
+            62 => self.main_thread_or_default().heap_end as i32,
+            // The caches are not emulated.
+            100 | -104 => 0,
+            127 => RAM_SIZE as i32,
             _ => {
                 let count = self.unknown.entry(num).or_default();
                 *count += 1;
                 if *count == 1 {
-                    eprintln!("[kernel] unimplemented syscall {num} (0x{:X}) at 0x{:08X}", num as u32, ctx.pc);
+                    eprintln!(
+                        "[kernel] unimplemented syscall {num} (0x{:X}, {}) at 0x{:08X}",
+                        num as u32,
+                        name(num),
+                        ctx.pc
+                    );
                 }
                 0
             }
         };
-        ctx.gpr[V0].lo = result as u64;
+        // Results are 32-bit, sign-extended like every 32-bit value in a register.
+        ctx.gpr[V0].lo = i64::from(result) as u64;
+    }
+
+    /// A game that calls `SetupHeap` first gets a stack-less main thread.
+    fn main_thread_or_default(&mut self) -> &mut MainThread {
+        self.main_thread.get_or_insert(MainThread {
+            gp: 0,
+            stack_base: RAM_SIZE as u32,
+            stack_top: RAM_SIZE as u32,
+            root: 0,
+            heap_start: 0,
+            heap_end: RAM_SIZE as u32,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: usize = 8;
+
+    struct Machine {
+        kernel: Kernel,
+        ctx: Ctx,
+        mem: Memory,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            Machine { kernel: Kernel::new(r"cdrom0:\SLUS_200.15;1"), ctx: Ctx::new(), mem: Memory::new() }
+        }
+
+        /// Returns $v0 as the game sees it (64 bits).
+        fn syscall(&mut self, num: i32, args: &[u32]) -> u64 {
+            self.ctx.gpr[V1].lo = num as u64;
+            for (i, &a) in args.iter().enumerate() {
+                self.ctx.gpr[A0 + i].lo = u64::from(a);
+            }
+            self.kernel.syscall(&mut self.ctx, &mut self.mem);
+            self.ctx.gpr[V0].lo
+        }
+    }
+
+    #[test]
+    fn startup_code_gets_a_stack_heap_and_arguments() {
+        // What this game's crt0 passes.
+        let mut m = Machine::new();
+        let sp = m.syscall(60, &[0x0036_0B70, u32::MAX, 0x0010_0000, 0x0035_C580, 0x0010_00B8]);
+        assert!(sp > 0x01F0_0000 && sp < RAM_SIZE as u64, "sp 0x{sp:X}");
+        assert_eq!(m.mem.read32(0x0035_C580), 1, "argc");
+
+        let heap_end = m.syscall(61, &[0x01B7_BAA0, u32::MAX]);
+        assert_eq!(heap_end, 0x01F0_0000);
+        assert_eq!(m.syscall(62, &[]), heap_end);
+        let main = m.kernel.main_thread.as_ref().unwrap();
+        assert_eq!((main.gp, main.root, main.heap_start), (0x0036_0B70, 0x0010_00B8, 0x01B7_BAA0));
+    }
+
+    #[test]
+    fn fifth_argument_is_t0() {
+        let mut m = Machine::new();
+        m.ctx.gpr[T0].lo = 0x0010_00B8;
+        m.syscall(60, &[0, u32::MAX, 0x1000, 0]);
+        assert_eq!(m.kernel.main_thread.unwrap().root, 0x0010_00B8);
+    }
+
+    #[test]
+    fn dma_handlers() {
+        let mut m = Machine::new();
+        let id = m.syscall(18, &[5, 0x001C_0000, 0, 0x1234]);
+        assert!(id > 0);
+        assert_eq!(m.syscall(22, &[5]), 1);
+        assert_eq!(m.syscall(-28, &[5]), 0, "already enabled");
+        assert!(m.kernel.dmac.is_enabled(5));
+        assert_eq!(m.kernel.dmac.list[0].arg, 0x1234);
+        assert_eq!(m.syscall(19, &[5, id as u32]), id);
+        assert!(m.kernel.intc.list.is_empty());
+    }
+
+    #[test]
+    fn failures_are_negative_64_bit_values() {
+        let mut m = Machine::new();
+        assert_eq!(m.syscall(16, &[99, 0x0010_0000, 0, 0]), u64::MAX);
+    }
+
+    #[test]
+    fn unimplemented_syscalls_return_zero() {
+        let mut m = Machine::new();
+        m.ctx.gpr[V0].lo = 5;
+        assert_eq!(m.syscall(1, &[]), 0);
     }
 }

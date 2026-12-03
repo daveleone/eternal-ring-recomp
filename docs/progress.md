@@ -10,7 +10,7 @@
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
 - [ ] Confirm `ERDATA.BIN` table units, write an unpacker
 
-## Step 1: recompiler ← current
+## Step 1: recompiler
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
   (53.1% of instructions translated; tests compile and run the generated C)
 - [x] Full integer + 64-bit ops, HI/LO, mult/div, loads/stores incl. `lq`/`sq` and
@@ -44,7 +44,15 @@
 - [ ] VU0 macro ops (COP2 incl. `lqc2`/`sqc2`)
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
-## Step 2: kernel and I/O replacements
+## Step 2: kernel and I/O replacements ← current
+- [x] Startup syscalls: SetupThread (stack at the top of RAM, `argv` from the
+  BOOT2 line of SYSTEM.CNF), SetupHeap, EndOfHeap, FlushCache, GetMemorySize.
+  INTC and DMAC handlers and enable masks are recorded, not delivered yet.
+  Unimplemented syscalls are logged by name. `main` now runs on a real stack;
+  startup stops in the SIF setup: it reads D_STAT and the SIF0 DMA channel,
+  calls SifSetDChain (120), then loops on SifGetReg (122) in 0x001D4028
+- [ ] SIF: the SDK's RPC calls replaced in Rust (hooks)
+- [ ] Threads, semaphores, the vsync interrupt
 ## Step 3: graphics
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls

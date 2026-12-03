@@ -45,10 +45,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn new(funcs: &[FuncEntry]) -> Self {
+    /// `boot_path` is the game's `argv[0]`: the BOOT2 path from SYSTEM.CNF.
+    pub fn new(funcs: &[FuncEntry], boot_path: &str) -> Self {
         let mut funcs = funcs.to_vec();
         funcs.sort_by_key(|f| f.addr);
-        Runtime { mem: Memory::new(), funcs, kernel: kernel::Kernel::default(), started: Instant::now() }
+        Runtime { mem: Memory::new(), funcs, kernel: kernel::Kernel::new(boot_path), started: Instant::now() }
     }
 
     /// Load the executable's segments into RAM. Code is already translated;

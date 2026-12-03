@@ -37,8 +37,13 @@ fn main() -> Result<()> {
     let file = std::fs::read(&elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
     let elf = formats::elf::Elf::parse(&file)?;
 
+    let cnf_path = game_dir.join("SYSTEM.CNF");
+    let cnf = std::fs::read_to_string(&cnf_path).with_context(|| format!("reading {}", cnf_path.display()))?;
+    let boot_path =
+        formats::system_cnf::boot_path(&cnf).with_context(|| format!("no BOOT2 in {}", cnf_path.display()))?;
+
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
-    let mut rt = Runtime::new(funcs);
+    let mut rt = Runtime::new(funcs, boot_path);
     rt.load_elf(&elf)?;
     rt.run(elf.entry)
 }
