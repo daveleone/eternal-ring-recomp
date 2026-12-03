@@ -2,10 +2,13 @@
 
 A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC program.
 
-> **Status:** early recompiler work. Nothing is playable yet. The recompiler translates
-> 99.1% of the game's instructions; the result compiles and starts running, but stops
-> during startup. The main gaps are the VU0 vector instructions and the PS2 kernel. See
-> [docs/progress.md](docs/progress.md).
+> **Status:** early work. Nothing is playable yet. The recompiler translates all but five
+> of the instructions in the game's functions, and the result compiles and starts running.
+> Startup gets through the IOP and CD/DVD setup, reads the game's data table from
+> `ERDATA.BIN`, initialises VU0 and the graphics library, then stops waiting for the
+> first vertical blank. Next come threads, semaphores and interrupts in the PS2 kernel,
+> the IOP services (sound, controllers, memory card), then graphics: nothing is drawn
+> yet. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
