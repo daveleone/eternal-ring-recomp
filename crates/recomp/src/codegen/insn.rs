@@ -1,4 +1,4 @@
-use super::mmi;
+use super::{mmi, vu0};
 use r5900::{Insn, Opcode};
 
 /// `None` if not translated yet. Only for instructions with [`r5900::Flow::Next`].
@@ -91,6 +91,11 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         Sdl => format!("ps2_sdl(ctx, {addr}, {});", dword(rt)),
         Sdr => format!("ps2_sdr(ctx, {addr}, {});", dword(rt)),
         Sq => format!("MEM_WRITE128(ctx, ({addr}) & ~15u, ctx->gpr[{rt}]);"),
+        Lqc2 => match ft {
+            0 => format!("(void)MEM_READ128(ctx, ({addr}) & ~15u);"),
+            _ => format!("ps2_set_vf128(ctx, {ft}, MEM_READ128(ctx, ({addr}) & ~15u));"),
+        },
+        Sqc2 => format!("MEM_WRITE128(ctx, ({addr}) & ~15u, ps2_vf128(ctx, {ft}));"),
 
         Lwc1 => format!("{} = ps2_u2f(MEM_READ32(ctx, {addr}));", fpr(ft)),
         Swc1 => format!("MEM_WRITE32(ctx, {addr}, ps2_f2u({}));", fpr(ft)),
@@ -135,6 +140,8 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         CLtS => format!("ps2_c_lt_s(ctx, {}, {});", fpr(fs), fpr(ft)),
         CLeS => format!("ps2_c_le_s(ctx, {}, {});", fpr(fs), fpr(ft)),
 
+        // COP2: VU0 macro mode.
+        _ if insn.op() == 0x12 => return vu0::translate(insn),
         _ => return mmi::translate(insn),
     };
     Some(stmt)
@@ -181,7 +188,7 @@ fn signed(reg: usize) -> String {
 
 /// Sign-extends to 64 bits. A `$zero` destination still evaluates the value,
 /// which may be a load with side effects.
-fn set32(reg: usize, value: String) -> String {
+pub(super) fn set32(reg: usize, value: String) -> String {
     match reg {
         0 => format!("(void)({value});"),
         _ => format!("SET_GPR32(ctx, {reg}, {value});"),

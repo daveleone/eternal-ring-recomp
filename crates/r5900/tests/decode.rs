@@ -32,7 +32,8 @@ fn opcodes() {
     assert_eq!(op(0x4200_0000), Opcode::Unknown);
     assert_eq!(op(0x0000_01CD), Opcode::Break);
     assert_eq!(op(0x0500_0000 | (0x18 << 16)), Opcode::Mtsab);
-    assert_eq!(op(0x4A00_0000), Opcode::Cop2);
+    assert_eq!(op(0x4A00_0000), Opcode::VaddBc);
+    assert_eq!(op(0x4800_0000), Opcode::Unknown);
     assert_eq!(op(0x0000_0001), Opcode::Unknown);
     assert_eq!(op(0x4504_0001), Opcode::Unknown);
     assert_eq!(op(0xEC00_0000), Opcode::Unknown);
@@ -66,6 +67,30 @@ fn mmi_opcodes() {
     assert_eq!(op(0x7085_1028), Opcode::Unknown); // MMI1 0x00
     assert_eq!(op(0x7000_1170), Opcode::Unknown); // PMFHL format 5
     assert_eq!(op(0x7080_0071), Opcode::Unknown); // PMTHL format 1
+}
+
+/// Words from the game, as the VU assembler writes them.
+#[test]
+fn vu0_macro_instructions() {
+    let d = |w| disassemble(Insn(w), PC);
+    let op = |w| Insn(w).opcode();
+    assert_eq!(d(0x4842_E000), "cfc2 v0, vi28");
+    assert_eq!(d(0x48C2_E000), "ctc2 v0, vi28");
+    assert_eq!(d(0x48A2_3000), "qmtc2 v0, vf6");
+    assert_eq!(d(0x4825_0800), "qmfc2 a1, vf1");
+    assert_eq!(d(0x4825_0801), "qmfc2.i a1, vf1");
+    assert_eq!(d(0x4BA4_396C), "vsub.xyw vf5, vf7, vf4");
+    assert_eq!(d(0x4A00_02FF), "vnop");
+    assert_eq!(d(0x4BE8_21BC), "vmulax.xyzw ACC, vf4, vf8x");
+    assert_eq!(d(0x4BE8_28BD), "vmadday.xyzw ACC, vf5, vf8y");
+    assert_eq!(d(0x4BE8_3A0B), "vmaddw.xyzw vf8, vf7, vf8w");
+    assert_eq!(d(0x4BE1_0B7D), "vsqi.xyzw vf1, (vi1++)");
+    assert_eq!(d(0x4BE1_0B7C), "vlqi.xyzw vf1, (vi1++)");
+    assert_eq!(d(0x4A00_D839), "vcallmsr vi27");
+    assert_eq!(op(0x4A00_02FF), Opcode::Vnop);
+    // Special2 holes.
+    assert_eq!(op(0x4A00_02BF), Opcode::Unknown); // index 0x2B
+    assert_eq!(op(0x4A00_00BF), Opcode::VmaddaBc); // index 0x0B: vmaddaw
 }
 
 #[test]
@@ -174,7 +199,7 @@ fn disassembly() {
     assert_eq!(d(0x0000_01CD), "break 7");
     assert_eq!(d(0x0000_000D), "break");
     assert_eq!(d(0x4002_C801), ".word 0x4002C801");
-    assert_eq!(d(0x4A00_0000), ".word 0x4A000000");
+    assert_eq!(d(0x4A00_0000), "vaddx vf0, vf0, vf0x");
     assert_eq!(d(0x7085_0000), "madd a0, a1");
     assert_eq!(d(0x7085_1018), "mult1 v0, a0, a1");
     assert_eq!(d(0x7085_001A), "div1 a0, a1");

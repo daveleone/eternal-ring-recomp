@@ -66,9 +66,18 @@ pub struct Ctx {
     pub vi: [u32; 16],
     pub vu_q: f32,
     pub vu_p: f32,
+    pub vu_i: f32,
+    /// Random number register: float bits of a value in [1, 2).
+    pub vu_r: u32,
+    /// Z S U O I D (bits 0-5), then their sticky copies (bits 6-11).
     pub vu_status: u32,
+    /// Z S U O flags for each lane, in bits 0-3, 4-7, 8-11 and 12-15 (x highest).
     pub vu_mac: u32,
     pub vu_clip: u32,
+    /// Start address of VCALLMSR's microprogram.
+    pub vu_cmsar0: u32,
+    /// VU0/VU1 force break and reset; only the D and T enable bits are kept.
+    pub vu_fbrst: u32,
     pub _pad2: u32,
     /// COP0 registers, indexed by register number. `cop0[COP0_COUNT]` holds an
     /// offset: Count reads as that plus the cycles elapsed (`rt_cycles`).
@@ -103,9 +112,13 @@ impl Ctx {
             vi: [0; 16],
             vu_q: 0.0,
             vu_p: 0.0,
+            vu_i: 0.0,
+            vu_r: 0x3F80_0000,
             vu_status: 0,
             vu_mac: 0,
             vu_clip: 0,
+            vu_cmsar0: 0,
+            vu_fbrst: 0,
             _pad2: 0,
             cop0: {
                 let mut cop0 = [0; 32];
@@ -159,11 +172,14 @@ mod tests {
         assert_eq!(offset_of!(Ctx, vu_acc), 1216);
         assert_eq!(offset_of!(Ctx, vi), 1232);
         assert_eq!(offset_of!(Ctx, vu_q), 1296);
-        assert_eq!(offset_of!(Ctx, vu_clip), 1312);
-        assert_eq!(offset_of!(Ctx, cop0), 1320);
-        assert_eq!(offset_of!(Ctx, ram), 1448);
-        assert_eq!(offset_of!(Ctx, scratchpad), 1456);
-        assert_eq!(offset_of!(Ctx, rt), 1464);
-        assert_eq!(size_of::<Ctx>(), 1472);
+        assert_eq!(offset_of!(Ctx, vu_i), 1304);
+        assert_eq!(offset_of!(Ctx, vu_status), 1312);
+        assert_eq!(offset_of!(Ctx, vu_clip), 1320);
+        assert_eq!(offset_of!(Ctx, vu_fbrst), 1328);
+        assert_eq!(offset_of!(Ctx, cop0), 1336);
+        assert_eq!(offset_of!(Ctx, ram), 1464);
+        assert_eq!(offset_of!(Ctx, scratchpad), 1472);
+        assert_eq!(offset_of!(Ctx, rt), 1480);
+        assert_eq!(size_of::<Ctx>(), 1488);
     }
 }

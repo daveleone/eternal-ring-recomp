@@ -375,20 +375,28 @@ static inline float ps2_neg_s(Ctx *ctx, float f) {
     return ps2_u2f(ps2_f2u(f) ^ FPU_SIGN);
 }
 
-/* MAX.S/MIN.S compare the bit patterns as integers, reversed when both are
- * negative, so every pattern is ordered and +0 > -0. */
-static inline float ps2_max_s(Ctx *ctx, float a, float b) {
+/* MAX.S/MIN.S (and VU0's VMAX/VMINI) compare the bit patterns as integers,
+ * reversed when both are negative, so every pattern is ordered and +0 > -0. */
+static inline float ps2_fmax_bits(float a, float b) {
     int32_t x = (int32_t)ps2_f2u(a), y = (int32_t)ps2_f2u(b);
-    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
     int both_negative = x < 0 && y < 0;
     return ps2_u2f((uint32_t)((x > y) != both_negative ? x : y));
 }
 
-static inline float ps2_min_s(Ctx *ctx, float a, float b) {
+static inline float ps2_fmin_bits(float a, float b) {
     int32_t x = (int32_t)ps2_f2u(a), y = (int32_t)ps2_f2u(b);
-    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
     int both_negative = x < 0 && y < 0;
     return ps2_u2f((uint32_t)((x < y) != both_negative ? x : y));
+}
+
+static inline float ps2_max_s(Ctx *ctx, float a, float b) {
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    return ps2_fmax_bits(a, b);
+}
+
+static inline float ps2_min_s(Ctx *ctx, float a, float b) {
+    ctx->fcr31 &= ~(FCR31_O | FCR31_U);
+    return ps2_fmin_bits(a, b);
 }
 
 static inline void ps2_fpu_condition(Ctx *ctx, int condition) {
@@ -761,3 +769,197 @@ static inline U128 ps2_halfword_pairs(Ctx *ctx, U128 rs, U128 rt, int subtract) 
 
 static inline U128 ps2_phmadh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 0); }
 static inline U128 ps2_phmsbh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 1); }
+
+/* ---- VU0 macro mode (COP2) ----
+ * The EE runs VU0 instructions one at a time as coprocessor 2. A VF register
+ * is 4 floats, x, y, z, w; `mask` is an instruction's dest field (x = 8 ...
+ * w = 1) and only those lanes are written. VF0 is (0, 0, 0, 1) and ignores
+ * writes. Floats follow the FPU's rules: denormal operands read as 0,
+ * infinities and NaNs as +/-FLT_MAX, and results are flushed and clamped;
+ * this rounds to nearest where the hardware truncates. Arithmetic (ADD, SUB,
+ * MUL, MADD, MSUB and their ACC, broadcast, Q and I forms, OPMULA, OPMSUB)
+ * sets the MAC flags of the lanes it writes, clears those of the others, and
+ * sets status Z, S, U, O from them. Every lane is computed before any is
+ * written, so a destination may also be a source. Results are available at
+ * once: VWAITQ and the VNOPs that wait for flags do nothing. Semantics follow
+ * the PCSX2 interpreter. */
+#define VU_STATUS_I      0x010u
+#define VU_STATUS_D      0x020u
+#define VU_STATUS_STICKY 0xFC0u /* ZS SS US OS IS DS, the only bits CTC2 writes */
+
+typedef struct PS2Vec {
+    float f[4];
+} PS2Vec;
+
+enum { PS2_VU_ADD, PS2_VU_SUB, PS2_VU_MUL, PS2_VU_MADD, PS2_VU_MSUB };
+
+static inline PS2Vec ps2_vf(const Ctx *ctx, unsigned r) {
+    PS2Vec v;
+    memcpy(v.f, ctx->vf[r], sizeof v.f);
+    return v;
+}
+
+/* The bits of a VF register, for LQC2/SQC2 and QMFC2/QMTC2. */
+static inline U128 ps2_vf128(const Ctx *ctx, unsigned r) {
+    U128 q;
+    memcpy(&q, ctx->vf[r], sizeof q);
+    return q;
+}
+
+static inline void ps2_set_vf128(Ctx *ctx, unsigned r, U128 q) {
+    memcpy(ctx->vf[r], &q, sizeof q);
+}
+
+/* One value in every lane: a broadcast lane of ft, Q or I. */
+static inline PS2Vec ps2_vu_bc(float f) {
+    PS2Vec v = {{f, f, f, f}};
+    return v;
+}
+
+/* (y, z, x) and (z, x, y), the operands of OPMULA and OPMSUB, which make a
+ * cross product; w is left in place. */
+static inline PS2Vec ps2_vu_yzx(PS2Vec v) {
+    PS2Vec r = {{v.f[1], v.f[2], v.f[0], v.f[3]}};
+    return r;
+}
+
+static inline PS2Vec ps2_vu_zxy(PS2Vec v) {
+    PS2Vec r = {{v.f[2], v.f[0], v.f[1], v.f[3]}};
+    return r;
+}
+
+/* Writes the lanes in `mask`. NULL (a write to VF0) writes nothing. */
+static inline void ps2_vu_store(float *dest, unsigned mask, PS2Vec v) {
+    if (!dest) return;
+    for (unsigned i = 0; i < 4; i++)
+        if (mask & (8u >> i)) dest[i] = v.f[i];
+}
+
+/* Flushes and clamps a result, adding the flags of `lane` to *mac: zero,
+ * sign, underflow and overflow in bits 0-3, 4-7, 8-11 and 12-15, x being
+ * the highest bit of each group. A flushed denormal is zero and underflow;
+ * a result too small even for a denormal is already 0 here, and sets only
+ * zero where the hardware would also set underflow. */
+static inline float ps2_vu_result(uint32_t *mac, unsigned lane, float f) {
+    uint32_t u = ps2_f2u(f), bit = 8u >> lane;
+    if (u & FPU_SIGN) *mac |= bit << 4;
+    switch (u & FPU_EXPONENT) {
+    case 0:
+        *mac |= (u & ~FPU_SIGN) ? bit | bit << 8 : bit;
+        return ps2_u2f(u & FPU_SIGN);
+    case FPU_EXPONENT:
+        *mac |= bit << 12;
+        return ps2_u2f((u & FPU_SIGN) | FPU_MAX);
+    default:
+        return f;
+    }
+}
+
+/* Status Z, S, U, O are set if any lane has the flag, and are also ORed
+ * into their sticky copies; I, D and their sticky copies are kept. */
+static inline void ps2_vu_set_mac(Ctx *ctx, uint32_t mac) {
+    uint32_t flags = 0;
+    for (unsigned i = 0; i < 4; i++)
+        if (mac & (0xFu << 4 * i)) flags |= 1u << i;
+    ctx->vu_mac = mac;
+    ctx->vu_status = (ctx->vu_status & 0xFF0u) | flags | flags << 6;
+}
+
+/* dest = s op t; for MADD and MSUB, dest = ACC + s * t or ACC - s * t. */
+static inline void ps2_vu_fmac(Ctx *ctx, float *dest, unsigned mask, int op, PS2Vec s, PS2Vec t) {
+    PS2Vec r = {{0}};
+    uint32_t mac = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (!(mask & (8u >> i))) continue;
+        float a = ps2_fpu_operand(s.f[i]), b = ps2_fpu_operand(t.f[i]), f;
+        switch (op) {
+        case PS2_VU_ADD: f = a + b; break;
+        case PS2_VU_SUB: f = a - b; break;
+        case PS2_VU_MUL: f = a * b; break;
+        default: {
+            /* Separate statements keep the compiler from fusing them. */
+            float product = a * b;
+            float acc = ps2_fpu_operand(ctx->vu_acc[i]);
+            f = op == PS2_VU_MADD ? acc + product : acc - product;
+        }
+        }
+        r.f[i] = ps2_vu_result(&mac, i, f);
+    }
+    ps2_vu_store(dest, mask, r);
+    ps2_vu_set_mac(ctx, mac);
+}
+
+static inline PS2Vec ps2_vu_max(PS2Vec s, PS2Vec t) {
+    for (unsigned i = 0; i < 4; i++) s.f[i] = ps2_fmax_bits(s.f[i], t.f[i]);
+    return s;
+}
+
+static inline PS2Vec ps2_vu_min(PS2Vec s, PS2Vec t) {
+    for (unsigned i = 0; i < 4; i++) s.f[i] = ps2_fmin_bits(s.f[i], t.f[i]);
+    return s;
+}
+
+static inline PS2Vec ps2_vu_abs(PS2Vec v) {
+    for (unsigned i = 0; i < 4; i++) v.f[i] = ps2_u2f(ps2_f2u(ps2_fpu_operand(v.f[i])) & ~FPU_SIGN);
+    return v;
+}
+
+/* MR32: rotated one lane: (y, z, w, x). */
+static inline PS2Vec ps2_vu_mr32(PS2Vec v) {
+    PS2Vec r = {{v.f[1], v.f[2], v.f[3], v.f[0]}};
+    return r;
+}
+
+/* FTOI0/4/12/15: to fixed point with `scale` = 2^(fraction bits), truncated;
+ * 2^31 and over saturate. */
+static inline PS2Vec ps2_vu_ftoi(PS2Vec v, float scale) {
+    for (unsigned i = 0; i < 4; i++) v.f[i] = ps2_cvt_w_s(ps2_fpu_operand(v.f[i]) * scale);
+    return v;
+}
+
+/* ITOF0/4/12/15: from fixed point, `scale` = 2^-(fraction bits). */
+static inline PS2Vec ps2_vu_itof(PS2Vec v, float scale) {
+    for (unsigned i = 0; i < 4; i++) v.f[i] = (float)(int32_t)ps2_f2u(v.f[i]) * scale;
+    return v;
+}
+
+/* Sets status I or D and its sticky copy. */
+static inline void ps2_vu_flag(Ctx *ctx, uint32_t flag) {
+    ctx->vu_status |= flag | flag << 6;
+}
+
+/* DIV: Q = fs / ft. A zero divisor gives +/-FLT_MAX and sets D, or I for 0/0. */
+static inline void ps2_vu_div(Ctx *ctx, float fs, float ft) {
+    float n = ps2_fpu_operand(fs), d = ps2_fpu_operand(ft);
+    ctx->vu_status &= ~(VU_STATUS_I | VU_STATUS_D);
+    if (d == 0.0f) {
+        ps2_vu_flag(ctx, n == 0.0f ? VU_STATUS_I : VU_STATUS_D);
+        ctx->vu_q = ps2_u2f(((ps2_f2u(fs) ^ ps2_f2u(ft)) & FPU_SIGN) | FPU_MAX);
+        return;
+    }
+    ctx->vu_q = ps2_fpu_operand(n / d);
+}
+
+/* SQRT: Q = sqrt(|ft|); a negative operand sets I. */
+static inline void ps2_vu_sqrt(Ctx *ctx, float ft) {
+    float x = ps2_fpu_operand(ft);
+    ctx->vu_status &= ~(VU_STATUS_I | VU_STATUS_D);
+    if (x < 0.0f) ps2_vu_flag(ctx, VU_STATUS_I);
+    ctx->vu_q = ps2_fpu_operand(sqrtf(fabsf(x)));
+}
+
+/* RSQRT: Q = fs / sqrt(|ft|). A negative ft sets I; a zero one sets D and
+ * gives +/-FLT_MAX, or +/-0 with I as well for 0/0. */
+static inline void ps2_vu_rsqrt(Ctx *ctx, float fs, float ft) {
+    float n = ps2_fpu_operand(fs), d = ps2_fpu_operand(ft);
+    uint32_t sign = (ps2_f2u(fs) ^ ps2_f2u(ft)) & FPU_SIGN;
+    ctx->vu_status &= ~(VU_STATUS_I | VU_STATUS_D);
+    if (d == 0.0f) {
+        ps2_vu_flag(ctx, n == 0.0f ? VU_STATUS_I | VU_STATUS_D : VU_STATUS_D);
+        ctx->vu_q = ps2_u2f(n == 0.0f ? sign : sign | FPU_MAX);
+        return;
+    }
+    if (d < 0.0f) ps2_vu_flag(ctx, VU_STATUS_I);
+    float root = sqrtf(fabsf(d));
+    ctx->vu_q = ps2_fpu_operand(n / root);
+}

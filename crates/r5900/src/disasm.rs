@@ -75,6 +75,58 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         Mthi1 | Mtlo1 | Pmthi | Pmtlo | PmthlLw => format!("{name} {rs}"),
         Div1 | Divu1 | Pdivw | Pdivuw | Pdivbw => format!("{name} {rs}, {rt}"),
 
-        Cop2 | Unknown => format!(".word 0x{:08X}", insn.0),
+        Qmfc2 | Qmtc2 | Cfc2 | Ctc2 => {
+            let interlock = if insn.0 & 1 != 0 { ".i" } else { "" };
+            let reg = if matches!(op, Cfc2 | Ctc2) { "vi" } else { "vf" };
+            format!("{name}{interlock} {rt}, {reg}{}", insn.rd())
+        }
+        _ => vu(insn, op).unwrap_or_else(|| format!(".word 0x{:08X}", insn.0)),
     }
+}
+
+const LANES: [char; 4] = ['x', 'y', 'z', 'w'];
+
+/// VU0 macro instructions, in the VU assembler's syntax: `vmaddx.xyz vf1, vf2, vf3x`.
+fn vu(insn: Insn, op: Opcode) -> Option<String> {
+    use Opcode::*;
+    let name = op.mnemonic();
+    let dest: String =
+        LANES.iter().enumerate().filter(|&(i, _)| insn.dest() & (8 >> i) != 0).map(|(_, &c)| c).collect();
+    let dot = if dest.is_empty() { String::new() } else { format!(".{dest}") };
+    let (fs, ft, fd) = (insn.fs(), insn.ft(), insn.fd());
+    let bc = LANES[insn.bc()];
+    let (fsf, ftf) = (LANES[insn.fsf()], LANES[insn.ftf()]);
+    Some(match op {
+        VaddBc | VsubBc | VmulBc | VmaddBc | VmsubBc | VmaxBc | VminiBc => {
+            format!("{name}{bc}{dot} vf{fd}, vf{fs}, vf{ft}{bc}")
+        }
+        Vadd | Vsub | Vmul | Vmadd | Vmsub | Vmax | Vmini | Vopmsub => format!("{name}{dot} vf{fd}, vf{fs}, vf{ft}"),
+        Vaddq | Vsubq | Vmulq | Vmaddq | Vmsubq => format!("{name}{dot} vf{fd}, vf{fs}, Q"),
+        Vaddi | Vsubi | Vmuli | Vmaddi | Vmsubi | Vmaxi | Vminii => format!("{name}{dot} vf{fd}, vf{fs}, I"),
+        VaddaBc | VsubaBc | VmulaBc | VmaddaBc | VmsubaBc => format!("{name}{bc}{dot} ACC, vf{fs}, vf{ft}{bc}"),
+        Vadda | Vsuba | Vmula | Vmadda | Vmsuba | Vopmula => format!("{name}{dot} ACC, vf{fs}, vf{ft}"),
+        Vaddaq | Vsubaq | Vmulaq | Vmaddaq | Vmsubaq => format!("{name}{dot} ACC, vf{fs}, Q"),
+        Vaddai | Vsubai | Vmulai | Vmaddai | Vmsubai => format!("{name}{dot} ACC, vf{fs}, I"),
+        Vitof0 | Vitof4 | Vitof12 | Vitof15 | Vftoi0 | Vftoi4 | Vftoi12 | Vftoi15 | Vabs | Vmove | Vmr32 => {
+            format!("{name}{dot} vf{ft}, vf{fs}")
+        }
+        Vclipw => format!("{name}{dot} vf{fs}, vf{ft}w"),
+        Vnop | Vwaitq => name.into(),
+        Vdiv | Vrsqrt => format!("{name} Q, vf{fs}{fsf}, vf{ft}{ftf}"),
+        Vsqrt => format!("{name} Q, vf{ft}{ftf}"),
+        Viadd | Visub | Viand | Vior => format!("{name} vi{fd}, vi{fs}, vi{ft}"),
+        Viaddi => format!("{name} vi{ft}, vi{fs}, {}", ((insn.0 >> 6) as i32) << 27 >> 27),
+        Vlqi => format!("{name}{dot} vf{ft}, (vi{fs}++)"),
+        Vsqi => format!("{name}{dot} vf{fs}, (vi{ft}++)"),
+        Vlqd => format!("{name}{dot} vf{ft}, (--vi{fs})"),
+        Vsqd => format!("{name}{dot} vf{fs}, (--vi{ft})"),
+        Vmtir => format!("{name} vi{ft}, vf{fs}{fsf}"),
+        Vmfir => format!("{name}{dot} vf{ft}, vi{fs}"),
+        Vilwr | Viswr => format!("{name}{dot} vi{ft}, (vi{fs})"),
+        Vrnext | Vrget => format!("{name}{dot} vf{ft}, R"),
+        Vrinit | Vrxor => format!("{name} R, vf{fs}{fsf}"),
+        Vcallms => format!("{name} 0x{:X}", ((insn.0 >> 6) & 0x7FFF) << 3),
+        Vcallmsr => format!("{name} vi27"),
+        _ => return None,
+    })
 }

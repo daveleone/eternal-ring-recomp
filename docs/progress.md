@@ -42,7 +42,20 @@
   stops on the kernel: syscalls 60, 61, 100, 120, 18, 22 and 122 are not
   implemented, and it loops calling syscall 122 (SifGetReg) in 0x001D4028,
   waiting for the IOP
-- [ ] VU0 macro ops (COP2 incl. `lqc2`/`sqc2`)
+- [x] VU0 macro ops (COP2): every upper (FMAC) instruction with its broadcast,
+  Q, I and ACC forms, OPMULA/OPMSUB, FTOI/ITOF, MOVE/MR32/ABS, DIV/SQRT/RSQRT,
+  `lqc2`/`sqc2`, QMFC2/QMTC2 and CFC2/CTC2. Floats follow the FPU's clamping
+  (and round to nearest). Arithmetic sets the MAC flags and status Z/S/U/O with
+  their sticky copies, which libvu0's clip test reads (0x001D7EB8; a test runs
+  it word for word); CTC2 writes only the sticky bits of status. Results are
+  ready at once, so VWAITQ and VNOP do nothing. 243,956 instructions
+  translated, 5 left: one `beq` in a delay slot and four VU0 instructions that
+  run microprograms or use VU0 memory (`vcallmsr`, `vlqi`, `vsqi`, `ctc2` to
+  CMSAR1), in libvu0 functions the game does not call. Startup gets past the
+  VU0 reset and libgraph's setup (GsPutIMR and SetGsCrt, syscalls 113 and 2,
+  are not implemented; GIF DMA and GS register writes are dropped), binds
+  FSIOPSND (0x1010; its RPCs are not answered) and loops in the vsync wait at
+  0x001D05D0, which polls INTC_STAT (0x1000F000) for the start of vblank
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
 ## Step 2: kernel and I/O replacements ← current

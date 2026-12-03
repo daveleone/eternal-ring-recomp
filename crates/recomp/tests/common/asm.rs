@@ -240,6 +240,157 @@ pub fn ctc1(rt: u32, fs: u32) -> u32 {
     cop1(0x06, rt, fs, 0, 0)
 }
 
+pub fn lqc2(ft: u32, offset: i16, base: u32) -> u32 {
+    i_type(0x36, base, ft, offset as u16)
+}
+pub fn sqc2(ft: u32, offset: i16, base: u32) -> u32 {
+    i_type(0x3E, base, ft, offset as u16)
+}
+
+/// COP2 transfers: `name(rt, register)`, a VF register or a VI register.
+fn cop2_move(rs: u32, rt: u32, rd: u32) -> u32 {
+    (0x12 << 26) | (rs << 21) | (rt << 16) | (rd << 11)
+}
+pub fn qmfc2(rt: u32, fs: u32) -> u32 {
+    cop2_move(0x01, rt, fs)
+}
+pub fn cfc2(rt: u32, is: u32) -> u32 {
+    cop2_move(0x02, rt, is)
+}
+pub fn qmtc2(rt: u32, fs: u32) -> u32 {
+    cop2_move(0x05, rt, fs)
+}
+pub fn ctc2(rt: u32, is: u32) -> u32 {
+    cop2_move(0x06, rt, is)
+}
+
+/// VU0 dest masks.
+pub const X: u32 = 8;
+pub const Y: u32 = 4;
+pub const Z: u32 = 2;
+pub const W: u32 = 1;
+pub const XYZ: u32 = 14;
+pub const XYZW: u32 = 15;
+
+/// Broadcast lanes.
+pub const BC_X: u32 = 0;
+pub const BC_Y: u32 = 1;
+pub const BC_Z: u32 = 2;
+pub const BC_W: u32 = 3;
+
+fn vu(dest: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
+    (0x12 << 26) | (1 << 25) | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+}
+
+/// Special2 instructions, by their index (function bits 1-0 and bits 10-6).
+fn vu2(dest: u32, ft: u32, fs: u32, index: u32) -> u32 {
+    vu(dest, ft, fs, index >> 2, 0x3C | (index & 3))
+}
+
+/// `name(dest, fd, fs, ft)`
+macro_rules! vu_three_registers {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(dest: u32, fd: u32, fs: u32, ft: u32) -> u32 {
+            vu(dest, ft, fs, fd, $funct)
+        })*
+    };
+}
+vu_three_registers!(
+    vadd = 0x28,
+    vmadd = 0x29,
+    vmul = 0x2A,
+    vmax = 0x2B,
+    vsub = 0x2C,
+    vmsub = 0x2D,
+    vopmsub = 0x2E,
+    vmini = 0x2F
+);
+
+/// `name(dest, fd, fs, ft, bc)`
+macro_rules! vu_broadcasts {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(dest: u32, fd: u32, fs: u32, ft: u32, bc: u32) -> u32 {
+            vu(dest, ft, fs, fd, $funct + bc)
+        })*
+    };
+}
+vu_broadcasts!(
+    vaddbc = 0x00,
+    vsubbc = 0x04,
+    vmaddbc = 0x08,
+    vmsubbc = 0x0C,
+    vmaxbc = 0x10,
+    vminibc = 0x14,
+    vmulbc = 0x18
+);
+
+/// `name(dest, fd, fs)`, with Q or I as the other operand.
+macro_rules! vu_q_i {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(dest: u32, fd: u32, fs: u32) -> u32 {
+            vu(dest, 0, fs, fd, $funct)
+        })*
+    };
+}
+vu_q_i!(vmulq = 0x1C, vaddq = 0x20, vmaddq = 0x21, vaddi = 0x22, vsubq = 0x24);
+
+/// `name(dest, fs, ft)`: into ACC.
+macro_rules! vu_accumulators {
+    ($($name:ident = $index:literal),* $(,)?) => {
+        $(pub fn $name(dest: u32, fs: u32, ft: u32) -> u32 {
+            vu2(dest, ft, fs, $index)
+        })*
+    };
+}
+vu_accumulators!(vadda = 0x28, vmadda = 0x29, vmula = 0x2A, vsuba = 0x2C, vopmula = 0x2E);
+
+/// `name(dest, fs, ft, bc)`: into ACC.
+pub fn vmulabc(dest: u32, fs: u32, ft: u32, bc: u32) -> u32 {
+    vu2(dest, ft, fs, 0x18 + bc)
+}
+pub fn vmaddabc(dest: u32, fs: u32, ft: u32, bc: u32) -> u32 {
+    vu2(dest, ft, fs, 0x08 + bc)
+}
+
+/// `name(dest, ft, fs)`: lower instructions, ft written.
+macro_rules! vu_moves {
+    ($($name:ident = $index:literal),* $(,)?) => {
+        $(pub fn $name(dest: u32, ft: u32, fs: u32) -> u32 {
+            vu2(dest, ft, fs, $index)
+        })*
+    };
+}
+vu_moves!(
+    vitof0 = 0x10,
+    vitof4 = 0x11,
+    vitof12 = 0x12,
+    vitof15 = 0x13,
+    vftoi0 = 0x14,
+    vftoi4 = 0x15,
+    vftoi12 = 0x16,
+    vftoi15 = 0x17,
+    vabs = 0x1D,
+    vmove = 0x30,
+    vmr32 = 0x31,
+);
+
+/// `vdiv Q, vf[fs][fsf], vf[ft][ftf]`
+pub fn vdiv(fs: u32, fsf: u32, ft: u32, ftf: u32) -> u32 {
+    vu2(fsf | ftf << 2, ft, fs, 0x38)
+}
+pub fn vsqrt(ft: u32, ftf: u32) -> u32 {
+    vu2(ftf << 2, ft, 0, 0x39)
+}
+pub fn vrsqrt(fs: u32, fsf: u32, ft: u32, ftf: u32) -> u32 {
+    vu2(fsf | ftf << 2, ft, fs, 0x3A)
+}
+pub fn vwaitq() -> u32 {
+    vu2(0, 0, 0, 0x3B)
+}
+pub fn vnop() -> u32 {
+    vu2(0, 0, 0, 0x2F)
+}
+
 fn cop0(rs: u32, rt: u32, rd: u32, funct: u32) -> u32 {
     (0x10 << 26) | (rs << 21) | (rt << 16) | (rd << 11) | funct
 }

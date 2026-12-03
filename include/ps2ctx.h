@@ -27,9 +27,13 @@ typedef struct Ctx {
     uint32_t vi[16];      /* VU0 integer registers */
     float vu_q;
     float vu_p;
-    uint32_t vu_status;
-    uint32_t vu_mac;
+    float vu_i;
+    uint32_t vu_r;        /* random number: 1.0-2.0, as float bits */
+    uint32_t vu_status;   /* Z S U O I D, then the sticky copies (bits 6-11) */
+    uint32_t vu_mac;      /* Z S U O for each lane (bits 0-3, 4-7, 8-11, 12-15) */
     uint32_t vu_clip;
+    uint32_t vu_cmsar0;
+    uint32_t vu_fbrst;
     uint32_t _pad2;
     uint32_t cop0[32];    /* COP0 registers; see COP0_* in ps2recomp.h */
     uint8_t *ram;         /* 32 MB main RAM */
@@ -48,9 +52,12 @@ _Static_assert(offsetof(Ctx, vf) == 704, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vu_acc) == 1216, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vi) == 1232, "Ctx layout drifted from ctx.rs");
 _Static_assert(offsetof(Ctx, vu_q) == 1296, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, vu_clip) == 1312, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, cop0) == 1320, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, ram) == 1448, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, scratchpad) == 1456, "Ctx layout drifted from ctx.rs");
-_Static_assert(offsetof(Ctx, rt) == 1464, "Ctx layout drifted from ctx.rs");
-_Static_assert(sizeof(Ctx) == 1472, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_i) == 1304, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_status) == 1312, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_clip) == 1320, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, vu_fbrst) == 1328, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, cop0) == 1336, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, ram) == 1464, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, scratchpad) == 1472, "Ctx layout drifted from ctx.rs");
+_Static_assert(offsetof(Ctx, rt) == 1480, "Ctx layout drifted from ctx.rs");
+_Static_assert(sizeof(Ctx) == 1488, "Ctx layout drifted from ctx.rs");

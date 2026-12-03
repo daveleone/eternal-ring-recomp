@@ -10,6 +10,7 @@
 mod function;
 mod insn;
 mod mmi;
+mod vu0;
 
 use crate::analysis::{Analysis, Code, Function, JumpTable};
 use anyhow::{Context, Result, ensure};
