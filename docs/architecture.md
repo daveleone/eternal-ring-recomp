@@ -34,8 +34,10 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 
 | Module | Job | Approach |
 |---|---|---|
-| `mem` | EE memory map | RAM + scratchpad, hardware writes routed to devices |
-| `kernel` | EE kernel syscalls | Reimplemented in Rust (threads, semaphores, vsync handler) |
+| `mem` | EE memory map | RAM + scratchpad; implemented hardware registers are routed to their devices first |
+| `kernel` | EE kernel syscalls | Reimplemented in Rust (threads, semaphores, interrupt handlers) |
+| `intc` | Interrupt controller | Interrupts taken when translated code enters the runtime; handlers run like the kernel's |
+| `video` | Vertical blank timing, GS CSR | Host clock at the TV standard's field rate |
 | `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started |
 | `vu` | VU1 microprograms (4 of them) | Hand translation, checked against an interpreter |
 | `gs` | Graphics | wgpu renderer for what the game draws |

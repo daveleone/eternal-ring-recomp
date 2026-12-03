@@ -94,8 +94,21 @@
   `\ERDATA.BIN;1` and loads its table, gets through libmc's init (MCSERV's
   version check fails: "libmc: too old release of mcserv.irx") and stops at
   the first VU0 instruction, `cfc2 v0, $28` (VU0 FBRST) at 0x001D5218
+- [x] Vsync: vertical blanks at the NTSC field rate (60000/1001 Hz; PAL
+  after `SetGsCrt` mode 3), kept in step with the host's clock. INTC_STAT
+  and INTC_MASK, the GS CSR's VSINT and FIELD bits, `SetVSyncFlag`,
+  `GsGetIMR`/`GsPutIMR`. INTC interrupts are taken when the game enters the
+  runtime (a hardware register access, a syscall, a hook) and COP0 Status
+  lets them through. Handlers run as the kernel runs them: on the kernel's
+  stack, with interrupts off and every register put back afterwards. Loops
+  that never enter the runtime take no interrupt. libgraph's `sceGsSyncV`
+  (0x001CEBE8) gets through, and startup runs on to the controller
+  library: PADMAN's init call is not answered ("libpad: Module version
+  mismatch"), and `main` loops calling 0x001C1E38 (0x00100158) until a
+  controller is ready. The game's own vblank handler (0x001C6E30,
+  installed at 0x001C5688 after `CreateThread`) is not reached yet
 - [ ] SIF services: LOADFILE, FILEIO, PADMAN, MCSERV
-- [ ] Threads, semaphores, the vsync interrupt
+- [ ] Threads and semaphores
 ## Step 3: graphics
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls

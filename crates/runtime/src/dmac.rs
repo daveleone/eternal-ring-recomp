@@ -7,3 +7,10 @@
 //!
 //! Transfers run instantly when started; the game should not depend on DMA
 //! timing, and if it does that will show up as a specific bug to fix.
+
+const CHANNELS: [&str; 10] =
+    ["VIF0", "VIF1", "GIF", "IPU_FROM", "IPU_TO", "SIF0", "SIF1", "SIF2", "SPR_FROM", "SPR_TO"];
+
+pub fn channel_name(channel: u32) -> &'static str {
+    CHANNELS.get(channel as usize).copied().unwrap_or("unknown")
+}

@@ -18,6 +18,7 @@ use crate::Ctx;
 use crate::ctx::reg::{A0, V1};
 use crate::mem::{Memory, RAM_SIZE};
 use crate::sif::Sif;
+use crate::video::Video;
 use std::collections::BTreeMap;
 
 pub struct Kernel {
@@ -44,14 +45,24 @@ impl Kernel {
         }
     }
 
-    pub fn syscall(&mut self, ctx: &mut Ctx, mem: &mut Memory, sif: &mut Sif) {
+    pub fn syscall(&mut self, ctx: &mut Ctx, mem: &mut Memory, sif: &mut Sif, video: &mut Video) {
         let num = ctx.gpr[V1].lo as u32 as i32;
         // $a0-$a3, then $t0.
         let arg: [u32; 5] = std::array::from_fn(|i| ctx.gpr[A0 + i].lo as u32);
         let result: i32 = match num {
-            16 => self.intc.add(arg[0], arg[1], arg[2], arg[3]),
+            2 => {
+                video.set_crt(arg[1]);
+                0
+            }
+            16 => {
+                eprintln!("[kernel] INTC handler 0x{:08X} for {}", arg[1], crate::intc::cause_name(arg[0]));
+                self.intc.add(arg[0], arg[1], arg[2], arg[3])
+            }
             17 => self.intc.remove(arg[0], arg[1] as i32),
-            18 => self.dmac.add(arg[0], arg[1], arg[2], arg[3]),
+            18 => {
+                eprintln!("[kernel] DMAC handler 0x{:08X} for {}", arg[1], crate::dmac::channel_name(arg[0]));
+                self.dmac.add(arg[0], arg[1], arg[2], arg[3])
+            }
             19 => self.dmac.remove(arg[0], arg[1] as i32),
             20 | -26 => self.intc.enable(arg[0]),
             21 | -27 => self.intc.disable(arg[0]),
@@ -71,6 +82,12 @@ impl Kernel {
             // the EE's command buffer. The IOP's modules are replaced, so
             // nothing arrives by DMA.
             107 | 120 | -120 => 0,
+            112 | -112 => video.imr as i32,
+            113 | -113 => std::mem::replace(&mut video.imr, arg[0]) as i32,
+            115 => {
+                video.set_vsync_flag(arg[0], arg[1]);
+                0
+            }
             118 | -118 => sif.dma_stat(arg[0]),
             119 | -119 => sif.set_dma(mem, arg[0], arg[1]) as i32,
             121 => {
@@ -119,6 +136,7 @@ mod tests {
         ctx: Ctx,
         mem: Memory,
         sif: Sif,
+        video: Video,
     }
 
     impl Machine {
@@ -128,6 +146,7 @@ mod tests {
                 ctx: Ctx::new(),
                 mem: Memory::new(),
                 sif: Sif::default(),
+                video: Video::default(),
             }
         }
 
@@ -137,7 +156,7 @@ mod tests {
             for (i, &a) in args.iter().enumerate() {
                 self.ctx.gpr[A0 + i].lo = u64::from(a);
             }
-            self.kernel.syscall(&mut self.ctx, &mut self.mem, &mut self.sif);
+            self.kernel.syscall(&mut self.ctx, &mut self.mem, &mut self.sif, &mut self.video);
             self.ctx.gpr[V0].lo
         }
     }
@@ -193,6 +212,19 @@ mod tests {
         let id = m.syscall(119, &[0x0001_0000, 0]);
         assert_ne!(id, 0);
         assert_eq!(m.syscall(118, &[id as u32]), u64::MAX);
+    }
+
+    #[test]
+    fn video_calls() {
+        let mut m = Machine::new();
+        assert_eq!(m.syscall(113, &[0xFF00]), 0x7F00);
+        assert_eq!(m.syscall(112, &[]), 0xFF00);
+        assert_eq!(m.syscall(-113, &[0xFD00]), 0xFF00);
+        m.syscall(2, &[1, 3, 0]);
+        assert_eq!(m.video.standard(), crate::video::Standard::Pal);
+        m.syscall(115, &[0x1000, 0x1008]);
+        m.video.update(std::time::Duration::from_millis(25), &mut m.mem);
+        assert_eq!(m.mem.read32(0x1000), 1);
     }
 
     #[test]
