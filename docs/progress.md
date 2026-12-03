@@ -58,7 +58,7 @@
   0x001D05D0, which polls INTC_STAT (0x1000F000) for the start of vblank
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
-## Step 2: kernel and I/O replacements ← current
+## Step 2: kernel and I/O replacements
 - [x] Startup syscalls: SetupThread (stack at the top of RAM, `argv` from the
   BOOT2 line of SYSTEM.CNF), SetupHeap, EndOfHeap, FlushCache, GetMemorySize.
   INTC and DMAC handlers and enable masks are recorded, not delivered yet.
@@ -142,7 +142,29 @@
   all along (GIF and VIF1 DMA, GS registers), which nothing shows yet.
   Sound setup sends SDRDRV and FSIOPSND calls that nothing answers
 - [ ] SIF services: LOADFILE, FILEIO, PADMAN
-## Step 3: graphics
+## Step 3: graphics ← current
+- [x] DMA to the GS, GS memory and a window. DMAC registers: D_CTRL, D_STAT
+  (its mask bits are the kernel's enabled DMAC handlers) and every
+  channel's. GIF (channel 2) and VIF1 (channel 1) transfers run to the end
+  when CHCR starts them, normal or source chain (cnt, next, ref/refs,
+  call/ret, end/refe, IRQ with TIE), then raise the channel's interrupt on
+  INT1; other channels end at once. The game also starts chains with QWC set
+  and CHCR's TAG at 0 (refe), to send one packet from scratchpad. GIF
+  packets (PACKED, REGLIST, IMAGE) become GS register writes, each path
+  keeping its place across transfers; VIF1 passes DIRECT/DIRECTHL on to the
+  GIF and skips the rest at its size. GS: privileged display registers,
+  general registers, SIGNAL/FINISH into CSR, uploads into the 4 MB local
+  memory in every format (swizzling checked against PCSX2's tables), and
+  local-to-local copies. The window (winit + wgpu; the game runs on a thread
+  of its own, `--headless` runs without a window) shows what circuit 2 reads
+  at every vblank, here 640x448 PSMCT32 at page 0 in interlaced frame mode;
+  Tab shows all of GS memory instead. The title screen uploads PSMCT32,
+  PSMT8 and PSMT4 textures, which appear in the memory view, and draws
+  sprites (untextured; PSMCT32, or PSMT8 with a PSMCT32 CLUT; STQ
+  coordinates; blended (Cs-0)*As+Cd or (0-Cs)*As+Cd) and gouraud triangles.
+  Nothing draws them yet, so the picture stays black. VIF1 gets one MPG
+  (VU1 code) at startup, and no VU1 calls on the title screen
+- [ ] Sprites and triangles drawn into GS memory
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

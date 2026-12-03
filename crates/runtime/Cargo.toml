@@ -12,7 +12,7 @@ corosensei.workspace = true
 formats.workspace = true
 r5900.workspace = true
 # Added as each subsystem lands:
-# wgpu, winit   -> gs/ (renderer, window)
+# wgpu           -> gs/ (renderer; the window is in crates/game)
 # gilrs         -> sif/pad (controllers)
 # cpal          -> audio/
 # ffmpeg-next   -> fmv (cutscenes)

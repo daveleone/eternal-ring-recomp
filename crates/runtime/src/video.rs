@@ -1,6 +1,7 @@
 //! Vertical blanks at the TV standard's field rate, kept in step with the
 //! host clock, and the GS state they change.
 
+use crate::gs;
 use crate::intc::cause;
 use crate::mem::Memory;
 use std::time::Duration;
@@ -14,6 +15,8 @@ const CSR_FIELD: u64 = 1 << 13;
 /// FIFO empty, revision 0x1B, ID 0x55, as PCSX2 reports.
 const CSR_FIXED: u64 = 0x551B_4000;
 
+const IMR_SIGMSK: u32 = 1 << 8;
+const IMR_FINISHMSK: u32 = 1 << 9;
 const IMR_VSMSK: u32 = 1 << 11;
 const IMR_RESET: u32 = 0x7F00;
 
@@ -141,6 +144,14 @@ impl Video {
         CSR_FIXED | field | self.csr_events
     }
 
+    /// SIGNAL and FINISH from drawing. Returns the INTC causes raised.
+    pub fn gs_events(&mut self, events: u64) -> u32 {
+        self.csr_events |= events & CSR_EVENTS;
+        let unmasked = (events & gs::event::SIGNAL != 0 && self.imr & IMR_SIGMSK == 0)
+            || (events & gs::event::FINISH != 0 && self.imr & IMR_FINISHMSK == 0);
+        if unmasked { 1 << cause::GS } else { 0 }
+    }
+
     pub fn write_csr(&mut self, value: u64) {
         self.csr_events &= !(value & CSR_EVENTS);
         if value & CSR_RESET != 0 {
@@ -219,6 +230,16 @@ mod tests {
         assert_eq!(v.update(ms(17.0), &mut mem) & (1 << cause::GS), 0);
         v.imr = IMR_RESET & !IMR_VSMSK;
         assert_ne!(v.update(ms(34.0), &mut mem) & (1 << cause::GS), 0);
+    }
+
+    #[test]
+    fn finish_sets_csr_and_interrupts_when_unmasked() {
+        let mut v = Video::default();
+        assert_eq!(v.gs_events(gs::event::FINISH), 0, "masked at reset");
+        assert_eq!(v.csr() & CSR_EVENTS, gs::event::FINISH);
+        v.imr &= !IMR_FINISHMSK;
+        assert_eq!(v.gs_events(gs::event::FINISH), 1 << cause::GS);
+        assert_eq!(v.gs_events(gs::event::SIGNAL), 0);
     }
 
     #[test]

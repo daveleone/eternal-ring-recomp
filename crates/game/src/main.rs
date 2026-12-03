@@ -1,5 +1,7 @@
+mod window;
+
 use anyhow::{Context, Result, bail};
-use runtime::{FuncEntry, HookEntry, Runtime};
+use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
 
@@ -45,14 +47,21 @@ fn hooks() -> Result<Vec<(u32, &'static str)>> {
 }
 
 fn main() -> Result<()> {
-    let funcs = translated_functions();
-    if funcs.is_empty() {
+    if translated_functions().is_empty() {
         bail!(
             "this build contains no game code.\n\
              Run `cargo xtask extract <your iso>` and `cargo xtask recomp` first, then rebuild."
         );
     }
+    if std::env::args().skip(1).any(|a| a == "--headless") {
+        return run(None);
+    }
+    window::run(|hook| run(Some(hook)))
+}
 
+/// Loads the game and runs it until it exits. `on_vblank` sees the GS at
+/// every vertical blank.
+fn run(on_vblank: Option<VblankHook>) -> Result<()> {
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"));
@@ -65,6 +74,7 @@ fn main() -> Result<()> {
     let boot_path =
         formats::system_cnf::boot_path(&cnf).with_context(|| format!("no BOOT2 in {}", cnf_path.display()))?;
 
+    let funcs = translated_functions();
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.load_elf(&elf)?;
@@ -73,5 +83,8 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../saves"));
     rt.sif.mc.insert(runtime::sif::mc::Card::open(&save_dir.join("mc0"))?);
+    if let Some(hook) = on_vblank {
+        rt.on_vblank(hook);
+    }
     rt.run(elf.entry)
 }

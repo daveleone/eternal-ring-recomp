@@ -1,16 +1,389 @@
 //! DMA controller (registers at 0x1000_8000..0x1000_F000).
 //!
-//! The game moves almost everything through DMA: display lists to VIF1/GIF,
-//! data to and from the IOP over SIF, and video to the IPU. Channels the
-//! game uses (to confirm while tracing): VIF0 (0), VIF1 (1), GIF (2),
-//! IPU_FROM/IPU_TO (3/4), SIF0/SIF1 (5/6), SPR_FROM/SPR_TO (8/9).
-//!
-//! Transfers run instantly when started; the game should not depend on DMA
-//! timing, and if it does that will show up as a specific bug to fix.
+//! The game sends display lists and uploads to the GIF (channel 2), and a
+//! little to VIF1 (channel 1). A transfer runs to its end as soon as the
+//! write that starts it, then raises the channel's interrupt: the game
+//! should not depend on DMA timing, and if it does that will show up as a
+//! specific bug to fix. SIF transfers go through the kernel's calls instead
+//! ([`crate::sif`]); the other channels are not emulated.
+
+use crate::Runtime;
+use crate::gif::Path;
+use crate::mem::Memory;
+use std::collections::BTreeSet;
 
 const CHANNELS: [&str; 10] =
     ["VIF0", "VIF1", "GIF", "IPU_FROM", "IPU_TO", "SIF0", "SIF1", "SIF2", "SPR_FROM", "SPR_TO"];
+const BASES: [u32; 10] = [
+    0x1000_8000,
+    0x1000_9000,
+    0x1000_A000,
+    0x1000_B000,
+    0x1000_B400,
+    0x1000_C000,
+    0x1000_C400,
+    0x1000_C800,
+    0x1000_D000,
+    0x1000_D400,
+];
+pub const VIF1: usize = 1;
+pub const GIF: usize = 2;
+/// One bit per channel, in D_STAT's CIS and CIM.
+pub const CHANNEL_BITS: u32 = 0x3FF;
+
+pub const CTRL: u32 = 0x1000_E000;
+pub const STAT: u32 = 0x1000_E010;
+const OTHERS: [u32; 5] = [0x1000_E020, 0x1000_E030, 0x1000_E040, 0x1000_E050, 0x1000_E060];
+pub const ENABLER: u32 = 0x1000_F520;
+pub const ENABLEW: u32 = 0x1000_F590;
+
+const CHCR_DIR: u32 = 1;
+const CHCR_MODE: u32 = 3 << 2;
+const CHCR_ASP: u32 = 3 << 4;
+const CHCR_TTE: u32 = 1 << 6;
+const CHCR_TIE: u32 = 1 << 7;
+const CHCR_STR: u32 = 1 << 8;
+const MODE_CHAIN: u32 = 1 << 2;
+/// A chain longer than this is taken to never end.
+const MAX_TAGS: u32 = 1 << 20;
 
 pub fn channel_name(channel: u32) -> &'static str {
     CHANNELS.get(channel as usize).copied().unwrap_or("unknown")
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Channel {
+    pub chcr: u32,
+    pub madr: u32,
+    pub qwc: u32,
+    pub tadr: u32,
+    pub asr: [u32; 2],
+    pub sadr: u32,
+}
+
+impl Channel {
+    fn field(&mut self, offset: u32) -> Option<&mut u32> {
+        Some(match offset {
+            0x00 => &mut self.chcr,
+            0x10 => &mut self.madr,
+            0x20 => &mut self.qwc,
+            0x30 => &mut self.tadr,
+            0x40 => &mut self.asr[0],
+            0x50 => &mut self.asr[1],
+            0x80 => &mut self.sadr,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Dmac {
+    pub channels: [Channel; 10],
+    pub ctrl: u32,
+    /// D_STAT's interrupt status bits. Its mask bits are the kernel's
+    /// enabled DMAC handlers ([`crate::kernel::Kernel::dmac`]).
+    pub stat: u32,
+    /// D_PCR, D_SQWC, D_RBSR, D_RBOR, D_STADR: kept, not acted on.
+    others: [u32; 5],
+    enable: u32,
+    logged: BTreeSet<String>,
+}
+
+impl Default for Dmac {
+    fn default() -> Self {
+        Dmac {
+            channels: Default::default(),
+            ctrl: 0,
+            stat: 0,
+            others: [0; 5],
+            // What the kernel leaves in D_ENABLER: DMA not held.
+            enable: 0x1201,
+            logged: BTreeSet::new(),
+        }
+    }
+}
+
+/// Where a channel register is: channel and offset from its base.
+fn channel_register(addr: u32) -> Option<(usize, u32)> {
+    BASES.iter().enumerate().find_map(|(ch, &base)| {
+        let offset = addr.checked_sub(base)?;
+        (offset < 0x400).then_some((ch, offset))
+    })
+}
+
+impl Dmac {
+    /// Registers other than D_STAT, whose mask bits live in the kernel.
+    pub fn owns(addr: u32) -> bool {
+        matches!(addr, CTRL | ENABLER | ENABLEW)
+            || OTHERS.contains(&addr)
+            || channel_register(addr).is_some_and(|(_, offset)| Channel::default().field(offset).is_some())
+    }
+
+    pub fn read(&mut self, addr: u32) -> u32 {
+        match addr {
+            CTRL => self.ctrl,
+            ENABLER | ENABLEW => self.enable,
+            _ => *self.register(addr),
+        }
+    }
+
+    /// Returns the channel whose transfer the write started.
+    pub fn write(&mut self, addr: u32, value: u32) -> Option<usize> {
+        match addr {
+            CTRL => self.ctrl = value,
+            ENABLEW => self.enable = value,
+            ENABLER => {}
+            _ => {
+                *self.register(addr) = value;
+                return channel_register(addr).filter(|&(_, offset)| offset == 0 && value & CHCR_STR != 0).map(|c| c.0);
+            }
+        }
+        None
+    }
+
+    fn register(&mut self, addr: u32) -> &mut u32 {
+        if let Some(i) = OTHERS.iter().position(|&a| a == addr) {
+            return &mut self.others[i];
+        }
+        let (ch, offset) = channel_register(addr).expect("a DMAC register");
+        self.channels[ch].field(offset).expect("a DMAC register")
+    }
+
+    /// Runs channel `ch`'s transfer to its end, handing the data to `sink`
+    /// as 32-bit words, and leaves the registers as the DMAC would. With
+    /// CHCR's TTE set, VIF1's tags send their upper half along.
+    pub fn transfer(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(&[u32])) {
+        let c = &mut self.channels[ch];
+        let problem = if c.chcr & CHCR_DIR == 0 {
+            Some("transfer to memory: not supported".to_string())
+        } else if c.chcr & CHCR_MODE == MODE_CHAIN {
+            chain(c, mem, sink, ch == VIF1).err().map(|e| format!("chain: {e}"))
+        } else {
+            sink(&read(mem, c.madr, c.qwc));
+            c.madr = c.madr.wrapping_add(c.qwc * 16);
+            (c.chcr & CHCR_MODE != 0).then(|| "interleaved transfer: done as a normal one".to_string())
+        };
+        if let Some(problem) = problem {
+            self.log_once(format!("{} {problem}", CHANNELS[ch]));
+        }
+        self.finish(ch);
+    }
+
+    /// Ends a transfer without moving anything, for channels not emulated.
+    pub fn skip(&mut self, ch: usize) {
+        self.log_once(format!("{} transfers are not emulated: each ends at once", CHANNELS[ch]));
+        self.finish(ch);
+    }
+
+    fn finish(&mut self, ch: usize) {
+        let c = &mut self.channels[ch];
+        c.chcr &= !CHCR_STR;
+        c.qwc = 0;
+        self.stat |= 1 << ch;
+    }
+
+    fn log_once(&mut self, message: String) {
+        if !self.logged.contains(&message) {
+            eprintln!("[dma] {message}");
+            self.logged.insert(message);
+        }
+    }
+}
+
+/// Source chain mode: data located by DMA tags, which end the chain with
+/// `refe` or `end`, an emptied `ret`, or IRQ when TIE is set.
+fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool) -> Result<(), String> {
+    let tie = c.chcr & CHCR_TIE != 0;
+    // Data left from an earlier start goes first. CHCR's TAG is the last
+    // tag's upper half: written as 0 (refe) when the game starts a chain
+    // with QWC set, which this game does to send one packet.
+    if c.qwc > 0 {
+        sink(&read(mem, c.madr, c.qwc));
+        c.madr = c.madr.wrapping_add(c.qwc * 16);
+        let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
+        if id == 0 || id == 7 || (irq && tie) {
+            return Ok(());
+        }
+    }
+    for _ in 0..MAX_TAGS {
+        let tag = read(mem, c.tadr, 1);
+        let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
+        c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
+        if vif && c.chcr & CHCR_TTE != 0 {
+            sink(&tag[2..]);
+        }
+        let data = c.tadr.wrapping_add(16);
+        let after = data.wrapping_add(qwc * 16);
+        let asp = (c.chcr & CHCR_ASP) >> 4;
+        let (madr, next, end) = match id {
+            0 => (addr, data, true),
+            1 => (data, after, false),
+            2 => (data, addr, false),
+            3 | 4 => (addr, data, false),
+            5 => {
+                if asp == 2 {
+                    return Err("call with both return addresses in use".into());
+                }
+                c.asr[asp as usize] = after;
+                c.chcr = (c.chcr & !CHCR_ASP) | (asp + 1) << 4;
+                (data, addr, false)
+            }
+            6 if asp > 0 => {
+                c.chcr = (c.chcr & !CHCR_ASP) | (asp - 1) << 4;
+                (data, c.asr[asp as usize - 1], false)
+            }
+            _ => (data, after, true),
+        };
+        sink(&read(mem, madr, qwc));
+        c.madr = madr.wrapping_add(qwc * 16);
+        c.tadr = next;
+        if end || (irq && tie) {
+            return Ok(());
+        }
+    }
+    Err(format!("no end after {MAX_TAGS} tags"))
+}
+
+/// `qwc` quadwords from `addr` as words. Bit 31 of a DMA address selects scratchpad.
+fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
+    let addr = if addr & (1 << 31) != 0 { 0x7000_0000 | (addr & 0x3FF0) } else { addr & 0x01FF_FFF0 };
+    let bytes = mem.read_bytes(addr, qwc as usize * 16);
+    bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect()
+}
+
+impl Runtime {
+    /// Runs the transfer a CHCR write just started.
+    pub(crate) fn run_dma(&mut self, ch: usize) {
+        let Runtime { dmac, mem, gif, vif, gs, .. } = self;
+        match ch {
+            GIF => dmac.transfer(ch, mem, &mut |words| gif.write(Path::Three, gs, &quadwords(words))),
+            VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, words)),
+            _ => dmac.skip(ch),
+        }
+        self.gs_events();
+    }
+}
+
+pub(crate) fn quadwords(words: &[u32]) -> Vec<u128> {
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|q| u128::from(q[0]) | u128::from(q[1]) << 32 | u128::from(q[2]) << 64 | u128::from(q[3]) << 96)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAGS: u32 = 0x0010_0000;
+
+    fn dmatag(qwc: u32, id: u32, irq: bool, addr: u32) -> u64 {
+        u64::from(qwc) | u64::from(id) << 28 | u64::from(irq) << 31 | u64::from(addr) << 32
+    }
+
+    fn put(mem: &mut Memory, at: u32, tag: u64) {
+        mem.write64(at, tag);
+        mem.write64(at + 8, 0);
+    }
+
+    fn data(mem: &mut Memory, at: u32, values: &[u32]) {
+        for (i, &v) in values.iter().enumerate() {
+            mem.write128(at + 16 * i as u32, u128::from(v));
+        }
+    }
+
+    fn run(dmac: &mut Dmac, mem: &Memory, ch: usize) -> Vec<u32> {
+        let mut got = vec![];
+        dmac.transfer(ch, mem, &mut |w| got.extend(w.as_chunks::<4>().0.iter().map(|q| q[0])));
+        got
+    }
+
+    #[test]
+    fn normal_transfer_moves_madr_and_raises_cis() {
+        let mut mem = Memory::new();
+        data(&mut mem, 0x2000, &[1, 2, 3]);
+        let mut dmac = Dmac::default();
+        dmac.write(0x1000_A010, 0x2000);
+        dmac.write(0x1000_A020, 3);
+        assert_eq!(dmac.write(0x1000_A000, 0x101), Some(GIF));
+        assert_eq!(run(&mut dmac, &mem, GIF), [1, 2, 3]);
+        let c = dmac.channels[GIF];
+        assert_eq!((c.chcr, c.madr, c.qwc), (0x1, 0x2030, 0));
+        assert_eq!(dmac.stat, 1 << GIF);
+    }
+
+    #[test]
+    fn chain_follows_cnt_next_ref_call_ret_end() {
+        let mut mem = Memory::new();
+        put(&mut mem, TAGS, dmatag(1, 1, false, 0)); // cnt: 1 qw, then the next tag
+        data(&mut mem, TAGS + 0x10, &[1]);
+        put(&mut mem, TAGS + 0x20, dmatag(1, 2, false, TAGS + 0x100)); // next
+        data(&mut mem, TAGS + 0x30, &[2]);
+        put(&mut mem, TAGS + 0x100, dmatag(2, 3, false, 0x3000)); // ref
+        data(&mut mem, 0x3000, &[3, 4]);
+        put(&mut mem, TAGS + 0x110, dmatag(0, 5, false, TAGS + 0x200)); // call
+        put(&mut mem, TAGS + 0x200, dmatag(1, 6, false, 0)); // ret
+        data(&mut mem, TAGS + 0x210, &[5]);
+        put(&mut mem, TAGS + 0x120, dmatag(1, 7, false, 0)); // end
+        data(&mut mem, TAGS + 0x130, &[6]);
+        let mut dmac = Dmac::default();
+        dmac.channels[GIF].tadr = TAGS;
+        dmac.write(0x1000_A000, 0x105);
+        assert_eq!(run(&mut dmac, &mem, GIF), [1, 2, 3, 4, 5, 6]);
+        let c = dmac.channels[GIF];
+        assert_eq!(c.chcr, 0x7000_0005, "TAG holds the end tag; STR and ASP clear");
+        assert_eq!(c.tadr, TAGS + 0x140);
+    }
+
+    #[test]
+    fn irq_ends_the_chain_when_tie_is_set() {
+        let mut mem = Memory::new();
+        put(&mut mem, TAGS, dmatag(0, 1, true, 0));
+        put(&mut mem, TAGS + 0x10, dmatag(0, 7, false, 0));
+        let mut dmac = Dmac::default();
+        dmac.channels[GIF].tadr = TAGS;
+        dmac.write(0x1000_A000, 0x185);
+        run(&mut dmac, &mem, GIF);
+        assert_eq!(dmac.channels[GIF].tadr, TAGS + 0x10);
+    }
+
+    /// The game's single-packet sends: chain mode, QWC set, TAG written as 0.
+    #[test]
+    fn chain_started_with_qwc_and_a_refe_tag_sends_only_that() {
+        let mut mem = Memory::new();
+        data(&mut mem, 0x7000_2000, &[7, 8]);
+        let mut dmac = Dmac::default();
+        dmac.write(0x1000_A010, 0xF000_2000);
+        dmac.write(0x1000_A020, 2);
+        dmac.write(0x1000_A000, 0x105);
+        assert_eq!(run(&mut dmac, &mem, GIF), [7, 8]);
+        assert_eq!(dmac.channels[GIF].madr, 0xF000_2020);
+    }
+
+    #[test]
+    fn tte_sends_the_upper_half_of_vif_tags() {
+        let mut mem = Memory::new();
+        mem.write64(TAGS, dmatag(0, 7, false, 0));
+        mem.write64(TAGS + 8, 0x5000_0000_0000_0000);
+        let mut dmac = Dmac::default();
+        dmac.channels[VIF1].tadr = TAGS;
+        dmac.write(0x1000_9000, 0x145);
+        let mut got = vec![];
+        dmac.transfer(VIF1, &mem, &mut |w| got.extend_from_slice(w));
+        assert_eq!(got, [0, 0x5000_0000]);
+    }
+
+    #[test]
+    fn registers_by_address() {
+        let mut dmac = Dmac::default();
+        assert!(Dmac::owns(0x1000_A030) && Dmac::owns(0x1000_D480) && Dmac::owns(0x1000_E050));
+        assert!(!Dmac::owns(0x1000_A060) && !Dmac::owns(STAT) && !Dmac::owns(0x1000_A004));
+        dmac.write(0x1000_D480, 0x40);
+        assert_eq!(dmac.read(0x1000_D480), 0x40);
+        assert_eq!(dmac.write(0x1000_A000, 0x100), Some(GIF));
+        assert_eq!(dmac.write(0x1000_A010, 0x100), None);
+        assert_eq!(dmac.read(ENABLER), 0x1201);
+    }
 }

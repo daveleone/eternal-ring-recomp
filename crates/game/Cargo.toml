@@ -13,7 +13,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 formats.workspace = true
+pollster.workspace = true
 runtime.workspace = true
+wgpu.workspace = true
+winit.workspace = true
 
 [build-dependencies]
 cc.workspace = true

@@ -7,8 +7,10 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > Startup gets through the IOP and CD/DVD setup, reads the game's data table from
 > `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
 > the memory card, skips the movies (they are not played yet), then loops through the
-> title screen and its demo as if nobody pressed Start. It draws all along, but nothing
-> is shown yet. Next come graphics, then controllers and sound. See
+> title screen and its demo as if nobody pressed Start. A window shows what the GS
+> displays, which stays black: the game's textures arrive in GS memory (Tab shows it),
+> but nothing draws its sprites and triangles yet. That comes next, then controllers
+> and sound. See
 > [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
@@ -34,6 +36,8 @@ cargo xtask recomp
 # 3. Build and run
 cargo xtask run
 ```
+
+`cargo xtask run --headless` runs without a window, logging only.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
 elsewhere): each save is a directory in it, as on a real card.
