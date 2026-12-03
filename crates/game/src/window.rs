@@ -13,7 +13,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-const TITLE: &str = "eternal-ring";
+const TITLE: &str = "Eternal Ring";
 /// What a TV showed: the picture stretched to 4:3 whatever its size.
 const DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 
@@ -116,7 +116,7 @@ impl ApplicationHandler<Wake> for App {
                 ..
             } => {
                 let memory = !self.screen.memory_view.fetch_xor(true, Ordering::Relaxed);
-                window.set_title(if memory { "eternal-ring: GS memory" } else { TITLE });
+                window.set_title(if memory { "Eternal Ring: GS memory" } else { TITLE });
             }
             WindowEvent::RedrawRequested => {
                 if let Some((frame, aspect)) = self.screen.frame.lock().unwrap().take() {
