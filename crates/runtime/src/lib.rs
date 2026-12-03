@@ -13,10 +13,13 @@ pub mod fmv;
 pub mod gif;
 pub mod gs;
 pub mod hooks;
+pub mod intc;
 pub mod kernel;
 pub mod mem;
+mod registers;
 pub mod sif;
 pub mod tty;
+pub mod video;
 pub mod vif;
 pub mod vu;
 
@@ -65,6 +68,8 @@ pub struct Runtime {
     /// By index in the generated hook table.
     hooks: Vec<hooks::Hook>,
     pub kernel: kernel::Kernel,
+    pub intc: intc::Intc,
+    pub video: video::Video,
     pub sif: sif::Sif,
     pub tty: tty::Tty,
     /// Queued by hooks; run when the hook returns.
@@ -91,6 +96,8 @@ impl Runtime {
             funcs,
             hooks,
             kernel: kernel::Kernel::new(boot_path),
+            intc: intc::Intc::default(),
+            video: video::Video::default(),
             sif: sif::Sif::default(),
             tty: tty::Tty::default(),
             callbacks: VecDeque::new(),

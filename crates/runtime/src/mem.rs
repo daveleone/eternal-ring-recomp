@@ -52,6 +52,10 @@ impl Memory {
         Ok(())
     }
 
+    pub fn is_hardware(addr: u32) -> bool {
+        matches!(Self::region(addr), Region::Hardware(_))
+    }
+
     fn region(addr: u32) -> Region {
         if addr & 0xF000_0000 == 0x7000_0000 {
             return Region::Scratchpad((addr & 0x3FFF) as usize);

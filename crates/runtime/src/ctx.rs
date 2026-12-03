@@ -18,6 +18,11 @@ pub const COP0_COUNT: usize = 9;
 pub const COP0_STATUS: usize = 12;
 pub const COP0_PRID: usize = 15;
 
+pub const STATUS_IE: u32 = 1;
+pub const STATUS_EXL: u32 = 1 << 1;
+pub const STATUS_ERL: u32 = 1 << 2;
+/// IM2: INT0, the INTC's line.
+pub const STATUS_IM_INT0: u32 = 1 << 10;
 /// Status.EIE: master interrupt enable, set by EI and cleared by DI.
 pub const STATUS_EIE: u32 = 1 << 16;
 /// Status when the game starts: COP0-2 usable, INT0 (INTC) and INT1 (DMAC)
@@ -32,6 +37,8 @@ pub mod reg {
     pub const V1: usize = 3;
     /// Arguments 0-3; arguments 4-7 are in $t0-$t3, the registers that follow.
     pub const A0: usize = 4;
+    pub const A1: usize = 5;
+    pub const A2: usize = 6;
     pub const T0: usize = 8;
     pub const SP: usize = 29;
     pub const RA: usize = 31;
