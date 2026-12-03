@@ -51,6 +51,13 @@
   Unimplemented syscalls are logged by name. `main` now runs on a real stack;
   startup stops in the SIF setup: it reads D_STAT and the SIF0 DMA channel,
   calls SifSetDChain (120), then loops on SifGetReg (122) in 0x001D4028
+- [x] SIF registers: SifGetReg/SifSetReg (122/121) on the four hardware registers
+  and the kernel's 32 system registers; the IOP has always finished booting
+  (SMFLAG keeps its boot bits, so a reset completes at once). SifSetDChain (120)
+  does nothing. `sceSifInitCmd` gets through; startup stops in `sceSifInitRpc`
+  (0x001D1BC0): it sends the IOP the RPC init command through SifSetDma (119,
+  unimplemented) and loops on `sceSifGetSreg(0)` (0x001D3FE0), waiting for the
+  IOP's reply
 - [ ] SIF: the SDK's RPC calls replaced in Rust (hooks)
 - [ ] Threads, semaphores, the vsync interrupt
 ## Step 3: graphics

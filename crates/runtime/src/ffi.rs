@@ -67,7 +67,7 @@ pub unsafe extern "C" fn rt_write128(ctx: *mut Ctx, addr: u32, value: *const U12
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_syscall(ctx: *mut Ctx) {
     let rt = unsafe { rt(ctx) };
-    rt.kernel.syscall(unsafe { &mut *ctx }, &mut rt.mem);
+    rt.kernel.syscall(unsafe { &mut *ctx }, &mut rt.mem, &mut rt.sif);
 }
 
 /// Jumps and calls the recompiler could not resolve. `ctx.pc` is the jump's address.

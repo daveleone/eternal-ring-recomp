@@ -16,6 +16,7 @@ pub use thread::MainThread;
 
 use crate::Ctx;
 use crate::mem::{Memory, RAM_SIZE};
+use crate::sif::Sif;
 use std::collections::BTreeMap;
 
 const V0: usize = 2;
@@ -46,7 +47,7 @@ impl Kernel {
         }
     }
 
-    pub fn syscall(&mut self, ctx: &mut Ctx, mem: &mut Memory) {
+    pub fn syscall(&mut self, ctx: &mut Ctx, mem: &mut Memory, sif: &mut Sif) {
         let num = ctx.gpr[V1].lo as u32 as i32;
         // $a0-$a3, then $t0.
         let arg: [u32; 5] = std::array::from_fn(|i| ctx.gpr[A0 + i].lo as u32);
@@ -69,6 +70,14 @@ impl Kernel {
             62 => self.main_thread_or_default().heap_end as i32,
             // The caches are not emulated.
             100 | -104 => 0,
+            // SifSetDChain: points the SIF0 DMA channel at the EE's command
+            // buffer. The IOP's modules are replaced, so nothing arrives by DMA.
+            120 | -120 => 0,
+            121 => {
+                sif.set_reg(arg[0], arg[1]);
+                0
+            }
+            122 => sif.get_reg(arg[0]) as i32,
             127 => RAM_SIZE as i32,
             _ => {
                 let count = self.unknown.entry(num).or_default();
@@ -111,11 +120,17 @@ mod tests {
         kernel: Kernel,
         ctx: Ctx,
         mem: Memory,
+        sif: Sif,
     }
 
     impl Machine {
         fn new() -> Self {
-            Machine { kernel: Kernel::new(r"cdrom0:\SLUS_200.15;1"), ctx: Ctx::new(), mem: Memory::new() }
+            Machine {
+                kernel: Kernel::new(r"cdrom0:\SLUS_200.15;1"),
+                ctx: Ctx::new(),
+                mem: Memory::new(),
+                sif: Sif::default(),
+            }
         }
 
         /// Returns $v0 as the game sees it (64 bits).
@@ -124,7 +139,7 @@ mod tests {
             for (i, &a) in args.iter().enumerate() {
                 self.ctx.gpr[A0 + i].lo = u64::from(a);
             }
-            self.kernel.syscall(&mut self.ctx, &mut self.mem);
+            self.kernel.syscall(&mut self.ctx, &mut self.mem, &mut self.sif);
             self.ctx.gpr[V0].lo
         }
     }
@@ -163,6 +178,15 @@ mod tests {
         assert_eq!(m.kernel.dmac.list[0].arg, 0x1234);
         assert_eq!(m.syscall(19, &[5, id as u32]), id);
         assert!(m.kernel.intc.list.is_empty());
+    }
+
+    #[test]
+    fn sif_registers() {
+        let mut m = Machine::new();
+        assert_eq!(m.syscall(122, &[4]) & 0x2_0000, 0x2_0000, "IOP commands ready");
+        m.syscall(121, &[0x8000_0001, 0x01B7_6758]);
+        assert_eq!(m.syscall(122, &[0x8000_0001]), 0x01B7_6758);
+        assert_eq!(m.syscall(120, &[]), 0);
     }
 
     #[test]
