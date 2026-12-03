@@ -26,14 +26,14 @@ fn main() -> Result<()> {
     let text = elf.segments.iter().find(|s| s.executable).context("executable has no code segment")?;
     let code = analysis::Code::new(text.vaddr, &text.data, config.recomp.text_start, config.recomp.text_end)?;
 
-    let functions = analysis::find_functions(&code, elf.entry, &config);
-    eprintln!("recomp: {} functions found", functions.len());
+    let analysis = analysis::analyze(&code, elf.entry, &config.recomp)?;
+    report(&analysis);
 
     let options = codegen::Options {
         functions_per_file: config.recomp.functions_per_file,
         hooks: config.hook.iter().map(|h| (h.address, h.runtime.clone())).collect(),
     };
-    let stats = codegen::emit(&code, &functions, &options, &PathBuf::from(out_dir))?;
+    let stats = codegen::emit(&code, &analysis, &options, &PathBuf::from(out_dir))?;
     eprintln!(
         "recomp: {} instructions translated, {} left as rt_unimplemented ({:.1}% done)",
         stats.translated,
@@ -41,4 +41,35 @@ fn main() -> Result<()> {
         stats.percent_translated()
     );
     Ok(())
+}
+
+fn report(analysis: &analysis::Analysis) {
+    let r = &analysis.report;
+    eprintln!(
+        "recomp: {} functions found ({} called, {} from the config, {} tail called, {} after a return)",
+        analysis.functions.len(),
+        r.from_calls,
+        r.from_config,
+        r.from_tail_calls,
+        r.after_returns
+    );
+    eprintln!(
+        "recomp: {} jump tables resolved, {} jumps through a register unresolved",
+        analysis.jump_tables.len(),
+        r.unresolved_jumps.len()
+    );
+    eprintln!("recomp: {} functions run into the next one", r.functions_falling_through);
+    let list = |pairs: &[(u32, u32)]| {
+        pairs.iter().map(|(from, to)| format!("0x{from:08X} -> 0x{to:08X}")).collect::<Vec<_>>().join(", ")
+    };
+    if !r.branches_out.is_empty() {
+        eprintln!("recomp: warning: conditional branches to another function: {}", list(&r.branches_out));
+    }
+    if !r.unresolved_jumps.is_empty() {
+        let list: Vec<String> = r.unresolved_jumps.iter().map(|a| format!("0x{a:08X}")).collect();
+        eprintln!("recomp: unresolved jumps through a register: {}", list.join(", "));
+    }
+    if !r.outside_code.is_empty() {
+        eprintln!("recomp: warning: jumps outside the code: {}", list(&r.outside_code));
+    }
 }

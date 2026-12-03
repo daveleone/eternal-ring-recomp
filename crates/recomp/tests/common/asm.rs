@@ -309,6 +309,10 @@ pub fn beq(rs: u32, rt: u32, from: usize, to: usize) -> u32 {
 pub fn bne(rs: u32, rt: u32, from: usize, to: usize) -> u32 {
     i_type(0x05, rs, rt, offset(from, to))
 }
+/// `beq zero, zero`, the unconditional branch.
+pub fn b(from: usize, to: usize) -> u32 {
+    beq(ZERO, ZERO, from, to)
+}
 pub fn blez(rs: u32, from: usize, to: usize) -> u32 {
     i_type(0x06, rs, 0, offset(from, to))
 }

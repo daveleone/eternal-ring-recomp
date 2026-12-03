@@ -7,7 +7,7 @@ mod function;
 mod insn;
 mod mmi;
 
-use crate::analysis::{Code, Function};
+use crate::analysis::{Analysis, Code, Function, JumpTable};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -37,14 +37,18 @@ struct Program<'a> {
     code: &'a Code<'a>,
     /// Starts of functions translated to C; jumps elsewhere go through the runtime.
     translated: HashSet<u32>,
+    /// Keyed by the address of the `jr`.
+    jump_tables: &'a BTreeMap<u32, JumpTable>,
 }
 
-pub fn emit(code: &Code, functions: &[Function], options: &Options, out_dir: &Path) -> Result<Stats> {
+pub fn emit(code: &Code, analysis: &Analysis, options: &Options, out_dir: &Path) -> Result<Stats> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     remove_old_output(out_dir)?;
 
+    let functions = &analysis.functions;
     let translated: Vec<&Function> = functions.iter().filter(|f| !options.hooks.contains_key(&f.start)).collect();
-    let program = Program { code, translated: translated.iter().map(|f| f.start).collect() };
+    let program =
+        Program { code, translated: translated.iter().map(|f| f.start).collect(), jump_tables: &analysis.jump_tables };
 
     write(out_dir, "funcs.h", &prototypes(&translated))?;
     write(out_dir, "table.c", &table(&translated))?;

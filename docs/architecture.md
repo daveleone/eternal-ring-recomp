@@ -9,8 +9,12 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 
 ## The recompiler (`crates/recomp`)
 
-1. **Analysis** finds function boundaries: JAL targets, the entry point, and
-   manual entries from the config. Later: pointer scanning, jump tables, tail calls.
+1. **Analysis** finds function boundaries. Starts come from JAL targets, the
+   entry point and the config; each function is then followed to the return or
+   jump that nothing branches past, and the code after it starts a new function
+   (reached by a pointer or a tail call), as does every `j` target. Jump tables
+   are found by running the code before each `jr` with symbolic values; the
+   config can add any the analysis misses.
 2. **Codegen** turns each function into `void f_XXXXXXXX(Ctx *ctx)`, one C label
    per instruction. Instructions it cannot translate yet become
    `rt_unimplemented(ctx, pc, word)`, so the output always compiles and the

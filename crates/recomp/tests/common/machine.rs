@@ -4,20 +4,25 @@
 #![allow(dead_code)]
 
 use super::asm::{BASE, at};
-use recomp::analysis::{Code, Function};
+use recomp::analysis::{self, Analysis, Code, Function};
 use recomp::codegen::{self, Options};
+use recomp::config::Recomp;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct Program {
     words: Vec<u32>,
-    function_starts: Vec<usize>,
+    /// `None`: found by the recompiler's analysis.
+    function_starts: Option<Vec<usize>>,
+    /// The words after these are data, loaded into RAM at their address.
+    code_words: usize,
 }
 
 pub struct Built {
     exe: PathBuf,
     generated: PathBuf,
+    data: Vec<(u32, u64)>,
 }
 
 #[derive(Default, Clone)]
@@ -76,7 +81,25 @@ impl Program {
     }
 
     pub fn with_functions(words: &[u32], function_starts: &[usize]) -> Self {
-        Program { words: words.to_vec(), function_starts: function_starts.to_vec() }
+        Program { words: words.to_vec(), function_starts: Some(function_starts.to_vec()), code_words: words.len() }
+    }
+
+    /// Code then data, with functions found by the analysis from the first instruction.
+    pub fn analyzed(code: &[u32], data: &[u32]) -> Self {
+        Program { words: [code, data].concat(), function_starts: None, code_words: code.len() }
+    }
+
+    pub fn analysis(&self) -> Analysis {
+        let bytes = self.bytes();
+        let code = Code::new(BASE, &bytes, BASE, at(self.code_words)).unwrap();
+        match &self.function_starts {
+            Some(starts) => Analysis { functions: functions(starts, at(self.code_words)), ..Analysis::default() },
+            None => analysis::analyze(&code, BASE, &Recomp::default()).unwrap(),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
     /// `name` must be unique per test: it names the build directory.
@@ -85,26 +108,33 @@ impl Program {
         let generated = dir.join("generated");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let bytes: Vec<u8> = self.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let end = BASE + bytes.len() as u32;
-        let code = Code::new(BASE, &bytes, BASE, end).unwrap();
+        let bytes = self.bytes();
+        let code = Code::new(BASE, &bytes, BASE, at(self.code_words)).unwrap();
         let options = Options { functions_per_file: 64, hooks: Default::default() };
-        codegen::emit(&code, &self.functions(end), &options, &generated).unwrap();
+        codegen::emit(&code, &self.analysis(), &options, &generated).unwrap();
 
         std::fs::write(dir.join("harness.c"), HARNESS).unwrap();
         let exe = dir.join(if cfg!(windows) { "program.exe" } else { "program" });
         compile(&dir, &generated, &exe);
-        Built { exe, generated }
-    }
-
-    fn functions(&self, end: u32) -> Vec<Function> {
-        let starts: Vec<u32> = self.function_starts.iter().map(|&i| at(i)).collect();
-        starts
-            .iter()
+        let data = self.words[self.code_words..]
+            .chunks(2)
             .enumerate()
-            .map(|(n, &start)| Function { start, end: starts.get(n + 1).copied().unwrap_or(end), name: None })
-            .collect()
+            .map(|(i, pair)| {
+                let hi = pair.get(1).copied().unwrap_or(0);
+                (at(self.code_words + 2 * i), u64::from(pair[0]) | (u64::from(hi) << 32))
+            })
+            .collect();
+        Built { exe, generated, data }
     }
+}
+
+fn functions(starts: &[usize], end: u32) -> Vec<Function> {
+    let starts: Vec<u32> = starts.iter().map(|&i| at(i)).collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &start)| Function { start, end: starts.get(n + 1).copied().unwrap_or(end), name: None })
+        .collect()
 }
 
 impl Built {
@@ -129,7 +159,7 @@ impl Built {
         let mut cmd = Command::new(&self.exe);
         cmd.arg(format!("{BASE:x}")).arg(format!("{:x}", state.fcr31));
         cmd.args(state.regs.iter().map(|(reg, lo, hi)| format!("{reg}={lo:x}:{hi:x}")));
-        cmd.args(state.memory.iter().map(|(addr, value)| format!("@{addr:x}={value:x}")));
+        cmd.args(self.data.iter().chain(&state.memory).map(|(addr, value)| format!("@{addr:x}={value:x}")));
         cmd
     }
 
