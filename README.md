@@ -6,9 +6,9 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > of the instructions in the game's functions, and the result compiles and starts running.
 > Startup gets through the IOP and CD/DVD setup, reads the game's data table from
 > `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
-> the memory card, then stops after starting its first thread. Next come threads and
-> semaphores in the PS2 kernel, the other IOP services (sound, controllers, files), then
-> graphics: nothing is drawn yet. See [docs/progress.md](docs/progress.md).
+> the memory card, then runs its threads up to the first logo movie, which it cannot
+> decode yet. Next come the other IOP services (files, controllers, sound), the movies,
+> then graphics: nothing is drawn yet. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,

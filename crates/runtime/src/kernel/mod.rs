@@ -8,11 +8,12 @@
 
 mod interrupts;
 mod names;
-mod thread;
+mod startup;
+pub mod threads;
 
 pub use interrupts::{Handler, Handlers};
 pub use names::name;
-pub use thread::MainThread;
+pub use startup::MainThread;
 
 use crate::Ctx;
 use crate::ctx::reg::{A0, V1};
@@ -26,6 +27,7 @@ pub struct Kernel {
     argv: Vec<String>,
     /// Set up by the startup code (`SetupThread`).
     pub main_thread: Option<MainThread>,
+    pub threads: threads::Threads,
     /// Handlers by INTC cause.
     pub intc: Handlers,
     /// Handlers by DMA channel.
@@ -39,6 +41,7 @@ impl Kernel {
         Kernel {
             argv: vec![boot_path.to_string()],
             main_thread: None,
+            threads: threads::Threads::default(),
             intc: Handlers::default(),
             dmac: Handlers::default(),
             unknown: BTreeMap::new(),
@@ -68,14 +71,43 @@ impl Kernel {
             21 | -27 => self.intc.disable(arg[0]),
             22 | -28 => self.dmac.enable(arg[0]),
             23 | -29 => self.dmac.disable(arg[0]),
+            32 => self.threads.create(mem, arg[0]),
+            33 => self.threads.delete(arg[0]),
+            34 => {
+                let started = self.threads.start(arg[0], arg[1]);
+                if let Some(t) = self.threads.get(arg[0]).filter(|_| started > 0) {
+                    eprintln!("[kernel] thread {} starts at 0x{:08X}, priority {}", arg[0], t.entry, t.priority);
+                }
+                started
+            }
+            35 => self.threads.exit_current(false),
+            36 => self.threads.exit_current(true),
+            37 | -38 => self.threads.terminate(arg[0]),
+            41 | -42 => self.threads.change_priority(arg[0], arg[1]),
+            43 | -44 => self.threads.rotate(arg[0]),
+            45 | -46 => self.threads.release_wait(arg[0]),
+            47 | -47 => self.threads.id(),
+            48 | -49 => self.threads.refer(mem, arg[0], arg[1]),
+            50 => self.threads.sleep(),
+            51 | -52 => self.threads.wakeup(arg[0]),
+            53 | -54 => self.threads.cancel_wakeup(arg[0]),
+            55 | -56 => self.threads.suspend(arg[0]),
+            57 | -58 => self.threads.resume(arg[0]),
             60 => {
                 let argv: Vec<&str> = self.argv.iter().map(String::as_str).collect();
-                let (main, sp) = thread::setup(mem, arg, &argv);
+                let (main, sp) = startup::setup(mem, arg, &argv);
+                self.threads.set_main_stack(main.gp, main.stack_base, main.stack_top - main.stack_base);
                 self.main_thread = Some(main);
                 sp as i32
             }
-            61 => thread::setup_heap(self.main_thread_or_default(), arg[0], arg[1]) as i32,
+            61 => startup::setup_heap(self.main_thread_or_default(), arg[0], arg[1]) as i32,
             62 => self.main_thread_or_default().heap_end as i32,
+            64 => self.threads.create_sema(mem, arg[0]),
+            65 => self.threads.delete_sema(arg[0]),
+            66 | -67 => self.threads.signal_sema(arg[0]),
+            68 => self.threads.wait_sema(arg[0]),
+            69 | -70 => self.threads.poll_sema(arg[0]),
+            71 | -72 => self.threads.refer_sema(mem, arg[0], arg[1]),
             // The caches are not emulated.
             100 | -104 => 0,
             // SifStopDma, SifSetDChain: stop the SIF0 DMA channel, point it at
@@ -225,6 +257,28 @@ mod tests {
         m.syscall(115, &[0x1000, 0x1008]);
         m.video.update(std::time::Duration::from_millis(25), &mut m.mem);
         assert_eq!(m.mem.read32(0x1000), 1);
+    }
+
+    /// Each call and its interrupt variant reach the same code.
+    #[test]
+    fn thread_and_semaphore_calls() {
+        let mut m = Machine::new();
+        m.kernel.threads.set_current(Some(threads::MAIN));
+        assert_eq!(m.syscall(47, &[]), 1, "GetThreadId");
+        assert_eq!(m.syscall(-47, &[]), 1);
+        m.mem.write32(0x1000 + 8, 0);
+        let sema = m.syscall(64, &[0x1000]) as u32;
+        assert_eq!(m.syscall(-67, &[sema]), u64::from(sema), "iSignalSema");
+        assert_eq!(m.syscall(-70, &[sema]), u64::from(sema), "iPollSema");
+        assert_eq!(m.syscall(69, &[sema]), u64::MAX, "count used up");
+        m.syscall(66, &[sema]);
+        assert_eq!(m.syscall(68, &[sema]), u64::from(sema), "WaitSema without waiting");
+        assert!(!m.kernel.threads.must_switch());
+        assert_eq!(m.syscall(-49, &[0, 0]), 1, "iReferThreadStatus: running");
+        assert_eq!(m.syscall(41, &[0, 5]), 0, "ChangeThreadPriority returns the old one");
+        assert_eq!(m.syscall(43, &[5]), 5);
+        assert_eq!(m.syscall(65, &[sema]), u64::from(sema));
+        assert_eq!(m.syscall(66, &[sema]), u64::MAX, "deleted");
     }
 
     #[test]
