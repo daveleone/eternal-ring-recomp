@@ -25,8 +25,7 @@ impl Frame {
 }
 
 impl Gs {
-    /// The picture a read circuit shows, or `None` when both are off. When
-    /// both are on, circuit 1: merging them is not done yet.
+    /// When both circuits are on, circuit 1: merging is not done yet.
     pub fn display(&self) -> Option<Frame> {
         let pmode = self.privileged(PMODE);
         let (dispfb, display) = match pmode & 3 {
@@ -47,13 +46,11 @@ impl Gs {
         }))
     }
 
-    /// All of local memory as a 1024x1024 PSMCT32 picture, to look at uploads.
     pub fn memory_view(&self) -> Frame {
         Frame::read(1024, 1024, |x, y| rgba(psm::CT32, self.mem.read(psm::CT32, 0, 16, x, y)))
     }
 }
 
-/// An opaque RGBA8 pixel from a display format's.
 fn rgba(format: u32, value: u32) -> u32 {
     match format {
         psm::CT16 | psm::CT16S => {

@@ -54,7 +54,6 @@ pub struct Intc {
     pub busy: bool,
 }
 
-/// Whether COP0 Status lets an interrupt on `line` (INT0 or INT1) through.
 fn accepts(status: u32, line: u32) -> bool {
     let on = STATUS_IE | STATUS_EIE | line;
     status & on == on && status & (STATUS_EXL | STATUS_ERL) == 0
@@ -91,7 +90,6 @@ impl Runtime {
         self.intc.queue.pop_front()
     }
 
-    /// CSR bits the GS raised while drawing, and the GS interrupt they bring.
     pub(crate) fn gs_events(&mut self) {
         let events = self.gs.take_events();
         if events != 0 {

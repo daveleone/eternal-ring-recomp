@@ -1,8 +1,5 @@
-//! The game's window. The game runs on a thread of its own; at every
-//! vertical blank it reads the picture out of GS memory and hands it here,
-//! where it is drawn scaled to the window with wgpu.
-//!
-//! Tab switches between the displayed picture and all of GS memory.
+//! The game's window. The game runs on its own thread and hands the picture
+//! over at every vblank. Tab switches to a view of all of GS memory.
 
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
@@ -20,7 +17,6 @@ const TITLE: &str = "eternal-ring";
 /// What a TV showed: the picture stretched to 4:3 whatever its size.
 const DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 
-/// The newest picture, from the game thread to the window.
 #[derive(Default)]
 struct Screen {
     frame: Mutex<Option<(Frame, f32)>>,
@@ -29,12 +25,9 @@ struct Screen {
 
 enum Wake {
     Frame,
-    /// The game returned, or failed with this message.
     Exited(Result<(), String>),
 }
 
-/// Runs `game` on its own thread with a hook that shows the GS's picture,
-/// and the window on this one, until either ends.
 pub fn run(game: impl FnOnce(VblankHook) -> Result<()> + Send + 'static) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
@@ -322,7 +315,6 @@ impl Gpu {
     }
 }
 
-/// The largest rectangle of `aspect` centred in a `width` x `height` window.
 fn letterbox(width: f32, height: f32, aspect: f32) -> (f32, f32, f32, f32) {
     let (w, h) = if width / height > aspect { (height * aspect, height) } else { (width, width / aspect) };
     ((width - w) / 2.0, (height - h) / 2.0, w, h)

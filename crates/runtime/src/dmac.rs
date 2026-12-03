@@ -1,11 +1,5 @@
-//! DMA controller (registers at 0x1000_8000..0x1000_F000).
-//!
-//! The game sends display lists and uploads to the GIF (channel 2), and a
-//! little to VIF1 (channel 1). A transfer runs to its end as soon as the
-//! write that starts it, then raises the channel's interrupt: the game
-//! should not depend on DMA timing, and if it does that will show up as a
-//! specific bug to fix. SIF transfers go through the kernel's calls instead
-//! ([`crate::sif`]); the other channels are not emulated.
+//! DMA controller. A transfer runs to its end on the write that starts it.
+//! SIF goes through the kernel's calls instead ([`crate::sif`]).
 
 use crate::Runtime;
 use crate::gif::Path;
@@ -28,7 +22,6 @@ const BASES: [u32; 10] = [
 ];
 pub const VIF1: usize = 1;
 pub const GIF: usize = 2;
-/// One bit per channel, in D_STAT's CIS and CIM.
 pub const CHANNEL_BITS: u32 = 0x3FF;
 
 pub const CTRL: u32 = 0x1000_E000;
@@ -80,8 +73,7 @@ impl Channel {
 pub struct Dmac {
     pub channels: [Channel; 10],
     pub ctrl: u32,
-    /// D_STAT's interrupt status bits. Its mask bits are the kernel's
-    /// enabled DMAC handlers ([`crate::kernel::Kernel::dmac`]).
+    /// D_STAT's status bits; its mask bits are the kernel's enabled DMAC handlers.
     pub stat: u32,
     /// D_PCR, D_SQWC, D_RBSR, D_RBOR, D_STADR: kept, not acted on.
     others: [u32; 5],
@@ -103,7 +95,6 @@ impl Default for Dmac {
     }
 }
 
-/// Where a channel register is: channel and offset from its base.
 fn channel_register(addr: u32) -> Option<(usize, u32)> {
     BASES.iter().enumerate().find_map(|(ch, &base)| {
         let offset = addr.checked_sub(base)?;
@@ -112,7 +103,6 @@ fn channel_register(addr: u32) -> Option<(usize, u32)> {
 }
 
 impl Dmac {
-    /// Registers other than D_STAT, whose mask bits live in the kernel.
     pub fn owns(addr: u32) -> bool {
         matches!(addr, CTRL | ENABLER | ENABLEW)
             || OTHERS.contains(&addr)
@@ -149,9 +139,7 @@ impl Dmac {
         self.channels[ch].field(offset).expect("a DMAC register")
     }
 
-    /// Runs channel `ch`'s transfer to its end, handing the data to `sink`
-    /// as 32-bit words, and leaves the registers as the DMAC would. With
-    /// CHCR's TTE set, VIF1's tags send their upper half along.
+    /// With CHCR's TTE set, VIF1's tags send their upper half along.
     pub fn transfer(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(&[u32])) {
         let c = &mut self.channels[ch];
         let problem = if c.chcr & CHCR_DIR == 0 {
@@ -169,7 +157,6 @@ impl Dmac {
         self.finish(ch);
     }
 
-    /// Ends a transfer without moving anything, for channels not emulated.
     pub fn skip(&mut self, ch: usize) {
         self.log_once(format!("{} transfers are not emulated: each ends at once", CHANNELS[ch]));
         self.finish(ch);
@@ -190,8 +177,6 @@ impl Dmac {
     }
 }
 
-/// Source chain mode: data located by DMA tags, which end the chain with
-/// `refe` or `end`, an emptied `ret`, or IRQ when TIE is set.
 fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool) -> Result<(), String> {
     let tie = c.chcr & CHCR_TIE != 0;
     // Data left from an earlier start goes first. CHCR's TAG is the last
@@ -244,7 +229,7 @@ fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool)
     Err(format!("no end after {MAX_TAGS} tags"))
 }
 
-/// `qwc` quadwords from `addr` as words. Bit 31 of a DMA address selects scratchpad.
+/// Bit 31 of a DMA address selects scratchpad.
 fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
     let addr = if addr & (1 << 31) != 0 { 0x7000_0000 | (addr & 0x3FF0) } else { addr & 0x01FF_FFF0 };
     let bytes = mem.read_bytes(addr, qwc as usize * 16);
@@ -252,7 +237,6 @@ fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
 }
 
 impl Runtime {
-    /// Runs the transfer a CHCR write just started.
     pub(crate) fn run_dma(&mut self, ch: usize) {
         let Runtime { dmac, mem, gif, vif, gs, .. } = self;
         match ch {

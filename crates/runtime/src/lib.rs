@@ -63,7 +63,6 @@ pub struct Callback {
     pub arg: u32,
 }
 
-/// Called at the start of each vertical blank, to show what the GS displays.
 pub type VblankHook = Box<dyn FnMut(&gs::Gs)>;
 
 pub struct Runtime {
@@ -122,7 +121,6 @@ impl Runtime {
         })
     }
 
-    /// Calls `hook` with the GS at the start of every vertical blank.
     pub fn on_vblank(&mut self, hook: impl FnMut(&gs::Gs) + 'static) {
         self.on_vblank = Some(Box::new(hook));
     }

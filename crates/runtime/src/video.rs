@@ -144,7 +144,7 @@ impl Video {
         CSR_FIXED | field | self.csr_events
     }
 
-    /// SIGNAL and FINISH from drawing. Returns the INTC causes raised.
+    /// Returns the INTC causes raised.
     pub fn gs_events(&mut self, events: u64) -> u32 {
         self.csr_events |= events & CSR_EVENTS;
         let unmasked = (events & gs::event::SIGNAL != 0 && self.imr & IMR_SIGMSK == 0)

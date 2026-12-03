@@ -1,16 +1,11 @@
-//! GIF: unpacks GIF packets into GS register writes and image data.
-//!
-//! A packet is a GIFtag and the data it announces, in one of three formats:
-//! PACKED (one quadword per register, converted), REGLIST (64-bit register
-//! values) or IMAGE (pixels for the upload the GS has set up). Each path
-//! keeps its own place in a packet, so a packet can span DMA transfers.
+//! GIF: turns packets into GS register writes and image data. Each path keeps
+//! its own place in a packet, so a packet can span DMA transfers.
 
 use crate::gs::{Gs, reg};
 
 pub const CTRL: u32 = 0x1000_3000;
 pub const MODE: u32 = 0x1000_3010;
 pub const STAT: u32 = 0x1000_3020;
-/// The FIFO that PATH3 data goes through, written by DMA or directly.
 pub const FIFO: u32 = 0x1000_6000;
 
 const CTRL_RESET: u32 = 1;
@@ -18,7 +13,6 @@ const CTRL_PAUSE: u32 = 1 << 3;
 /// M3R and IMT: STAT shows them where MODE has them.
 const MODE_BITS: u32 = 0b101;
 
-/// The GIF's inputs, by the path number the SDK uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
     /// VIF1's DIRECT and DIRECTHL codes.
@@ -34,7 +28,6 @@ enum Format {
     Image,
 }
 
-/// Where a path is in its current packet.
 #[derive(Debug, Default, Clone, Copy)]
 struct Packet {
     /// Loops of the register list (or quadwords of image data) still to come.
@@ -42,7 +35,6 @@ struct Packet {
     format: Option<Format>,
     regs: u64,
     nreg: u32,
-    /// The register list entry the next data is for.
     reg: u32,
 }
 
@@ -77,7 +69,6 @@ impl Gif {
         true
     }
 
-    /// Quadwords arriving on `path`.
     pub fn write(&mut self, path: Path, gs: &mut Gs, data: &[u128]) {
         for &q in data {
             self.quadword(path, gs, q);
@@ -130,7 +121,6 @@ impl Packet {
     }
 }
 
-/// Starts a packet. Returns where the path is in it.
 fn tag(gs: &mut Gs, q: u128) -> Packet {
     let lo = q as u64;
     let format = match (lo >> 58) & 3 {
@@ -149,7 +139,6 @@ fn tag(gs: &mut Gs, q: u128) -> Packet {
     Packet { loops: lo as u32 & 0x7FFF, format: Some(format), regs: (q >> 64) as u64, nreg, reg: 0 }
 }
 
-/// One PACKED quadword for register list entry `r`.
 fn packed(gs: &mut Gs, r: u8, q: u128) {
     let word = |i: u32| (q >> (32 * i)) as u32;
     let lo = q as u64;

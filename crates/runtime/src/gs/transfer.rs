@@ -2,11 +2,9 @@
 
 use super::memory::{LocalMemory, psm};
 
-/// Coordinates wrap at 2048 in both directions.
 const COORD_MASK: u32 = 0x7FF;
 
-/// An upload from the EE (host to local). Pixels arrive left to right, top to
-/// bottom, packed at the format's size; 4-bit pixels low nibble first.
+/// An upload from the EE. 4-bit pixels arrive low nibble first.
 #[derive(Debug, Default)]
 pub struct Transfer {
     active: bool,
@@ -19,13 +17,11 @@ pub struct Transfer {
     height: u32,
     x: u32,
     y: u32,
-    /// The bytes of a pixel that has not fully arrived.
     partial: [u8; 4],
     partial_len: usize,
 }
 
 impl Transfer {
-    /// From BITBLTBUF, TRXPOS and TRXREG.
     pub fn host_to_local(buf: u64, pos: u64, size: u64) -> Self {
         let (width, height) = (size as u32 & 0xFFF, (size >> 32) as u32 & 0xFFF);
         Transfer {
@@ -45,8 +41,7 @@ impl Transfer {
         self.psm
     }
 
-    /// Stores `data`; returns false if no upload is going on. Data past the
-    /// end of the rectangle is dropped.
+    /// Returns false if no upload is going on.
     pub fn push(&mut self, mem: &mut LocalMemory, data: &[u8]) -> bool {
         if !self.active {
             return false;
@@ -85,8 +80,7 @@ impl Transfer {
     }
 }
 
-/// A copy of a rectangle within local memory (TRXDIR 2), done at once. It
-/// reads the whole source first, so overlapping rectangles copy as intended
+/// Reads the whole source first, so overlapping rectangles copy as intended
 /// whatever TRXPOS's direction bits say.
 pub fn local_to_local(mem: &mut LocalMemory, buf: u64, pos: u64, size: u64) {
     let (sbp, sbw, spsm) = (buf as u32 & 0x3FFF, (buf >> 16) as u32 & 0x3F, (buf >> 24) as u32 & 0x3F);

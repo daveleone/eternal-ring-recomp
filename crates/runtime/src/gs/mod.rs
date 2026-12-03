@@ -1,11 +1,5 @@
-//! Graphics Synthesizer.
-//!
-//! The GS has privileged registers the EE writes directly (display setup),
-//! general registers that arrive through the GIF (drawing setup, vertices,
-//! transfers) and 4 MB of local memory holding framebuffers and textures.
-//! Uploads land in local memory, and [`Gs::display`] reads the displayed
-//! buffer back out. Primitives are not drawn yet: each new kind is logged
-//! once, which shows what the renderer will need.
+//! Graphics Synthesizer. Primitives are not drawn yet: each new kind is logged
+//! once, to show what the renderer will need.
 
 mod display;
 pub mod memory;
@@ -20,7 +14,6 @@ use transfer::Transfer;
 pub const PRIVILEGED: u32 = 0x1200_0000;
 const PRIVILEGED_COUNT: usize = 15;
 
-/// General register numbers, as GIF packets address them.
 pub mod reg {
     pub const PRIM: u8 = 0x00;
     pub const RGBAQ: u8 = 0x01;
@@ -46,7 +39,6 @@ pub mod reg {
     pub const COUNT: usize = 0x63;
 }
 
-/// CSR bits that drawing raises.
 pub mod event {
     pub const SIGNAL: u64 = 1;
     pub const FINISH: u64 = 1 << 1;
@@ -54,19 +46,14 @@ pub mod event {
 
 pub struct Gs {
     pub mem: LocalMemory,
-    /// PMODE..BGCOLOR, by `(address - PRIVILEGED) / 16`.
     privileged: [u64; PRIVILEGED_COUNT],
     regs: [u64; reg::COUNT],
     /// Set by ST in a PACKED GIF packet, used by the next RGBAQ.
     pub q: u32,
-    /// Vertices since PRIM was last written.
     vertices: u32,
     transfer: Transfer,
-    /// CSR bits raised since the runtime last took them.
     events: u64,
-    /// Messages already logged.
     logged: BTreeSet<String>,
-    /// Primitive kinds already logged: shape and attributes, TEX0 and ALPHA bits.
     primitives: BTreeSet<(u64, u64, u64)>,
 }
 
@@ -87,7 +74,6 @@ impl Default for Gs {
 }
 
 impl Gs {
-    /// PMODE (0x1200_0000) to BGCOLOR (0x1200_00E0). Returns false for other addresses.
     pub fn write_privileged(&mut self, addr: u32, value: u64) -> bool {
         match privileged_index(addr) {
             Some(i) => {
@@ -110,7 +96,6 @@ impl Gs {
         self.regs[usize::from(r)]
     }
 
-    /// A general register write, as a GIF packet makes it.
     pub fn write(&mut self, r: u8, value: u64) {
         let Some(slot) = self.regs.get_mut(usize::from(r)) else {
             self.log_once(format!("write to GS register 0x{r:02X}, which does not exist"));
@@ -129,14 +114,12 @@ impl Gs {
         }
     }
 
-    /// Image data for the transfer TRXDIR started: IMAGE packets and HWREG.
     pub fn image(&mut self, data: &[u8]) {
         if !self.transfer.push(&mut self.mem, data) {
             self.log_once("image data with no transfer to take it".into());
         }
     }
 
-    /// CSR event bits raised since the last call.
     pub fn take_events(&mut self) -> u64 {
         std::mem::take(&mut self.events)
     }
@@ -165,7 +148,6 @@ impl Gs {
         }
     }
 
-    /// A vertex that may complete a primitive.
     fn kick(&mut self) {
         self.vertices += 1;
         let prim = self.reg(reg::PRIM);
@@ -212,7 +194,6 @@ fn privileged_index(addr: u32) -> Option<usize> {
     (offset % 16 == 0 && i < PRIVILEGED_COUNT).then_some(i)
 }
 
-/// What a primitive needs from the renderer: shape, texture, blending.
 fn describe_primitive(kind: u64, attributes: u64, gs: &Gs) -> String {
     let shape = ["point", "line", "line strip", "triangle", "triangle strip", "triangle fan", "sprite"][kind as usize];
     let context = ((attributes >> 9) & 1) as u8;

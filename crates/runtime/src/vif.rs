@@ -1,8 +1,5 @@
-//! VIF0/VIF1: unpack DMA data into VU memory and start VU programs.
-//!
-//! The VUs do not run yet. VIF1's codes are read so that what goes straight
-//! to the GIF (DIRECT, DIRECTHL) gets there and everything else is skipped at
-//! its right size; codes that need VU1 are logged once.
+//! VIF1 codes. The VUs do not run yet: DIRECT data goes on to the GIF and the
+//! rest is skipped at its size.
 
 use crate::gif::{Gif, Path};
 use crate::gs::Gs;
@@ -12,13 +9,10 @@ use std::collections::BTreeSet;
 const REGISTERS: u32 = 0x1000_3800;
 const REGISTERS_END: u32 = 0x1000_4000;
 const STAT: u32 = 0x00;
-/// Where the EE writes VIF1 codes without DMA.
 pub const VIF1_FIFO: u32 = 0x1000_5000;
 
 #[derive(Debug)]
 pub struct Vif {
-    /// Both VIFs' registers, by `(address - REGISTERS) / 16`. STAT reads as
-    /// idle whatever was written.
     regs: [u32; 128],
     vif1: Stream,
 }
@@ -29,14 +23,10 @@ impl Default for Vif {
     }
 }
 
-/// Where VIF1 is in its stream of codes and data.
 #[derive(Debug, Default)]
 struct Stream {
-    /// Words of the current code's data still to skip.
     skip: u32,
-    /// Quadwords of DIRECT data still to pass to the GIF.
     direct: u32,
-    /// Words of the DIRECT quadword being put together.
     partial: Vec<u32>,
     /// CL and WL, from STCYCL: how UNPACK spreads its data.
     cycle: u32,
@@ -57,7 +47,6 @@ impl Vif {
         self.regs[((addr - REGISTERS) / 16) as usize] = value;
     }
 
-    /// Words for VIF1: codes and their data.
     pub fn vif1(&mut self, gif: &mut Gif, gs: &mut Gs, words: &[u32]) {
         let s = &mut self.vif1;
         for &w in words {
@@ -113,8 +102,7 @@ impl Stream {
     }
 }
 
-/// Words of data an UNPACK takes: `num` vectors written, of which fewer are
-/// read when WL > CL (the rest are filled in).
+/// Fewer vectors are read than written when WL > CL.
 fn unpack_words(cmd: u32, num: u32, cycle: u32) -> u32 {
     let (vn, vl) = ((cmd >> 2) & 3, cmd & 3);
     let num = if num == 0 { 256 } else { num };

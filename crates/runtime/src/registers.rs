@@ -43,7 +43,6 @@ impl Runtime {
         true
     }
 
-    /// Quadword writes: the FIFOs the EE can feed without DMA.
     pub(crate) fn write_register128(&mut self, addr: u32, value: u128) -> bool {
         match physical(addr) {
             gif::FIFO => self.gif.write(Path::Three, &mut self.gs, &[value]),

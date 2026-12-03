@@ -59,8 +59,6 @@ fn main() -> Result<()> {
     window::run(|hook| run(Some(hook)))
 }
 
-/// Loads the game and runs it until it exits. `on_vblank` sees the GS at
-/// every vertical blank.
 fn run(on_vblank: Option<VblankHook>) -> Result<()> {
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)

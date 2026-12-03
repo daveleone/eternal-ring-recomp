@@ -1,11 +1,6 @@
-//! GS local memory: 4 MB, addressed as pixels of a storage format (PSM).
-//!
-//! Pixels are not stored row by row. Memory is cut into 8 KB pages, a page
-//! into 32 blocks of 256 bytes, a block into 4 columns of 64 bytes, and each
-//! level orders its parts in a way that depends on the format. A buffer is a
-//! base block (`bp`) and a width (`bw`) in units of 64 pixels; its pages
-//! follow each other left to right, `bw` to a row (half as many for 8- and
-//! 4-bit formats, whose pages are 128 pixels wide).
+//! GS local memory: 4 MB of 8 KB pages, 32 blocks to a page and 4 columns to
+//! a block, each level ordered per format. A buffer is a base block and a
+//! width in 64-pixel units.
 
 pub mod psm {
     pub const CT32: u32 = 0x00;
@@ -41,7 +36,7 @@ pub mod psm {
         }
     }
 
-    /// Bits per pixel as stored, and as sent in a transfer; 0 for no such format.
+    /// 0 for an unknown format.
     pub fn bits(psm: u32) -> u32 {
         match psm {
             CT32 | Z32 => 32,
@@ -57,15 +52,12 @@ pub mod psm {
 pub const BYTES: usize = 4 << 20;
 const WORDS: usize = BYTES / 4;
 const BLOCKS: u32 = (BYTES / 256) as u32;
-/// Depth formats swap the page's halves and quarters of blocks.
 const Z_BLOCK_XOR: u32 = 0x18;
 
-/// Block order in a page of a 32-bit or 8-bit format: 8 blocks across, 4 down.
 fn block32(bx: u32, by: u32) -> u32 {
     (bx & 1) | (by & 1) << 1 | (bx & 2) << 1 | (by & 2) << 2 | (bx & 4) << 2
 }
 
-/// Block order in a page of PSMCT16 or a 4-bit format: 4 blocks across, 8 down.
 fn block16(bx: u32, by: u32) -> u32 {
     (by & 1) | (bx & 1) << 1 | (by & 2) << 1 | (bx & 2) << 2 | (by & 4) << 2
 }
@@ -74,19 +66,17 @@ fn block16s(bx: u32, by: u32) -> u32 {
     (by & 1) | (bx & 1) << 1 | (by & 4) | (by & 2) << 2 | (bx & 2) << 3
 }
 
-/// Word of a pixel in an 8x8 block: two rows to a column.
 fn column32(x: u32, y: u32) -> u32 {
     (y >> 1) << 4 | (x >> 1) << 2 | (y & 1) << 1 | (x & 1)
 }
 
-/// Halfword of a pixel in a 16x8 block: a word holds pixels `x` and `x + 8`.
+/// A word holds pixels `x` and `x + 8`.
 fn column16(x: u32, y: u32) -> u32 {
     (y >> 1) << 5 | ((x & 7) >> 1) << 3 | (y & 1) << 2 | (x & 1) << 1 | (x >> 3)
 }
 
-/// Word in a column and lane in the word of a pixel of an 8- or 4-bit block,
-/// whose columns are 4 rows high. Rows 2-3 of even columns and 0-1 of odd
-/// ones swap the halves of their 8-pixel groups.
+/// Rows 2-3 of even columns and 0-1 of odd ones swap the halves of their
+/// 8-pixel groups.
 fn column_low(x: u32, y: u32) -> (u32, u32) {
     let row = y & 3;
     let swap = ((y >> 2) ^ (row >> 1)) & 1;
@@ -95,19 +85,16 @@ fn column_low(x: u32, y: u32) -> (u32, u32) {
     (word, (x >> 3) << 1 | (row >> 1))
 }
 
-/// Byte of a pixel in a 16x16 block.
 fn column8(x: u32, y: u32) -> u32 {
     let (word, lane) = column_low(x, y);
     (y >> 2) << 6 | word << 2 | lane
 }
 
-/// Nibble of a pixel in a 32x16 block.
 fn column4(x: u32, y: u32) -> u32 {
     let (word, lane) = column_low(x, y);
     (y >> 2) << 7 | word << 3 | lane
 }
 
-/// Where a pixel is: the word, and the bit its value starts at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Place {
     word: usize,
@@ -134,7 +121,7 @@ fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
             let nibble = b * 512 + column4(x & 31, y & 15);
             Place { word: (nibble >> 3) as usize, shift: (nibble & 7) * 4 }
         }
-        // The 32-bit layout, also for the formats that live in part of its words.
+        // Also T8H, T4HL and T4HH, which live in part of a 32-bit word.
         _ => {
             let b = block((y >> 5) * bw + (x >> 6), block32((x >> 3) & 7, (y >> 3) & 3));
             let shift = match psm {
@@ -148,7 +135,6 @@ fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
     }
 }
 
-/// Mask of the bits a format stores, before shifting into place.
 fn stored_bits(psm: u32) -> u32 {
     match psm::bits(psm) {
         32 => u32::MAX,
@@ -203,7 +189,6 @@ mod tests {
         check("column4", 32, 16, &column4);
     }
 
-    /// Rows of the GS manual's tables.
     #[test]
     fn known_positions() {
         let row = |f: fn(u32, u32) -> u32, y: u32, n: u32| (0..n).map(|x| f(x, y)).collect::<Vec<_>>();
@@ -217,11 +202,9 @@ mod tests {
 
     #[test]
     fn buffers_lay_pages_left_to_right() {
-        // 640-pixel PSMCT32 buffer: 10 pages to a row of 32 lines.
         assert_eq!(place(psm::CT32, 0, 10, 64, 0).word, 2048);
         assert_eq!(place(psm::CT32, 0, 10, 0, 32).word, 10 * 2048);
         assert_eq!(place(psm::CT32, 32, 10, 0, 0).word, 2048, "bp counts blocks");
-        // PSMT8 pages are 128 pixels wide: bw 4 is two pages.
         assert_eq!(place(psm::T8, 0, 4, 0, 64).word, 2 * 2048);
     }
 
