@@ -101,37 +101,77 @@ static inline void ps2_mtc0_count(Ctx *ctx, uint32_t v) {
 
 /* ---- Multiply and divide ----
  * HI and LO receive the sign-extended halves of the 64-bit product, or the
- * remainder and quotient. Division by zero does not trap. */
-static inline void ps2_set_hi_lo(Ctx *ctx, uint32_t hi, uint32_t lo) {
-    ctx->hi.lo = SEXT32(hi);
-    ctx->lo.lo = SEXT32(lo);
+ * remainder and quotient. Division by zero does not trap. `pipe` 1 is the
+ * second multiplier, used by MULT1, DIV1, MADD1...: it writes the upper
+ * halves of HI and LO (HI1 and LO1) instead. */
+static inline void ps2_set_hi_lo(Ctx *ctx, int pipe, uint32_t hi, uint32_t lo) {
+    if (pipe) {
+        ctx->hi.hi = SEXT32(hi);
+        ctx->lo.hi = SEXT32(lo);
+    } else {
+        ctx->hi.lo = SEXT32(hi);
+        ctx->lo.lo = SEXT32(lo);
+    }
 }
 
-static inline void ps2_mult(Ctx *ctx, uint32_t a, uint32_t b) {
-    uint64_t p = (uint64_t)((int64_t)(int32_t)a * (int32_t)b);
-    ps2_set_hi_lo(ctx, (uint32_t)(p >> 32), (uint32_t)p);
+/* The low words of HI and LO as one 64-bit value, HI's above. */
+static inline uint64_t ps2_hi_lo(const Ctx *ctx, int pipe) {
+    uint32_t hi = (uint32_t)(pipe ? ctx->hi.hi : ctx->hi.lo);
+    uint32_t lo = (uint32_t)(pipe ? ctx->lo.hi : ctx->lo.lo);
+    return (uint64_t)hi << 32 | lo;
 }
 
-static inline void ps2_multu(Ctx *ctx, uint32_t a, uint32_t b) {
-    uint64_t p = (uint64_t)a * b;
-    ps2_set_hi_lo(ctx, (uint32_t)(p >> 32), (uint32_t)p);
+static inline void ps2_set_hi_lo64(Ctx *ctx, int pipe, uint64_t v) {
+    ps2_set_hi_lo(ctx, pipe, (uint32_t)(v >> 32), (uint32_t)v);
 }
 
-static inline void ps2_div(Ctx *ctx, uint32_t a, uint32_t b) {
-    int32_t n = (int32_t)a, d = (int32_t)b;
+static inline uint64_t ps2_signed_product(uint32_t a, uint32_t b) {
+    return (uint64_t)((int64_t)(int32_t)a * (int32_t)b);
+}
+
+static inline void ps2_mult(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    ps2_set_hi_lo64(ctx, pipe, ps2_signed_product(a, b));
+}
+
+static inline void ps2_multu(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    ps2_set_hi_lo64(ctx, pipe, (uint64_t)a * b);
+}
+
+/* MADD and MADDU add the product to HI:LO. */
+static inline void ps2_madd(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    ps2_set_hi_lo64(ctx, pipe, ps2_hi_lo(ctx, pipe) + ps2_signed_product(a, b));
+}
+
+static inline void ps2_maddu(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    ps2_set_hi_lo64(ctx, pipe, ps2_hi_lo(ctx, pipe) + (uint64_t)a * b);
+}
+
+/* Dividing by zero gives a quotient of -1 (1 for a negative dividend) and
+ * the dividend as remainder; INT32_MIN / -1 gives INT32_MIN. */
+static inline void ps2_divide(int32_t n, int32_t d, uint32_t *quotient, uint32_t *remainder) {
+    if (d == 0) {
+        *quotient = n < 0 ? 1u : UINT32_MAX;
+        *remainder = (uint32_t)n;
+    } else if (n == INT32_MIN && d == -1) {
+        *quotient = (uint32_t)n;
+        *remainder = 0;
+    } else {
+        *quotient = (uint32_t)(n / d);
+        *remainder = (uint32_t)(n % d);
+    }
+}
+
+static inline void ps2_div(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    uint32_t quotient, remainder;
+    ps2_divide((int32_t)a, (int32_t)b, &quotient, &remainder);
+    ps2_set_hi_lo(ctx, pipe, remainder, quotient);
+}
+
+static inline void ps2_divu(Ctx *ctx, int pipe, uint32_t n, uint32_t d) {
     if (d == 0)
-        ps2_set_hi_lo(ctx, a, n < 0 ? 1u : UINT32_MAX);
-    else if (n == INT32_MIN && d == -1)
-        ps2_set_hi_lo(ctx, 0, a);
+        ps2_set_hi_lo(ctx, pipe, n, UINT32_MAX);
     else
-        ps2_set_hi_lo(ctx, (uint32_t)(n % d), (uint32_t)(n / d));
-}
-
-static inline void ps2_divu(Ctx *ctx, uint32_t n, uint32_t d) {
-    if (d == 0)
-        ps2_set_hi_lo(ctx, n, UINT32_MAX);
-    else
-        ps2_set_hi_lo(ctx, n % d, n / d);
+        ps2_set_hi_lo(ctx, pipe, n % d, n / d);
 }
 
 /* ---- Unaligned loads and stores ----
@@ -381,3 +421,334 @@ static inline float ps2_cvt_w_s(float f) {
 static inline uint32_t ps2_read_fcr31(const Ctx *ctx) {
     return (ctx->fcr31 & 0x0083C078u) | 0x01000001u;
 }
+
+/* ---- MMI ----
+ * Parallel instructions see a 128-bit register as 2 doublewords, 4 words,
+ * 8 halfwords or 16 bytes, lane 0 being the least significant (the PS2 and
+ * the host are both little-endian). Each helper is named after its
+ * instruction and takes rs before rt. Semantics follow the EE Core
+ * Instruction Set Manual; results it leaves undefined are left unchanged. */
+typedef uint64_t PS2_UD __attribute__((vector_size(16)));
+typedef int64_t  PS2_SD __attribute__((vector_size(16)));
+typedef uint32_t PS2_UW __attribute__((vector_size(16)));
+typedef int32_t  PS2_SW __attribute__((vector_size(16)));
+typedef uint16_t PS2_UH __attribute__((vector_size(16)));
+typedef int16_t  PS2_SH __attribute__((vector_size(16)));
+typedef uint8_t  PS2_UB __attribute__((vector_size(16)));
+typedef int8_t   PS2_SB __attribute__((vector_size(16)));
+
+typedef union PS2Lanes {
+    U128 q;
+    PS2_UD ud;
+    PS2_SD sd;
+    PS2_UW uw;
+    PS2_SW sw;
+    PS2_UH uh;
+    PS2_SH sh;
+    PS2_UB ub;
+    PS2_SB sb;
+} PS2Lanes;
+
+static inline int64_t ps2_clamp(int64_t v, int64_t min, int64_t max) {
+    return v < min ? min : v > max ? max : v;
+}
+
+/* rd = expr for each lane, where `a` is the lane of rs and `b` that of rt. */
+#define PS2_LANEWISE(name, lane, expr)                                          \
+    static inline U128 ps2_##name(U128 rs, U128 rt) {                           \
+        PS2Lanes s = {rs}, t = {rt}, d;                                         \
+        for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
+            __typeof__(d.lane[0]) a = s.lane[i], b = t.lane[i];                 \
+            d.lane[i] = (expr);                                                 \
+        }                                                                       \
+        return d.q;                                                             \
+    }
+
+/* rd = expr for each lane `a` of rt. */
+#define PS2_LANEWISE_RT(name, lane, expr)                                       \
+    static inline U128 ps2_##name(U128 rt) {                                    \
+        PS2Lanes t = {rt}, d;                                                   \
+        for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
+            __typeof__(d.lane[0]) a = t.lane[i];                                \
+            d.lane[i] = (expr);                                                 \
+        }                                                                       \
+        return d.q;                                                             \
+    }
+
+/* rd = lanes picked by index: rt's lanes come first, then rs's. */
+#define PS2_SHUFFLE(name, lane, ...)                                            \
+    static inline U128 ps2_##name(U128 rs, U128 rt) {                           \
+        PS2Lanes s = {rs}, t = {rt}, d;                                         \
+        d.lane = __builtin_shufflevector(t.lane, s.lane, __VA_ARGS__);          \
+        return d.q;                                                             \
+    }
+
+#define PS2_SHUFFLE_RT(name, lane, ...)                                         \
+    static inline U128 ps2_##name(U128 rt) {                                    \
+        PS2Lanes t = {rt}, d;                                                   \
+        d.lane = __builtin_shufflevector(t.lane, t.lane, __VA_ARGS__);          \
+        return d.q;                                                             \
+    }
+
+/* Arithmetic wraps unless saturating (S: signed, U: unsigned). */
+PS2_LANEWISE(paddw, uw, a + b)
+PS2_LANEWISE(psubw, uw, a - b)
+PS2_LANEWISE(paddh, uh, a + b)
+PS2_LANEWISE(psubh, uh, a - b)
+PS2_LANEWISE(paddb, ub, a + b)
+PS2_LANEWISE(psubb, ub, a - b)
+PS2_LANEWISE(paddsw, sw, ps2_clamp((int64_t)a + b, INT32_MIN, INT32_MAX))
+PS2_LANEWISE(psubsw, sw, ps2_clamp((int64_t)a - b, INT32_MIN, INT32_MAX))
+PS2_LANEWISE(paddsh, sh, ps2_clamp(a + b, INT16_MIN, INT16_MAX))
+PS2_LANEWISE(psubsh, sh, ps2_clamp(a - b, INT16_MIN, INT16_MAX))
+PS2_LANEWISE(paddsb, sb, ps2_clamp(a + b, INT8_MIN, INT8_MAX))
+PS2_LANEWISE(psubsb, sb, ps2_clamp(a - b, INT8_MIN, INT8_MAX))
+PS2_LANEWISE(padduw, uw, ps2_clamp((int64_t)a + b, 0, UINT32_MAX))
+PS2_LANEWISE(psubuw, uw, ps2_clamp((int64_t)a - b, 0, UINT32_MAX))
+PS2_LANEWISE(padduh, uh, ps2_clamp(a + b, 0, UINT16_MAX))
+PS2_LANEWISE(psubuh, uh, ps2_clamp(a - b, 0, UINT16_MAX))
+PS2_LANEWISE(paddub, ub, ps2_clamp(a + b, 0, UINT8_MAX))
+PS2_LANEWISE(psubub, ub, ps2_clamp(a - b, 0, UINT8_MAX))
+
+/* Comparisons set every bit of the lane when true. */
+PS2_LANEWISE(pcgtw, sw, a > b ? -1 : 0)
+PS2_LANEWISE(pcgth, sh, a > b ? -1 : 0)
+PS2_LANEWISE(pcgtb, sb, a > b ? -1 : 0)
+PS2_LANEWISE(pceqw, sw, a == b ? -1 : 0)
+PS2_LANEWISE(pceqh, sh, a == b ? -1 : 0)
+PS2_LANEWISE(pceqb, sb, a == b ? -1 : 0)
+PS2_LANEWISE(pmaxw, sw, a > b ? a : b)
+PS2_LANEWISE(pmaxh, sh, a > b ? a : b)
+PS2_LANEWISE(pminw, sw, a < b ? a : b)
+PS2_LANEWISE(pminh, sh, a < b ? a : b)
+
+PS2_LANEWISE(pand, ud, a & b)
+PS2_LANEWISE(por, ud, a | b)
+PS2_LANEWISE(pxor, ud, a ^ b)
+PS2_LANEWISE(pnor, ud, ~(a | b))
+
+/* The most negative value saturates. */
+PS2_LANEWISE_RT(pabsw, sw, a == INT32_MIN ? INT32_MAX : a < 0 ? -a : a)
+PS2_LANEWISE_RT(pabsh, sh, a == INT16_MIN ? INT16_MAX : a < 0 ? -a : a)
+
+/* 1-5-5-5 colours in the low halfword of each word <-> 8-8-8-8. */
+PS2_LANEWISE_RT(pext5, uw, (a & 0x1Fu) << 3 | (a & 0x3E0u) << 6 | (a & 0x7C00u) << 9 | (a & 0x8000u) << 16)
+PS2_LANEWISE_RT(ppac5, uw, (a >> 3 & 0x1Fu) | (a >> 6 & 0x3E0u) | (a >> 9 & 0x7C00u) | (a >> 16 & 0x8000u))
+
+/* Halfwords 0-3 subtract, 4-7 add. */
+static inline U128 ps2_padsbh(U128 rs, U128 rt) {
+    PS2Lanes s = {rs}, t = {rt}, d;
+    for (unsigned i = 0; i < 8; i++)
+        d.uh[i] = (uint16_t)(i < 4 ? s.uh[i] - t.uh[i] : s.uh[i] + t.uh[i]);
+    return d.q;
+}
+
+PS2_SHUFFLE(pextlw, uw, 0, 4, 1, 5)
+PS2_SHUFFLE(pextuw, uw, 2, 6, 3, 7)
+PS2_SHUFFLE(ppacw, uw, 0, 2, 4, 6)
+PS2_SHUFFLE(pextlh, uh, 0, 8, 1, 9, 2, 10, 3, 11)
+PS2_SHUFFLE(pextuh, uh, 4, 12, 5, 13, 6, 14, 7, 15)
+PS2_SHUFFLE(ppach, uh, 0, 2, 4, 6, 8, 10, 12, 14)
+PS2_SHUFFLE(pinth, uh, 0, 12, 1, 13, 2, 14, 3, 15)
+PS2_SHUFFLE(pinteh, uh, 0, 8, 2, 10, 4, 12, 6, 14)
+PS2_SHUFFLE(pextlb, ub, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+PS2_SHUFFLE(pextub, ub, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+PS2_SHUFFLE(ppacb, ub, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+PS2_SHUFFLE(pcpyld, ud, 0, 2)
+PS2_SHUFFLE(pcpyud, ud, 3, 1)
+PS2_SHUFFLE_RT(pexew, uw, 2, 1, 0, 3)
+PS2_SHUFFLE_RT(prot3w, uw, 1, 2, 0, 3)
+PS2_SHUFFLE_RT(pexcw, uw, 0, 2, 1, 3)
+PS2_SHUFFLE_RT(pexeh, uh, 2, 1, 0, 3, 6, 5, 4, 7)
+PS2_SHUFFLE_RT(prevh, uh, 3, 2, 1, 0, 7, 6, 5, 4)
+PS2_SHUFFLE_RT(pexch, uh, 0, 2, 1, 3, 4, 6, 5, 7)
+PS2_SHUFFLE_RT(pcpyh, uh, 0, 0, 0, 0, 4, 4, 4, 4)
+
+/* Shifts by the instruction's sa field. */
+#define PS2_SHIFT(name, lane, bits, expr)                                       \
+    static inline U128 ps2_##name(U128 rt, unsigned sa) {                       \
+        PS2Lanes t = {rt}, d;                                                   \
+        sa &= (bits) - 1;                                                       \
+        for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
+            __typeof__(d.lane[0]) a = t.lane[i];                                \
+            d.lane[i] = (expr);                                                 \
+        }                                                                       \
+        return d.q;                                                             \
+    }
+PS2_SHIFT(psllh, uh, 16, a << sa)
+PS2_SHIFT(psrlh, uh, 16, a >> sa)
+PS2_SHIFT(psrah, sh, 16, a >> sa)
+PS2_SHIFT(psllw, uw, 32, a << sa)
+PS2_SHIFT(psrlw, uw, 32, a >> sa)
+PS2_SHIFT(psraw, sw, 32, a >> sa)
+
+/* Words 0 and 2 of rt, shifted by the low 5 bits of the same words of rs;
+ * each 32-bit result is sign-extended to a doubleword, as with SLLV. */
+#define PS2_VARIABLE_SHIFT(name, expr)                                          \
+    static inline U128 ps2_##name(U128 rs, U128 rt) {                           \
+        PS2Lanes s = {rs}, t = {rt}, d;                                         \
+        for (unsigned i = 0; i < 2; i++) {                                      \
+            uint32_t v = t.uw[2 * i], n = s.uw[2 * i] & 31;                     \
+            d.ud[i] = SEXT32(expr);                                             \
+        }                                                                       \
+        return d.q;                                                             \
+    }
+PS2_VARIABLE_SHIFT(psllvw, v << n)
+PS2_VARIABLE_SHIFT(psrlvw, v >> n)
+PS2_VARIABLE_SHIFT(psravw, (int32_t)v >> n)
+
+#undef PS2_LANEWISE
+#undef PS2_LANEWISE_RT
+#undef PS2_SHUFFLE
+#undef PS2_SHUFFLE_RT
+#undef PS2_SHIFT
+#undef PS2_VARIABLE_SHIFT
+
+/* Leading bits equal to the sign bit, not counting it, of each word of the
+ * low doubleword. */
+static inline uint32_t ps2_leading_sign_bits(uint32_t w) {
+    w ^= (uint32_t)((int32_t)w >> 31);
+    return w == 0 ? 31u : (uint32_t)__builtin_clz(w) - 1;
+}
+
+static inline uint64_t ps2_plzcw(uint64_t rs) {
+    return (uint64_t)ps2_leading_sign_bits((uint32_t)(rs >> 32)) << 32 | ps2_leading_sign_bits((uint32_t)rs);
+}
+
+/* The low 128 bits of rs:rt shifted right by SA bytes. */
+static inline U128 ps2_qfsrv(const Ctx *ctx, U128 rs, U128 rt) {
+    uint8_t bytes[32];
+    U128 d;
+    memcpy(bytes, &rt, sizeof rt);
+    memcpy(bytes + 16, &rs, sizeof rs);
+    memcpy(&d, bytes + (ctx->sa & 15), sizeof d);
+    return d;
+}
+
+/* PMFHL: HI and LO interleaved, in one of five formats. */
+static inline U128 ps2_pmfhl_lw(const Ctx *ctx) {
+    PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
+    d.uw = __builtin_shufflevector(lo.uw, hi.uw, 0, 4, 2, 6);
+    return d.q;
+}
+
+static inline U128 ps2_pmfhl_uw(const Ctx *ctx) {
+    PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
+    d.uw = __builtin_shufflevector(lo.uw, hi.uw, 1, 5, 3, 7);
+    return d.q;
+}
+
+static inline U128 ps2_pmfhl_lh(const Ctx *ctx) {
+    PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
+    d.uh = __builtin_shufflevector(lo.uh, hi.uh, 0, 2, 8, 10, 4, 6, 12, 14);
+    return d.q;
+}
+
+/* HI:LO words 0 and 2 as 64-bit values, saturated to 32 bits and sign-extended. */
+static inline U128 ps2_pmfhl_slw(const Ctx *ctx) {
+    PS2Lanes d;
+    for (int pipe = 0; pipe < 2; pipe++)
+        d.sd[pipe] = ps2_clamp((int64_t)ps2_hi_lo(ctx, pipe), INT32_MIN, INT32_MAX);
+    return d.q;
+}
+
+/* Each word of LO and HI saturated to a halfword. */
+static inline U128 ps2_pmfhl_sh(const Ctx *ctx) {
+    PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
+    int32_t words[8] = {lo.sw[0], lo.sw[1], hi.sw[0], hi.sw[1], lo.sw[2], lo.sw[3], hi.sw[2], hi.sw[3]};
+    for (unsigned i = 0; i < 8; i++)
+        d.sh[i] = (int16_t)ps2_clamp(words[i], INT16_MIN, INT16_MAX);
+    return d.q;
+}
+
+/* LO words 0 and 2 and HI words 0 and 2 from rs words 0, 2, 1 and 3. */
+static inline void ps2_pmthl_lw(Ctx *ctx, U128 rs) {
+    PS2Lanes s = {rs}, hi = {ctx->hi}, lo = {ctx->lo};
+    lo.uw = __builtin_shufflevector(lo.uw, s.uw, 4, 1, 6, 3);
+    hi.uw = __builtin_shufflevector(hi.uw, s.uw, 5, 1, 7, 3);
+    ctx->hi = hi.q;
+    ctx->lo = lo.q;
+}
+
+/* Word multiplies use words 0 and 2 on pipelines 0 and 1, like MULT and
+ * MULT1. rd gets the two 64-bit results, which is what PMFHL.LW reads. */
+static inline void ps2_msub(Ctx *ctx, int pipe, uint32_t a, uint32_t b) {
+    ps2_set_hi_lo64(ctx, pipe, ps2_hi_lo(ctx, pipe) - ps2_signed_product(a, b));
+}
+
+#define PS2_WORD_MULTIPLY(name, scalar)                                         \
+    static inline U128 ps2_##name(Ctx *ctx, U128 rs, U128 rt) {                 \
+        PS2Lanes s = {rs}, t = {rt};                                            \
+        for (int pipe = 0; pipe < 2; pipe++)                                    \
+            scalar(ctx, pipe, s.uw[2 * pipe], t.uw[2 * pipe]);                  \
+        return ps2_pmfhl_lw(ctx);                                               \
+    }
+PS2_WORD_MULTIPLY(pmultw, ps2_mult)
+PS2_WORD_MULTIPLY(pmultuw, ps2_multu)
+PS2_WORD_MULTIPLY(pmaddw, ps2_madd)
+PS2_WORD_MULTIPLY(pmadduw, ps2_maddu)
+PS2_WORD_MULTIPLY(pmsubw, ps2_msub)
+#undef PS2_WORD_MULTIPLY
+
+static inline void ps2_pdivw(Ctx *ctx, U128 rs, U128 rt) {
+    PS2Lanes s = {rs}, t = {rt};
+    for (int pipe = 0; pipe < 2; pipe++)
+        ps2_div(ctx, pipe, s.uw[2 * pipe], t.uw[2 * pipe]);
+}
+
+static inline void ps2_pdivuw(Ctx *ctx, U128 rs, U128 rt) {
+    PS2Lanes s = {rs}, t = {rt};
+    for (int pipe = 0; pipe < 2; pipe++)
+        ps2_divu(ctx, pipe, s.uw[2 * pipe], t.uw[2 * pipe]);
+}
+
+/* Each word of rs divided by halfword 0 of rt: quotients to LO, remainders to HI. */
+static inline void ps2_pdivbw(Ctx *ctx, U128 rs, U128 rt) {
+    PS2Lanes s = {rs}, t = {rt}, hi, lo;
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t quotient, remainder;
+        ps2_divide(s.sw[i], t.sh[0], &quotient, &remainder);
+        lo.uw[i] = quotient;
+        hi.uw[i] = remainder;
+    }
+    ctx->hi = hi.q;
+    ctx->lo = lo.q;
+}
+
+/* PMULTH, PMADDH and PMSUBH (`accumulate` 0, 1 and -1): the eight halfword
+ * products go, in order, to LO words 0-1, HI words 0-1, LO words 2-3 and HI
+ * words 2-3. rd gets LO word 0, HI word 0, LO word 2 and HI word 2. */
+static inline U128 ps2_halfword_multiply(Ctx *ctx, U128 rs, U128 rt, int accumulate) {
+    PS2Lanes s = {rs}, t = {rt}, hl[2] = {{ctx->lo}, {ctx->hi}};
+    for (unsigned i = 0; i < 8; i++) {
+        PS2Lanes *reg = &hl[i / 2 % 2];
+        unsigned w = i / 4 * 2 + i % 2;
+        uint32_t product = (uint32_t)(s.sh[i] * t.sh[i]);
+        reg->uw[w] = accumulate == 0 ? product : accumulate > 0 ? reg->uw[w] + product : reg->uw[w] - product;
+    }
+    ctx->lo = hl[0].q;
+    ctx->hi = hl[1].q;
+    return ps2_pmfhl_lw(ctx);
+}
+
+static inline U128 ps2_pmulth(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_multiply(ctx, rs, rt, 0); }
+static inline U128 ps2_pmaddh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_multiply(ctx, rs, rt, 1); }
+static inline U128 ps2_pmsubh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_multiply(ctx, rs, rt, -1); }
+
+/* PHMADH and PHMSBH: for each pair of halfwords, the upper product plus (or
+ * minus) the lower one, to LO word 0, HI word 0, LO word 2 and HI word 2,
+ * which is also rd. The odd words of HI and LO are undefined. */
+static inline U128 ps2_halfword_pairs(Ctx *ctx, U128 rs, U128 rt, int subtract) {
+    PS2Lanes s = {rs}, t = {rt}, hl[2] = {{ctx->lo}, {ctx->hi}};
+    for (unsigned pair = 0; pair < 4; pair++) {
+        uint32_t lower = (uint32_t)(s.sh[2 * pair] * t.sh[2 * pair]);
+        uint32_t upper = (uint32_t)(s.sh[2 * pair + 1] * t.sh[2 * pair + 1]);
+        hl[pair % 2].uw[pair / 2 * 2] = subtract ? upper - lower : upper + lower;
+    }
+    ctx->lo = hl[0].q;
+    ctx->hi = hl[1].q;
+    return ps2_pmfhl_lw(ctx);
+}
+
+static inline U128 ps2_phmadh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 0); }
+static inline U128 ps2_phmsbh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 1); }

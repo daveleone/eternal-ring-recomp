@@ -33,10 +33,39 @@ fn opcodes() {
     assert_eq!(op(0x0000_01CD), Opcode::Break);
     assert_eq!(op(0x0500_0000 | (0x18 << 16)), Opcode::Mtsab);
     assert_eq!(op(0x4A00_0000), Opcode::Cop2);
-    assert_eq!(op(0x7000_0000), Opcode::Mmi);
     assert_eq!(op(0x0000_0001), Opcode::Unknown);
     assert_eq!(op(0x4504_0001), Opcode::Unknown);
     assert_eq!(op(0xEC00_0000), Opcode::Unknown);
+}
+
+#[test]
+fn mmi_opcodes() {
+    let op = |w| Insn(w).opcode();
+    assert_eq!(op(0x7085_0000), Opcode::Madd);
+    assert_eq!(op(0x7085_1018), Opcode::Mult1);
+    assert_eq!(op(0x7085_001A), Opcode::Div1);
+    assert_eq!(op(0x7000_1010), Opcode::Mfhi1);
+    assert_eq!(op(0x7080_1004), Opcode::Plzcw);
+    assert_eq!(op(0x7005_10F4), Opcode::Psllh);
+    // MMI0-3: the sa field picks the instruction.
+    assert_eq!(op(0x7085_1008), Opcode::Paddw);
+    assert_eq!(op(0x7085_1488), Opcode::Pextlw);
+    assert_eq!(op(0x7005_17C8), Opcode::Ppac5);
+    assert_eq!(op(0x7085_16E8), Opcode::Qfsrv);
+    assert_eq!(op(0x7085_1389), Opcode::Pcpyld);
+    assert_eq!(op(0x7085_0749), Opcode::Pdivbw);
+    assert_eq!(op(0x7080_14A9), Opcode::Por);
+    assert_eq!(op(0x7085_13A9), Opcode::Pcpyud);
+    assert_eq!(op(0x7080_0229), Opcode::Pmthi);
+    // PMFHL and PMTHL: the sa field is the format.
+    assert_eq!(op(0x7000_10B0), Opcode::PmfhlSlw);
+    assert_eq!(op(0x7080_0031), Opcode::PmthlLw);
+    // Holes in the tables.
+    assert_eq!(op(0x7000_0002), Opcode::Unknown);
+    assert_eq!(op(0x7085_12C8), Opcode::Unknown); // MMI0 0x0B
+    assert_eq!(op(0x7085_1028), Opcode::Unknown); // MMI1 0x00
+    assert_eq!(op(0x7000_1170), Opcode::Unknown); // PMFHL format 5
+    assert_eq!(op(0x7080_0071), Opcode::Unknown); // PMTHL format 1
 }
 
 #[test]
@@ -146,4 +175,20 @@ fn disassembly() {
     assert_eq!(d(0x0000_000D), "break");
     assert_eq!(d(0x4002_C801), ".word 0x4002C801");
     assert_eq!(d(0x4A00_0000), ".word 0x4A000000");
+    assert_eq!(d(0x7085_0000), "madd a0, a1");
+    assert_eq!(d(0x7085_1018), "mult1 v0, a0, a1");
+    assert_eq!(d(0x7085_001A), "div1 a0, a1");
+    assert_eq!(d(0x7000_1010), "mfhi1 v0");
+    assert_eq!(d(0x7080_0013), "mtlo1 a0");
+    assert_eq!(d(0x7080_1004), "plzcw v0, a0");
+    assert_eq!(d(0x7085_1488), "pextlw v0, a0, a1");
+    assert_eq!(d(0x7080_14A9), "por v0, a0, zero");
+    assert_eq!(d(0x7005_17C8), "ppac5 v0, a1");
+    assert_eq!(d(0x7005_10F4), "psllh v0, a1, 3");
+    assert_eq!(d(0x7085_10E9), "psravw v0, a1, a0");
+    assert_eq!(d(0x7000_1209), "pmfhi v0");
+    assert_eq!(d(0x7000_10B0), "pmfhl.slw v0");
+    assert_eq!(d(0x7080_0031), "pmthl.lw a0");
+    assert_eq!(d(0x7085_0749), "pdivbw a0, a1");
+    assert_eq!(d(0x7085_12C8), ".word 0x708512C8");
 }
