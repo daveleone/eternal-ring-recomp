@@ -102,12 +102,24 @@
   lets them through. Handlers run as the kernel runs them: on the kernel's
   stack, with interrupts off and every register put back afterwards. Loops
   that never enter the runtime take no interrupt. libgraph's `sceGsSyncV`
-  (0x001CEBE8) gets through, and startup runs on to the controller
-  library: PADMAN's init call is not answered ("libpad: Module version
-  mismatch"), and `main` loops calling 0x001C1E38 (0x00100158) until a
-  controller is ready. The game's own vblank handler (0x001C6E30,
+  (0x001CEBE8) gets through, and startup runs on to the memory card check:
+  `main` calls 0x001C1E38 (0x00100158) until it has looked at the two ports
+  five times, and every libmc call fails, as libmc's init did. libpad's
+  init fails too ("libpad: Module version mismatch"), but startup does not
+  wait for a controller. The game's own vblank handler (0x001C6E30,
   installed at 0x001C5688 after `CreateThread`) is not reached yet
-- [ ] SIF services: LOADFILE, FILEIO, PADMAN, MCSERV
+- [x] MCSERV: a formatted 8 MB card in port 0, kept as a folder
+  (`saves/mc0/`, or `mc0` in `ER_SAVE_DIR`); port 1 is empty. Init reports
+  the disc's module versions (MCSERV 0x208, MCMAN 0x20B). GetInfo (a
+  changed card the first time, then the same card; free space from the
+  folder's files), GetDir with `*`/`?` and dates in Japan time, Open/Mkdir,
+  Close, Seek, Read, Write. Format keeps the files and Unformat is refused:
+  nothing deletes saves. The memory card check finds the card, no saves and
+  8000 KB free. Startup then creates and starts a thread (syscalls 32 and
+  34, unimplemented), calls FILEIO, installs its vblank handler 0x001C6E30
+  and GIF DMA handler 0x001C6F50, and logs nothing more after WaitSema (68)
+  and RotateThreadReadyQueue (43)
+- [ ] SIF services: LOADFILE, FILEIO, PADMAN
 - [ ] Threads and semaphores
 ## Step 3: graphics
 ## Step 4: audio

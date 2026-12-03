@@ -5,10 +5,10 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > **Status:** early work. Nothing is playable yet. The recompiler translates all but five
 > of the instructions in the game's functions, and the result compiles and starts running.
 > Startup gets through the IOP and CD/DVD setup, reads the game's data table from
-> `ERDATA.BIN`, initialises VU0 and the graphics library, then stops waiting for the
-> first vertical blank. Next come threads, semaphores and interrupts in the PS2 kernel,
-> the IOP services (sound, controllers, memory card), then graphics: nothing is drawn
-> yet. See [docs/progress.md](docs/progress.md).
+> `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
+> the memory card, then stops after starting its first thread. Next come threads and
+> semaphores in the PS2 kernel, the other IOP services (sound, controllers, files), then
+> graphics: nothing is drawn yet. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
@@ -33,6 +33,9 @@ cargo xtask recomp
 # 3. Build and run
 cargo xtask run
 ```
+
+The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
+elsewhere): each save is a directory in it, as on a real card.
 
 ## Layout
 

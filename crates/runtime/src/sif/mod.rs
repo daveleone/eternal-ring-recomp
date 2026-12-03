@@ -6,7 +6,7 @@
 //! |--------------------|------------------------------------------------|
 //! | cdvdman (kernel)   | reads from the extracted files in `game/`      |
 //! | PADMAN + SIO2MAN   | controllers via gilrs / keyboard              |
-//! | MCMAN + MCSERV     | memory card as files in `saves/`               |
+//! | MCMAN + MCSERV     | memory card as files in `saves/mc0/`           |
 //! | FSIOPSND, LIBSD, SDRDRV, MODHSYN, MODMIDI | forwarded to `audio` |
 //!
 //! Everything except audio is replaced by plain Rust, so no IOP code runs
@@ -14,6 +14,7 @@
 
 pub mod cdvd;
 mod dma;
+pub mod mc;
 pub mod rpc;
 
 /// `SifGetReg`/`SifSetReg` numbers of the hardware registers (0x1000_F200...).
@@ -54,6 +55,7 @@ pub struct Sif {
     dma: dma::Dma,
     pub rpc: rpc::Rpc,
     pub cdvd: cdvd::Cdvd,
+    pub mc: mc::Mc,
 }
 
 impl Default for Sif {
@@ -66,6 +68,7 @@ impl Default for Sif {
             dma: dma::Dma::default(),
             rpc: rpc::Rpc::default(),
             cdvd: cdvd::Cdvd::default(),
+            mc: mc::Mc::default(),
         }
     }
 }

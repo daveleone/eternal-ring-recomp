@@ -69,5 +69,9 @@ fn main() -> Result<()> {
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.load_elf(&elf)?;
     rt.sif.cdvd.insert(runtime::disc::Disc::open(&game_dir)?);
+    let save_dir = std::env::var_os("ER_SAVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../saves"));
+    rt.sif.mc.insert(runtime::sif::mc::Card::open(&save_dir.join("mc0"))?);
     rt.run(elf.entry)
 }

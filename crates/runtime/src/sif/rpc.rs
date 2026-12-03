@@ -129,6 +129,7 @@ pub fn call(ctx: &mut Ctx, rt: &mut Runtime) {
     rt.mem.write32(client + client::END_PARAM, end_param);
 
     let reply = match call.server {
+        0x8000_0400 => rt.sif.mc.call(&mut rt.mem, &call),
         0x8000_0592..=0x8000_059A => rt.sif.cdvd.call(&mut rt.mem, &call),
         _ => Reply::Unhandled,
     };
