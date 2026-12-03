@@ -119,8 +119,22 @@
   34, unimplemented), calls FILEIO, installs its vblank handler 0x001C6E30
   and GIF DMA handler 0x001C6F50, and logs nothing more after WaitSema (68)
   and RotateThreadReadyQueue (43)
+- [x] Threads and semaphores: each thread is a coroutine on a host stack
+  of its own, and one runs at a time. The most urgent ready thread runs;
+  threads of one priority take turns when one waits or rotates the queue.
+  Switches happen where interrupts are taken (syscalls, hardware registers,
+  hooks), never inside a handler. Create/start/exit/terminate/delete,
+  priorities, `RotateThreadReadyQueue`, sleep/wakeup, suspend/resume,
+  thread status; semaphores, woken in the order threads started waiting.
+  VU0 and COP0 (but Status) are shared, as the kernel saves only the GPRs,
+  HI/LO and FPRs of a thread. When every thread waits, the runtime sleeps
+  until the next blank. Startup now runs the player of the first logo
+  movie: `main` opens `AGETEC.PSS` through FILEIO (not answered), starts a
+  thread that only yields (0x001C5798) and the decoder thread (0x001C8B48),
+  which polls the IPU (`IPU_CMD`, `IPU_CTRL`) for MPEG data that never
+  comes. The game's vblank handler 0x001C6E30 runs at the field rate
 - [ ] SIF services: LOADFILE, FILEIO, PADMAN
-- [ ] Threads and semaphores
+- [ ] Movies: the IPU decodes MPEG-2 from the `.PSS` files
 ## Step 3: graphics
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls

@@ -100,6 +100,15 @@ impl Video {
         raised
     }
 
+    /// When the next blank starts or ends, after the last update.
+    pub fn next_change(&self) -> Duration {
+        let (num, den, blank) = self.standard.timing();
+        let phase = self.now.saturating_sub(self.origin).as_nanos() * num;
+        let start = (phase / den + 1) * den;
+        let end = (phase.saturating_sub(blank) / den + 1) * den + blank;
+        self.origin + Duration::from_nanos(start.min(end).div_ceil(num) as u64)
+    }
+
     pub fn standard(&self) -> Standard {
         self.standard
     }
@@ -161,6 +170,20 @@ mod tests {
         assert_eq!(v.update(ms(18.2), &mut mem), END);
         assert_eq!(v.update(ms(1000.0), &mut mem), START | END);
         assert_eq!((v.starts, v.ends), (59, 59));
+    }
+
+    #[test]
+    fn next_change_is_the_next_start_or_end() {
+        let (mut v, mut mem) = (Video::default(), Memory::new());
+        let next = |v: &mut Video, mem: &mut Memory, at: f64| {
+            v.update(ms(at), mem);
+            v.next_change().as_nanos()
+        };
+        assert_eq!(next(&mut v, &mut mem, 10.0), 16_683_334);
+        assert_eq!(next(&mut v, &mut mem, 17.0), 18_113_334);
+        assert_eq!(next(&mut v, &mut mem, 18.2), 33_366_667);
+        // The blank comes exactly then: the update at that time sees it.
+        assert_eq!(v.update(Duration::from_nanos(33_366_667), &mut mem), START);
     }
 
     #[test]

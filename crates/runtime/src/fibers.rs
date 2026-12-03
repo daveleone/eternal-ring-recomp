@@ -1,0 +1,319 @@
+//! Runs each kernel thread on a host stack of its own, one at a time, as the
+//! kernel's scheduling says.
+//!
+//! Every thread is a coroutine. [`run`] resumes the one that should run; it
+//! suspends itself in [`switch`] when the game enters the runtime and
+//! another thread should run instead. Translated code cannot be stopped
+//! anywhere else, so a thread switch, like an interrupt, waits for the game
+//! to make a syscall, touch a hardware register or call a hooked function.
+
+use crate::ctx::{COP0_STATUS, STATUS_EIE, reg};
+use crate::ffi::{rt, take_interrupts};
+use crate::kernel::threads::MAIN;
+use crate::{Ctx, Runtime};
+use anyhow::{Context, Result, bail};
+use corosensei::stack::DefaultStack;
+use corosensei::{Coroutine, CoroutineResult, Yielder};
+use std::collections::BTreeMap;
+
+/// Host stack per thread. Pages are committed as the stack grows.
+const STACK_SIZE: usize = 16 << 20;
+
+type Co = Coroutine<(), (), (), DefaultStack>;
+
+pub struct Fibers {
+    by_thread: BTreeMap<u32, Fiber>,
+    /// The running coroutine's way back to [`run`].
+    yielder: *const Yielder<(), ()>,
+    /// What the threads share (VU0, most of COP0), between two of them.
+    shared: Box<Ctx>,
+    /// Runs interrupt handlers while every thread waits.
+    idle: Box<Ctx>,
+}
+
+impl Default for Fibers {
+    fn default() -> Self {
+        let mut idle = Box::new(Ctx::new());
+        idle.cop0[COP0_STATUS] |= STATUS_EIE;
+        Fibers { by_thread: BTreeMap::new(), yielder: std::ptr::null(), shared: Box::new(Ctx::new()), idle }
+    }
+}
+
+struct Fiber {
+    /// The kernel thread's run this coroutine is.
+    run: u32,
+    /// Owned; the coroutine's code holds it.
+    ctx: *mut Ctx,
+    /// Boxed: [`run`] resumes it through a pointer while the map may change.
+    co: Box<Co>,
+}
+
+impl Drop for Fiber {
+    fn drop(&mut self) {
+        // SAFETY: the thread is not running, and nothing on its stack needs
+        // dropping: it is all translated C and the runtime's entry points,
+        // which hold no owned values across a switch. Unwinding it instead
+        // would cross C frames.
+        unsafe { self.co.force_reset() };
+        // SAFETY: from Box::into_raw in `start`, and the coroutine is gone.
+        drop(unsafe { Box::from_raw(self.ctx) });
+    }
+}
+
+/// Runs the game's threads until the main one returns from its entry point.
+///
+/// # Safety
+/// `rt` must be valid for the whole call, and not otherwise borrowed.
+pub(crate) unsafe fn run(rt: *mut Runtime) -> Result<()> {
+    loop {
+        let Some(id) = (unsafe { &*rt }).kernel.threads.next() else {
+            unsafe { idle(rt) }?;
+            continue;
+        };
+        let (co, ctx) = unsafe { prepare(rt, id) }?;
+        // SAFETY: the coroutine stays boxed and in the map while it runs: only
+        // this loop removes fibers, after it returns.
+        let result = unsafe { (*co).resume(()) };
+        let rt = unsafe { &mut *rt };
+        rt.kernel.threads.set_current(None);
+        rt.fibers.shared.copy_shared_state(unsafe { &*ctx });
+        if let CoroutineResult::Return(()) = result {
+            if id == MAIN {
+                return Ok(());
+            }
+            rt.kernel.threads.exit(id, false);
+        }
+        let threads = &rt.kernel.threads;
+        rt.fibers.by_thread.retain(|&id, f| threads.is_live(id, f.run));
+    }
+}
+
+/// Makes `id` the running thread, starting its coroutine if this run has none.
+unsafe fn prepare(rt: *mut Runtime, id: u32) -> Result<(*mut Co, *mut Ctx)> {
+    let r = unsafe { &mut *rt };
+    let thread = r.kernel.threads.get(id).context("the kernel picked a thread that does not exist")?.clone();
+    if r.fibers.by_thread.get(&id).is_none_or(|f| f.run != thread.run) {
+        let func = r.lookup(thread.entry).with_context(|| {
+            format!("thread {id} starts at 0x{:08X}: no translated function starts there", thread.entry)
+        })?;
+        let mut ctx = Box::new(Ctx::new());
+        ctx.ram = r.mem.ram_ptr();
+        ctx.scratchpad = r.mem.scratchpad_ptr();
+        ctx.rt = rt.cast();
+        ctx.pc = thread.entry;
+        ctx.gpr[reg::A0].lo = u64::from(thread.arg);
+        ctx.gpr[reg::SP].lo = u64::from(thread.stack_pointer());
+        ctx.gpr[reg::GP].lo = u64::from(thread.gp);
+        // The main thread starts with interrupts off, until crt0's EI.
+        if id != MAIN {
+            ctx.cop0[COP0_STATUS] |= STATUS_EIE;
+        }
+        let ctx = Box::into_raw(ctx);
+        let stack = DefaultStack::new(STACK_SIZE).context("allocating a thread's stack")?;
+        let co = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
+            // SAFETY: `rt` and `ctx` outlive the coroutine (see `Fiber`'s drop).
+            unsafe {
+                (*rt).fibers.yielder = yielder;
+                func(ctx);
+            }
+        });
+        r.fibers.by_thread.insert(id, Fiber { run: thread.run, ctx, co: Box::new(co) });
+    }
+    let fiber = &mut r.fibers.by_thread.get_mut(&id).expect("just made");
+    let ctx = unsafe { &mut *fiber.ctx };
+    if let Some(result) = r.kernel.threads.take_result(id) {
+        ctx.set_return(result);
+    }
+    ctx.copy_shared_state(&r.fibers.shared);
+    r.kernel.threads.set_current(Some(id));
+    Ok((&mut *fiber.co, fiber.ctx))
+}
+
+/// Every thread waits, so only an interrupt handler can wake one: runs those
+/// that are due, then sleeps until the next blank.
+unsafe fn idle(rt: *mut Runtime) -> Result<()> {
+    let r = unsafe { &mut *rt };
+    let handlers = &r.kernel.intc;
+    if !handlers.list.iter().any(|h| handlers.is_enabled(h.source)) {
+        bail!("every thread waits ({}), and no interrupt handler is enabled to wake one", r.kernel.threads.waits());
+    }
+    let idle: *mut Ctx = &mut *r.fibers.idle;
+    unsafe {
+        (*idle).ram = r.mem.ram_ptr();
+        (*idle).scratchpad = r.mem.scratchpad_ptr();
+        (*idle).rt = rt.cast();
+        (*idle).copy_shared_state(&r.fibers.shared);
+        take_interrupts(idle);
+    }
+    let r = unsafe { &mut *rt };
+    r.fibers.shared.copy_shared_state(&r.fibers.idle);
+    if r.kernel.threads.next().is_none() {
+        std::thread::sleep(r.video.next_change().saturating_sub(r.started.elapsed()));
+    }
+    Ok(())
+}
+
+/// Suspends the running thread if another should run, until it is its turn
+/// again. Never inside an interrupt handler or callback: those finish first.
+///
+/// # Safety
+/// `ctx` must be the live context of the running thread, with no borrow of
+/// the runtime held across the call.
+pub(crate) unsafe fn switch(ctx: *mut Ctx) {
+    let r = unsafe { rt(ctx) };
+    if r.intc.busy || !r.kernel.threads.must_switch() {
+        return;
+    }
+    let yielder = r.fibers.yielder;
+    // SAFETY: set when this coroutine started, and it lives as long as it.
+    unsafe { (*yielder).suspend(()) };
+    unsafe { rt(ctx) }.fibers.yielder = yielder;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FuncEntry;
+    use crate::ctx::reg::{A0, V0, V1};
+    use crate::ffi::rt_syscall;
+    use crate::intc::cause;
+
+    const MAIN_ENTRY: u32 = 0x0010_0000;
+    const WORKER: u32 = 0x0010_1000;
+    const HANDLER: u32 = 0x0010_2000;
+    /// A count, then the values logged.
+    const LOG: u32 = 0x1000;
+    const PARAM: u32 = 0x2000;
+    const SEMA: u32 = 0x3000;
+    const STACK: u32 = 0x0100_0000;
+
+    unsafe fn syscall(ctx: *mut Ctx, num: i32, args: &[u32]) -> i32 {
+        unsafe {
+            (*ctx).gpr[V1].lo = num as i64 as u64;
+            for (i, &a) in args.iter().enumerate() {
+                (*ctx).gpr[A0 + i].lo = u64::from(a);
+            }
+            rt_syscall(ctx);
+            (*ctx).gpr[V0].lo as i32
+        }
+    }
+
+    fn mem<'a>(ctx: *mut Ctx) -> &'a mut crate::mem::Memory {
+        &mut unsafe { rt(ctx) }.mem
+    }
+
+    fn log(ctx: *mut Ctx, value: u32) {
+        let mem = mem(ctx);
+        let n = mem.read32(LOG);
+        mem.write32(LOG + 4 + 4 * n, value);
+        mem.write32(LOG, n + 1);
+    }
+
+    fn logged(rt: &Runtime) -> Vec<u32> {
+        (0..rt.mem.read32(LOG)).map(|i| rt.mem.read32(LOG + 4 + 4 * i)).collect()
+    }
+
+    unsafe fn create_sema(ctx: *mut Ctx, init: u32) -> u32 {
+        mem(ctx).write32(PARAM + 8, init);
+        let sema = unsafe { syscall(ctx, 64, &[PARAM]) } as u32;
+        mem(ctx).write32(SEMA, sema);
+        sema
+    }
+
+    /// Shares the CPU with `worker` through a semaphore and the ready queue.
+    unsafe extern "C" fn main_entry(ctx: *mut Ctx) {
+        unsafe {
+            log(ctx, 1);
+            let sema = create_sema(ctx, 0);
+            let m = mem(ctx);
+            for (offset, value) in [(4, WORKER), (8, STACK), (12, 0x1000), (16, 0x0036_0B70), (20, 0)] {
+                m.write32(PARAM + offset, value);
+            }
+            let id = syscall(ctx, 32, &[PARAM]) as u32;
+            syscall(ctx, 34, &[id, sema]);
+            log(ctx, 2);
+            let waited = syscall(ctx, 68, &[sema]);
+            log(ctx, if waited == sema as i32 { 3 } else { 0 });
+            log(ctx, (*ctx).vi[1]);
+            syscall(ctx, 43, &[0]);
+            log(ctx, syscall(ctx, 48, &[id, 0]) as u32);
+        }
+    }
+
+    unsafe extern "C" fn worker(ctx: *mut Ctx) {
+        unsafe {
+            log(ctx, 10);
+            let sema = (*ctx).gpr[A0].lo as u32;
+            let sp_ok = (*ctx).gpr[reg::SP].lo == u64::from(STACK + 0x1000 - 0x2A0);
+            log(ctx, if sema == mem(ctx).read32(SEMA) && sp_ok { 11 } else { 0 });
+            syscall(ctx, 66, &[sema]);
+            (*ctx).vi[1] = 12;
+            log(ctx, 12);
+            syscall(ctx, 43, &[0]);
+            log(ctx, 13);
+        }
+    }
+
+    /// Waits for a semaphore that only the vblank handler signals.
+    unsafe extern "C" fn waits_for_vblank(ctx: *mut Ctx) {
+        unsafe {
+            let sema = create_sema(ctx, 0);
+            syscall(ctx, 16, &[cause::VBLANK_START, HANDLER, 0, 0]);
+            syscall(ctx, 20, &[cause::VBLANK_START]);
+            log(ctx, 1);
+            syscall(ctx, 68, &[sema]);
+            log(ctx, 2);
+        }
+    }
+
+    unsafe extern "C" fn signals(ctx: *mut Ctx) {
+        unsafe {
+            let sema = mem(ctx).read32(SEMA);
+            syscall(ctx, -67, &[sema]);
+            log(ctx, 100);
+        }
+    }
+
+    unsafe extern "C" fn waits_forever(ctx: *mut Ctx) {
+        unsafe {
+            let sema = create_sema(ctx, 0);
+            syscall(ctx, 68, &[sema]);
+        }
+    }
+
+    fn runtime(entry: crate::RecompFn) -> Runtime {
+        let funcs = [
+            FuncEntry { addr: MAIN_ENTRY, func: entry },
+            FuncEntry { addr: WORKER, func: worker },
+            FuncEntry { addr: HANDLER, func: signals },
+        ];
+        Runtime::new(&funcs, &[], "").unwrap()
+    }
+
+    #[test]
+    fn threads_take_turns_on_their_own_stacks() {
+        let mut rt = runtime(main_entry);
+        rt.run(MAIN_ENTRY).unwrap();
+        // 3: main's wait ended; 12: VU0 is shared; 0x10: the worker returned, so it is dormant.
+        assert_eq!(logged(&rt), [1, 2, 10, 11, 12, 3, 12, 13, 0x10]);
+        assert_eq!(rt.fibers.by_thread.keys().collect::<Vec<_>>(), [&MAIN], "the worker's stack is freed");
+    }
+
+    #[test]
+    fn an_interrupt_handler_wakes_a_waiting_thread() {
+        let mut rt = runtime(waits_for_vblank);
+        rt.run(MAIN_ENTRY).unwrap();
+        assert_eq!(logged(&rt), [1, 100, 2]);
+        assert!(rt.started.elapsed() >= std::time::Duration::from_millis(16), "slept until the blank");
+    }
+
+    #[test]
+    fn waiting_with_nothing_to_wake_stops() {
+        let mut rt = runtime(waits_forever);
+        let err = rt.run(MAIN_ENTRY).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "every thread waits (thread 1 waits for semaphore 1), and no interrupt handler is enabled to wake one"
+        );
+    }
+}

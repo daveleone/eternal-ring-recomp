@@ -9,6 +9,7 @@ pub mod ctx;
 pub mod disc;
 pub mod dmac;
 pub mod ffi;
+mod fibers;
 pub mod fmv;
 pub mod gif;
 pub mod gs;
@@ -74,6 +75,8 @@ pub struct Runtime {
     pub tty: tty::Tty,
     /// Queued by hooks; run when the hook returns.
     callbacks: VecDeque<Callback>,
+    /// The kernel's threads, as coroutines.
+    fibers: fibers::Fibers,
     started: Instant,
 }
 
@@ -101,6 +104,7 @@ impl Runtime {
             sif: sif::Sif::default(),
             tty: tty::Tty::default(),
             callbacks: VecDeque::new(),
+            fibers: fibers::Fibers::default(),
             started: Instant::now(),
         })
     }
@@ -136,19 +140,13 @@ impl Runtime {
         cycles_in(self.started.elapsed())
     }
 
-    /// Run the game from `entry`. Returns only if the game exits.
+    /// Run the game from `entry`, in the main thread. Returns only if the
+    /// game exits.
     pub fn run(&mut self, entry: u32) -> Result<()> {
-        let func =
-            self.lookup(entry).with_context(|| format!("no translated function at entry point 0x{entry:08X}"))?;
-        let mut ctx = Box::new(Ctx::new());
-        ctx.ram = self.mem.ram_ptr();
-        ctx.scratchpad = self.mem.scratchpad_ptr();
-        ctx.rt = self as *mut Runtime as *mut core::ffi::c_void;
-        ctx.pc = entry;
-        // SAFETY: `ctx` is a valid, exclusively owned context whose pointers
-        // stay valid for the whole call (self outlives it).
-        unsafe { func(&mut *ctx) };
-        Ok(())
+        self.lookup(entry).with_context(|| format!("no translated function at entry point 0x{entry:08X}"))?;
+        self.kernel.threads.set_main_entry(entry);
+        // SAFETY: `self` outlives the call, and nothing else borrows it meanwhile.
+        unsafe { fibers::run(self) }
     }
 }
 

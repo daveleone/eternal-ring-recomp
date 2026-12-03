@@ -21,6 +21,7 @@ r5900 = { path = "crates/r5900" }
 formats = { path = "crates/formats" }
 runtime = { path = "crates/runtime" }
 anyhow = "1"
+corosensei = "0.3"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 sha2 = "0.10"

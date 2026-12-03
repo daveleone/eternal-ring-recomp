@@ -40,6 +40,7 @@ pub mod reg {
     pub const A1: usize = 5;
     pub const A2: usize = 6;
     pub const T0: usize = 8;
+    pub const GP: usize = 28;
     pub const SP: usize = 29;
     pub const RA: usize = 31;
 }
@@ -150,6 +151,21 @@ impl Ctx {
     /// Returns a 32-bit result in $v0, sign-extended like every 32-bit value in a register.
     pub fn set_return(&mut self, value: i32) {
         self.gpr[reg::V0].lo = i64::from(value) as u64;
+    }
+
+    /// Takes the state the threads share, from the context of the thread
+    /// that ran last: VU0, and COP0 but Status. A thread switch saves only
+    /// the rest (the kernel keeps 0x2A0 bytes per thread: GPRs, HI/LO, FPRs).
+    pub fn copy_shared_state(&mut self, from: &Ctx) {
+        self.vf = from.vf;
+        self.vu_acc = from.vu_acc;
+        self.vi = from.vi;
+        (self.vu_q, self.vu_p, self.vu_i, self.vu_r) = (from.vu_q, from.vu_p, from.vu_i, from.vu_r);
+        (self.vu_status, self.vu_mac, self.vu_clip) = (from.vu_status, from.vu_mac, from.vu_clip);
+        (self.vu_cmsar0, self.vu_fbrst) = (from.vu_cmsar0, from.vu_fbrst);
+        let status = self.cop0[COP0_STATUS];
+        self.cop0 = from.cop0;
+        self.cop0[COP0_STATUS] = status;
     }
 }
 

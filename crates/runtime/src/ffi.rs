@@ -6,16 +6,17 @@
 //!
 //! Interrupts are taken before hardware reads and hooks, and around hardware
 //! writes and syscalls: the devices catch up first, and the write or call may
-//! enable an interrupt that is already latched.
+//! enable an interrupt that is already latched. Threads switch at the same
+//! points, after the interrupts, when the kernel says another should run.
 
 use crate::ctx::{COP0_STATUS, U128, reg};
 use crate::intc::HANDLER_STACK;
 use crate::mem::Memory;
-use crate::{Ctx, Runtime};
+use crate::{Ctx, Runtime, fibers};
 
 /// # Safety
 /// `ctx` must be the live context created by [`Runtime::run`].
-unsafe fn rt<'a>(ctx: *mut Ctx) -> &'a mut Runtime {
+pub(crate) unsafe fn rt<'a>(ctx: *mut Ctx) -> &'a mut Runtime {
     // SAFETY: guaranteed by the caller; `rt` is set before any generated code runs.
     unsafe { &mut *((*ctx).rt as *mut Runtime) }
 }
@@ -130,6 +131,7 @@ pub unsafe extern "C" fn rt_hook(ctx: *mut Ctx, index: u32) {
     let hook = rt.hook(index).unwrap_or_else(|| fatal(format_args!("no hook number {index}")));
     hook(unsafe { &mut *ctx }, rt);
     unsafe { run_callbacks(ctx) };
+    unsafe { fibers::switch(ctx) };
 }
 
 /// Runs the callbacks hooks queued, the way the kernel runs an interrupt
@@ -160,6 +162,8 @@ pub(crate) unsafe fn run_callbacks(ctx: *mut Ctx) {
 
 /// Calls the handlers of the interrupts that are due as the kernel does:
 /// `handler(cause, arg, pc)` on the kernel's stack, registers put back after.
+/// Then switches threads if another should run: a handler may have woken
+/// one, or the call the game just made may have to wait.
 ///
 /// # Safety
 /// `ctx` must be the live context created by [`Runtime::run`].
@@ -187,6 +191,7 @@ pub(crate) unsafe fn take_interrupts(ctx: *mut Ctx) {
         }
         unsafe { rt(ctx) }.intc.busy = false;
     }
+    unsafe { fibers::switch(ctx) };
 }
 
 /// Instructions the recompiler does not translate yet.

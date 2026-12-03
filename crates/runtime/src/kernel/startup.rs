@@ -5,7 +5,7 @@ use crate::mem::{Memory, RAM_SIZE};
 
 /// Left free at the top of a thread's stack: the room the kernel keeps for
 /// the thread's saved registers.
-const STACK_RESERVE: u32 = 0x2A0;
+pub(super) const STACK_RESERVE: u32 = 0x2A0;
 /// `argv` has room for this many pointers in the startup code's `_args`.
 const MAX_ARGS: u32 = 16;
 /// Bytes for the argument strings in `_args`, after `argc` and `argv`.
