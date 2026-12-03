@@ -41,6 +41,7 @@ pub struct Runtime {
     pub mem: Memory,
     funcs: Vec<FuncEntry>,
     pub kernel: kernel::Kernel,
+    pub sif: sif::Sif,
     started: Instant,
 }
 
@@ -49,7 +50,13 @@ impl Runtime {
     pub fn new(funcs: &[FuncEntry], boot_path: &str) -> Self {
         let mut funcs = funcs.to_vec();
         funcs.sort_by_key(|f| f.addr);
-        Runtime { mem: Memory::new(), funcs, kernel: kernel::Kernel::new(boot_path), started: Instant::now() }
+        Runtime {
+            mem: Memory::new(),
+            funcs,
+            kernel: kernel::Kernel::new(boot_path),
+            sif: sif::Sif::default(),
+            started: Instant::now(),
+        }
     }
 
     /// Load the executable's segments into RAM. Code is already translated;
