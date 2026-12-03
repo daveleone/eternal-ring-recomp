@@ -1,3 +1,4 @@
+use super::mmi;
 use r5900::{Insn, Opcode};
 
 /// `None` if not translated yet. Only for instructions with [`r5900::Flow::Next`].
@@ -60,10 +61,10 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         Mtsab => format!("ctx->sa = ({} ^ 0x{:X}u) & 15;", word(rs), imm & 15),
         Mtsah => format!("ctx->sa = (({} ^ 0x{:X}u) & 7) << 1;", word(rs), imm & 7),
 
-        Mult => multiply("ps2_mult", rd, rs, rt),
-        Multu => multiply("ps2_multu", rd, rs, rt),
-        Div => format!("ps2_div(ctx, {}, {});", word(rs), word(rt)),
-        Divu => format!("ps2_divu(ctx, {}, {});", word(rs), word(rt)),
+        Mult => multiply("ps2_mult", 0, rd, rs, rt),
+        Multu => multiply("ps2_multu", 0, rd, rs, rt),
+        Div => format!("ps2_div(ctx, 0, {}, {});", word(rs), word(rt)),
+        Divu => format!("ps2_divu(ctx, 0, {}, {});", word(rs), word(rt)),
 
         Lb => set64(rt, format!("(uint64_t)(int8_t)MEM_READ8(ctx, {addr})")),
         Lbu => set64(rt, format!("MEM_READ8(ctx, {addr})")),
@@ -134,17 +135,18 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
         CLtS => format!("ps2_c_lt_s(ctx, {}, {});", fpr(fs), fpr(ft)),
         CLeS => format!("ps2_c_le_s(ctx, {}, {});", fpr(fs), fpr(ft)),
 
-        _ => return None,
+        _ => return mmi::translate(insn),
     };
     Some(stmt)
 }
 
-/// The R5900 also copies LO to rd.
-fn multiply(helper: &str, rd: usize, rs: usize, rt: usize) -> String {
-    let call = format!("{helper}(ctx, {}, {});", word(rs), word(rt));
+/// The R5900 also copies LO (LO1 for pipeline 1) to rd.
+pub(super) fn multiply(helper: &str, pipe: u8, rd: usize, rs: usize, rt: usize) -> String {
+    let call = format!("{helper}(ctx, {pipe}, {}, {});", word(rs), word(rt));
+    let lo = if pipe == 0 { "ctx->lo.lo" } else { "ctx->lo.hi" };
     match rd {
         0 => call,
-        _ => format!("{call} {}", set64(rd, "ctx->lo.lo".into())),
+        _ => format!("{call} {}", set64(rd, lo.into())),
     }
 }
 
@@ -165,11 +167,11 @@ fn fpr(reg: usize) -> String {
     format!("ctx->fpr[{reg}]")
 }
 
-fn word(reg: usize) -> String {
+pub(super) fn word(reg: usize) -> String {
     format!("GPR32(ctx, {reg})")
 }
 
-fn dword(reg: usize) -> String {
+pub(super) fn dword(reg: usize) -> String {
     format!("GPR64(ctx, {reg})")
 }
 
@@ -186,7 +188,7 @@ fn set32(reg: usize, value: String) -> String {
     }
 }
 
-fn set64(reg: usize, value: String) -> String {
+pub(super) fn set64(reg: usize, value: String) -> String {
     match reg {
         0 => format!("(void)({value});"),
         _ => format!("GPR64(ctx, {reg}) = {value};"),

@@ -22,7 +22,15 @@
 - [x] COP0: EI/DI, MFC0/MTC0 (Count runs at the EE clock from host time), plus
   `break` (stops with its code) and the SA register (`mfsa`/`mtsa`/`mtsab`/`mtsah`).
   ERET, TLB ops and the debug/performance counter registers stay unimplemented
-- [ ] MMI (128-bit), VU0 macro ops
+- [x] MMI: every 128-bit parallel instruction, plus MADD/MADDU and the second
+  multiply pipeline (MULT1, DIV1, MADD1..., HI1/LO1). The HI/LO words that
+  PHMADH/PHMSBH leave undefined are kept unchanged. 411 more instructions
+  (98.9% translated). Of the 2,595 left, 2,225 are VU0 (COP2, `lqc2`/`sqc2`)
+  and 369 are `break 7` in branch-likely delay slots, which the delay-slot code
+  does not translate yet. Startup stops at the tail call `j 0x001E6560`
+  (0x001E6620): no known function starts there. It already runs on a bad stack,
+  as SetupThread (syscall 60) is not implemented
+- [ ] VU0 macro ops (COP2 incl. `lqc2`/`sqc2`)
 - [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 

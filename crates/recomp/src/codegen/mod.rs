@@ -5,6 +5,7 @@
 
 mod function;
 mod insn;
+mod mmi;
 
 use crate::analysis::{Code, Function};
 use anyhow::{Context, Result};

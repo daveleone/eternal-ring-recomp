@@ -14,7 +14,13 @@ pub const T0: u32 = 8;
 pub const T1: u32 = 9;
 pub const T2: u32 = 10;
 pub const T3: u32 = 11;
+pub const T4: u32 = 12;
+pub const T5: u32 = 13;
+pub const T6: u32 = 14;
+pub const T7: u32 = 15;
 pub const S0: u32 = 16;
+pub const S1: u32 = 17;
+pub const S2: u32 = 18;
 pub const T9: u32 = 25;
 pub const RA: u32 = 31;
 
@@ -336,4 +342,168 @@ pub fn jr(rs: u32) -> u32 {
 }
 pub fn jalr(rs: u32) -> u32 {
     r_type(rs, 0, RA, 0x09)
+}
+
+fn mmi(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
+    (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+}
+
+/// `name(rd, rs, rt)`, encoded as `(funct, sa)`: for MMI0-3 the sa field picks the instruction.
+macro_rules! mmi_three_registers {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rd: u32, rs: u32, rt: u32) -> u32 {
+            mmi(rs, rt, rd, $sa, $funct)
+        })*
+    };
+}
+mmi_three_registers!(
+    madd = (0x00, 0),
+    maddu = (0x01, 0),
+    mult1 = (0x18, 0),
+    multu1 = (0x19, 0),
+    madd1 = (0x20, 0),
+    maddu1 = (0x21, 0),
+    paddw = (0x08, 0x00),
+    psubw = (0x08, 0x01),
+    pcgtw = (0x08, 0x02),
+    pmaxw = (0x08, 0x03),
+    paddh = (0x08, 0x04),
+    psubh = (0x08, 0x05),
+    pcgth = (0x08, 0x06),
+    pmaxh = (0x08, 0x07),
+    paddb = (0x08, 0x08),
+    psubb = (0x08, 0x09),
+    pcgtb = (0x08, 0x0A),
+    paddsw = (0x08, 0x10),
+    psubsw = (0x08, 0x11),
+    pextlw = (0x08, 0x12),
+    ppacw = (0x08, 0x13),
+    paddsh = (0x08, 0x14),
+    psubsh = (0x08, 0x15),
+    pextlh = (0x08, 0x16),
+    ppach = (0x08, 0x17),
+    paddsb = (0x08, 0x18),
+    psubsb = (0x08, 0x19),
+    pextlb = (0x08, 0x1A),
+    ppacb = (0x08, 0x1B),
+    pceqw = (0x28, 0x02),
+    pminw = (0x28, 0x03),
+    padsbh = (0x28, 0x04),
+    pceqh = (0x28, 0x06),
+    pminh = (0x28, 0x07),
+    pceqb = (0x28, 0x0A),
+    padduw = (0x28, 0x10),
+    psubuw = (0x28, 0x11),
+    pextuw = (0x28, 0x12),
+    padduh = (0x28, 0x14),
+    psubuh = (0x28, 0x15),
+    pextuh = (0x28, 0x16),
+    paddub = (0x28, 0x18),
+    psubub = (0x28, 0x19),
+    pextub = (0x28, 0x1A),
+    qfsrv = (0x28, 0x1B),
+    pmaddw = (0x09, 0x00),
+    pmsubw = (0x09, 0x04),
+    pinth = (0x09, 0x0A),
+    pmultw = (0x09, 0x0C),
+    pcpyld = (0x09, 0x0E),
+    pmaddh = (0x09, 0x10),
+    phmadh = (0x09, 0x11),
+    pand = (0x09, 0x12),
+    pxor = (0x09, 0x13),
+    pmsubh = (0x09, 0x14),
+    phmsbh = (0x09, 0x15),
+    pmulth = (0x09, 0x1C),
+    pmadduw = (0x29, 0x00),
+    pinteh = (0x29, 0x0A),
+    pmultuw = (0x29, 0x0C),
+    pcpyud = (0x29, 0x0E),
+    por = (0x29, 0x12),
+    pnor = (0x29, 0x13),
+);
+
+/// `name(rd, rt)`
+macro_rules! mmi_one_source {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rd: u32, rt: u32) -> u32 {
+            mmi(0, rt, rd, $sa, $funct)
+        })*
+    };
+}
+mmi_one_source!(
+    pext5 = (0x08, 0x1E),
+    ppac5 = (0x08, 0x1F),
+    pabsw = (0x28, 0x01),
+    pabsh = (0x28, 0x05),
+    pexeh = (0x09, 0x1A),
+    prevh = (0x09, 0x1B),
+    pexew = (0x09, 0x1E),
+    prot3w = (0x09, 0x1F),
+    pexch = (0x29, 0x1A),
+    pcpyh = (0x29, 0x1B),
+    pexcw = (0x29, 0x1E),
+);
+
+/// `name(rd, rt, sa)`
+macro_rules! mmi_shifts {
+    ($($name:ident = $funct:literal),* $(,)?) => {
+        $(pub fn $name(rd: u32, rt: u32, sa: u32) -> u32 {
+            mmi(0, rt, rd, sa, $funct)
+        })*
+    };
+}
+mmi_shifts!(psllh = 0x34, psrlh = 0x36, psrah = 0x37, psllw = 0x3C, psrlw = 0x3E, psraw = 0x3F);
+
+/// `name(rd, rt, rs)`
+macro_rules! mmi_variable_shifts {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rd: u32, rt: u32, rs: u32) -> u32 {
+            mmi(rs, rt, rd, $sa, $funct)
+        })*
+    };
+}
+mmi_variable_shifts!(psllvw = (0x09, 0x02), psrlvw = (0x09, 0x03), psravw = (0x29, 0x03));
+
+/// `name(rs, rt)`
+macro_rules! mmi_divides {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rs: u32, rt: u32) -> u32 {
+            mmi(rs, rt, 0, $sa, $funct)
+        })*
+    };
+}
+mmi_divides!(div1 = (0x1A, 0), divu1 = (0x1B, 0), pdivw = (0x09, 0x0D), pdivuw = (0x29, 0x0D), pdivbw = (0x09, 0x1D));
+
+/// `name(rd)`: reads HI/LO.
+macro_rules! mmi_from_hi_lo {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rd: u32) -> u32 {
+            mmi(0, 0, rd, $sa, $funct)
+        })*
+    };
+}
+mmi_from_hi_lo!(
+    mfhi1 = (0x10, 0),
+    mflo1 = (0x12, 0),
+    pmfhi = (0x09, 0x08),
+    pmflo = (0x09, 0x09),
+    pmfhl_lw = (0x30, 0),
+    pmfhl_uw = (0x30, 1),
+    pmfhl_slw = (0x30, 2),
+    pmfhl_lh = (0x30, 3),
+    pmfhl_sh = (0x30, 4),
+);
+
+/// `name(rs)`: writes HI/LO.
+macro_rules! mmi_to_hi_lo {
+    ($($name:ident = ($funct:literal, $sa:literal)),* $(,)?) => {
+        $(pub fn $name(rs: u32) -> u32 {
+            mmi(rs, 0, 0, $sa, $funct)
+        })*
+    };
+}
+mmi_to_hi_lo!(mthi1 = (0x11, 0), mtlo1 = (0x13, 0), pmthi = (0x29, 0x08), pmtlo = (0x29, 0x09), pmthl_lw = (0x31, 0));
+
+pub fn plzcw(rd: u32, rs: u32) -> u32 {
+    mmi(rs, 0, rd, 0, 0x04)
 }

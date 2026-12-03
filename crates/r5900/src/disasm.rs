@@ -15,7 +15,9 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         Or | Daddu if insn.rt() == 0 => format!("move {rd}, {rs}"),
         Beq if insn.rs() == 0 && insn.rt() == 0 => format!("b 0x{branch:08X}"),
         Jalr if insn.rd() == 31 => format!("jalr {rs}"),
-        Mult | Multu if insn.rd() == 0 => format!("{name} {rs}, {rt}"),
+        Mult | Multu | Mult1 | Multu1 | Madd | Maddu | Madd1 | Maddu1 if insn.rd() == 0 => {
+            format!("{name} {rs}, {rt}")
+        }
         Sync if sa & 0x10 != 0 => "sync.p".into(),
 
         Add | Addu | Sub | Subu | And | Or | Xor | Nor | Slt | Sltu | Dadd | Daddu | Dsub | Dsubu | Movz | Movn
@@ -57,6 +59,22 @@ pub fn disassemble(insn: Insn, pc: u32) -> String {
         Cfc1 | Ctc1 => format!("{name} {rt}, ${fs}"),
         Mfc0 | Mtc0 => format!("{name} {rt}, ${}", insn.rd()),
 
-        Cop2 | Mmi | Unknown => format!(".word 0x{:08X}", insn.0),
+        Mult1 | Multu1 | Madd | Maddu | Madd1 | Maddu1 | Paddw | Psubw | Pcgtw | Pmaxw | Paddh | Psubh | Pcgth
+        | Pmaxh | Paddb | Psubb | Pcgtb | Paddsw | Psubsw | Pextlw | Ppacw | Paddsh | Psubsh | Pextlh | Ppach
+        | Paddsb | Psubsb | Pextlb | Ppacb | Pceqw | Pminw | Padsbh | Pceqh | Pminh | Pceqb | Padduw | Psubuw
+        | Pextuw | Padduh | Psubuh | Pextuh | Paddub | Psubub | Pextub | Qfsrv | Pmaddw | Pmsubw | Pinth | Pmultw
+        | Pcpyld | Pmaddh | Phmadh | Pand | Pxor | Pmsubh | Phmsbh | Pmulth | Pmadduw | Pinteh | Pmultuw | Pcpyud
+        | Por | Pnor => format!("{name} {rd}, {rs}, {rt}"),
+        Pabsw | Pabsh | Pext5 | Ppac5 | Pexeh | Prevh | Pexew | Prot3w | Pexch | Pcpyh | Pexcw => {
+            format!("{name} {rd}, {rt}")
+        }
+        Plzcw => format!("{name} {rd}, {rs}"),
+        Psllh | Psrlh | Psrah | Psllw | Psrlw | Psraw => format!("{name} {rd}, {rt}, {sa}"),
+        Psllvw | Psrlvw | Psravw => format!("{name} {rd}, {rt}, {rs}"),
+        Mfhi1 | Mflo1 | Pmfhi | Pmflo | PmfhlLw | PmfhlUw | PmfhlSlw | PmfhlLh | PmfhlSh => format!("{name} {rd}"),
+        Mthi1 | Mtlo1 | Pmthi | Pmtlo | PmthlLw => format!("{name} {rs}"),
+        Div1 | Divu1 | Pdivw | Pdivuw | Pdivbw => format!("{name} {rs}, {rt}"),
+
+        Cop2 | Unknown => format!(".word 0x{:08X}", insn.0),
     }
 }

@@ -58,8 +58,36 @@ opcodes! {
     MulaS => "mula.s", MaddS => "madd.s", MsubS => "msub.s", MaddaS => "madda.s", MsubaS => "msuba.s",
     CvtWS => "cvt.w.s", MaxS => "max.s", MinS => "min.s",
     CfS => "c.f.s", CEqS => "c.eq.s", CLtS => "c.lt.s", CLeS => "c.le.s", CvtSW => "cvt.s.w",
+    // MMI: second multiply pipeline (HI1/LO1)
+    Madd => "madd", Maddu => "maddu", Madd1 => "madd1", Maddu1 => "maddu1",
+    Mult1 => "mult1", Multu1 => "multu1", Div1 => "div1", Divu1 => "divu1",
+    Mfhi1 => "mfhi1", Mthi1 => "mthi1", Mflo1 => "mflo1", Mtlo1 => "mtlo1",
+    // MMI: parallel (128-bit) instructions
+    Plzcw => "plzcw",
+    PmfhlLw => "pmfhl.lw", PmfhlUw => "pmfhl.uw", PmfhlSlw => "pmfhl.slw", PmfhlLh => "pmfhl.lh",
+    PmfhlSh => "pmfhl.sh", PmthlLw => "pmthl.lw",
+    Psllh => "psllh", Psrlh => "psrlh", Psrah => "psrah", Psllw => "psllw", Psrlw => "psrlw", Psraw => "psraw",
+    Paddw => "paddw", Psubw => "psubw", Pcgtw => "pcgtw", Pmaxw => "pmaxw",
+    Paddh => "paddh", Psubh => "psubh", Pcgth => "pcgth", Pmaxh => "pmaxh",
+    Paddb => "paddb", Psubb => "psubb", Pcgtb => "pcgtb",
+    Paddsw => "paddsw", Psubsw => "psubsw", Pextlw => "pextlw", Ppacw => "ppacw",
+    Paddsh => "paddsh", Psubsh => "psubsh", Pextlh => "pextlh", Ppach => "ppach",
+    Paddsb => "paddsb", Psubsb => "psubsb", Pextlb => "pextlb", Ppacb => "ppacb",
+    Pext5 => "pext5", Ppac5 => "ppac5",
+    Pabsw => "pabsw", Pceqw => "pceqw", Pminw => "pminw",
+    Padsbh => "padsbh", Pabsh => "pabsh", Pceqh => "pceqh", Pminh => "pminh", Pceqb => "pceqb",
+    Padduw => "padduw", Psubuw => "psubuw", Pextuw => "pextuw",
+    Padduh => "padduh", Psubuh => "psubuh", Pextuh => "pextuh",
+    Paddub => "paddub", Psubub => "psubub", Pextub => "pextub", Qfsrv => "qfsrv",
+    Pmaddw => "pmaddw", Psllvw => "psllvw", Psrlvw => "psrlvw", Pmsubw => "pmsubw",
+    Pmfhi => "pmfhi", Pmflo => "pmflo", Pinth => "pinth", Pmultw => "pmultw", Pdivw => "pdivw", Pcpyld => "pcpyld",
+    Pmaddh => "pmaddh", Phmadh => "phmadh", Pand => "pand", Pxor => "pxor", Pmsubh => "pmsubh", Phmsbh => "phmsbh",
+    Pexeh => "pexeh", Prevh => "prevh", Pmulth => "pmulth", Pdivbw => "pdivbw", Pexew => "pexew", Prot3w => "prot3w",
+    Pmadduw => "pmadduw", Psravw => "psravw", Pmthi => "pmthi", Pmtlo => "pmtlo", Pinteh => "pinteh",
+    Pmultuw => "pmultuw", Pdivuw => "pdivuw", Pcpyud => "pcpyud", Por => "por", Pnor => "pnor",
+    Pexch => "pexch", Pcpyh => "pcpyh", Pexcw => "pexcw",
     // Not decoded further yet
-    Cop2 => "cop2", Mmi => "mmi",
+    Cop2 => "cop2",
     Unknown => "unknown",
 }
 
@@ -92,7 +120,7 @@ impl Insn {
             0x19 => Daddiu,
             0x1A => Ldl,
             0x1B => Ldr,
-            0x1C => Mmi,
+            0x1C => mmi(self),
             0x1E => Lq,
             0x1F => Sq,
             0x20 => Lb,
@@ -267,6 +295,147 @@ fn fpu(fmt: usize, funct: u32) -> Opcode {
         (0x10, 0x34) => CLtS,
         (0x10, 0x36) => CLeS,
         (0x14, 0x20) => CvtSW,
+        _ => Unknown,
+    }
+}
+
+/// MMI (primary opcode 0x1C). Four sub-tables (MMI0-3) are selected by the
+/// function field and indexed by the `sa` field.
+fn mmi(insn: Insn) -> Opcode {
+    use Opcode::*;
+    match insn.funct() {
+        0x00 => Madd,
+        0x01 => Maddu,
+        0x04 => Plzcw,
+        0x08 => mmi0(insn.sa()),
+        0x09 => mmi2(insn.sa()),
+        0x10 => Mfhi1,
+        0x11 => Mthi1,
+        0x12 => Mflo1,
+        0x13 => Mtlo1,
+        0x18 => Mult1,
+        0x19 => Multu1,
+        0x1A => Div1,
+        0x1B => Divu1,
+        0x20 => Madd1,
+        0x21 => Maddu1,
+        0x28 => mmi1(insn.sa()),
+        0x29 => mmi3(insn.sa()),
+        // PMFHL/PMTHL take their format (LW, UW...) in the sa field.
+        0x30 => [PmfhlLw, PmfhlUw, PmfhlSlw, PmfhlLh, PmfhlSh].get(insn.sa() as usize).copied().unwrap_or(Unknown),
+        0x31 if insn.sa() == 0 => PmthlLw,
+        0x34 => Psllh,
+        0x36 => Psrlh,
+        0x37 => Psrah,
+        0x3C => Psllw,
+        0x3E => Psrlw,
+        0x3F => Psraw,
+        _ => Unknown,
+    }
+}
+
+fn mmi0(sub: u32) -> Opcode {
+    use Opcode::*;
+    match sub {
+        0x00 => Paddw,
+        0x01 => Psubw,
+        0x02 => Pcgtw,
+        0x03 => Pmaxw,
+        0x04 => Paddh,
+        0x05 => Psubh,
+        0x06 => Pcgth,
+        0x07 => Pmaxh,
+        0x08 => Paddb,
+        0x09 => Psubb,
+        0x0A => Pcgtb,
+        0x10 => Paddsw,
+        0x11 => Psubsw,
+        0x12 => Pextlw,
+        0x13 => Ppacw,
+        0x14 => Paddsh,
+        0x15 => Psubsh,
+        0x16 => Pextlh,
+        0x17 => Ppach,
+        0x18 => Paddsb,
+        0x19 => Psubsb,
+        0x1A => Pextlb,
+        0x1B => Ppacb,
+        0x1E => Pext5,
+        0x1F => Ppac5,
+        _ => Unknown,
+    }
+}
+
+fn mmi1(sub: u32) -> Opcode {
+    use Opcode::*;
+    match sub {
+        0x01 => Pabsw,
+        0x02 => Pceqw,
+        0x03 => Pminw,
+        0x04 => Padsbh,
+        0x05 => Pabsh,
+        0x06 => Pceqh,
+        0x07 => Pminh,
+        0x0A => Pceqb,
+        0x10 => Padduw,
+        0x11 => Psubuw,
+        0x12 => Pextuw,
+        0x14 => Padduh,
+        0x15 => Psubuh,
+        0x16 => Pextuh,
+        0x18 => Paddub,
+        0x19 => Psubub,
+        0x1A => Pextub,
+        0x1B => Qfsrv,
+        _ => Unknown,
+    }
+}
+
+fn mmi2(sub: u32) -> Opcode {
+    use Opcode::*;
+    match sub {
+        0x00 => Pmaddw,
+        0x02 => Psllvw,
+        0x03 => Psrlvw,
+        0x04 => Pmsubw,
+        0x08 => Pmfhi,
+        0x09 => Pmflo,
+        0x0A => Pinth,
+        0x0C => Pmultw,
+        0x0D => Pdivw,
+        0x0E => Pcpyld,
+        0x10 => Pmaddh,
+        0x11 => Phmadh,
+        0x12 => Pand,
+        0x13 => Pxor,
+        0x14 => Pmsubh,
+        0x15 => Phmsbh,
+        0x1A => Pexeh,
+        0x1B => Prevh,
+        0x1C => Pmulth,
+        0x1D => Pdivbw,
+        0x1E => Pexew,
+        0x1F => Prot3w,
+        _ => Unknown,
+    }
+}
+
+fn mmi3(sub: u32) -> Opcode {
+    use Opcode::*;
+    match sub {
+        0x00 => Pmadduw,
+        0x03 => Psravw,
+        0x08 => Pmthi,
+        0x09 => Pmtlo,
+        0x0A => Pinteh,
+        0x0C => Pmultuw,
+        0x0D => Pdivuw,
+        0x0E => Pcpyud,
+        0x12 => Por,
+        0x13 => Pnor,
+        0x1A => Pexch,
+        0x1B => Pcpyh,
+        0x1E => Pexcw,
         _ => Unknown,
     }
 }
