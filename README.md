@@ -8,9 +8,9 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
 > the memory card, skips the movies (they are not played yet), then loops through the
 > title screen and its demo as if nobody pressed Start. A window shows what the GS
-> displays, which stays black: the game's textures arrive in GS memory (Tab shows it),
-> but nothing draws its sprites and triangles yet. That comes next, then controllers
-> and sound. See
+> displays: the logos and the title screen, drawn in software (Tab shows all of GS
+> memory instead). Next: controller input to get past the title screen, the VU1
+> microprograms for the 3D scenes, then sound. See
 > [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own

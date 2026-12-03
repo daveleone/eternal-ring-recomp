@@ -4,6 +4,7 @@ use super::Gs;
 use super::memory::psm;
 
 const PMODE: u32 = 0x1200_0000;
+const SMODE2: u32 = 0x1200_0020;
 const DISPFB1: u32 = 0x1200_0070;
 const DISPLAY1: u32 = 0x1200_0080;
 const DISPFB2: u32 = 0x1200_0090;
@@ -40,7 +41,11 @@ impl Gs {
         let (magh, magv) = ((display >> 23) as u32 & 0xF, (display >> 27) as u32 & 3);
         let (dw, dh) = ((display >> 32) as u32 & 0xFFF, (display >> 44) as u32 & 0x7FF);
         // DW counts video clock cycles, MAGH + 1 of them to a pixel.
-        let (width, height) = ((dw + 1) / (magh + 1), (dh + 1) / (magv + 1));
+        let (width, mut height) = ((dw + 1) / (magh + 1), (dh + 1) / (magv + 1));
+        // Interlaced frame mode: each field reads half the lines, one after another.
+        if self.privileged(SMODE2) & 3 == 3 {
+            height /= 2;
+        }
         Some(Frame::read(width, height, |x, y| {
             rgba(format, self.mem.read(format, bp, bw, (dbx + x) & 0x7FF, (dby + y) & 0x7FF))
         }))
@@ -68,7 +73,7 @@ fn rgba(format: u32, value: u32) -> u32 {
 mod tests {
     use super::*;
 
-    /// What this game sets: circuit 2, 640x448 PSMCT32 at page 0.
+    /// What this game sets: circuit 2, 640x224 PSMCT32 fields at page 0.
     #[test]
     fn reads_the_buffer_circuit_2_shows() {
         let mut gs = Gs::default();
@@ -79,6 +84,8 @@ mod tests {
         let frame = gs.display().unwrap();
         assert_eq!((frame.width, frame.height), (640, 448));
         assert_eq!(frame.pixels[640 * 448 - 1], 0xFF12_3456);
+        gs.write_privileged(SMODE2, 3);
+        assert_eq!(gs.display().unwrap().height, 224);
     }
 
     #[test]

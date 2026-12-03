@@ -1,14 +1,17 @@
-//! Graphics Synthesizer. Primitives are not drawn yet: each new kind is logged
-//! once, to show what the renderer will need.
+//! Graphics Synthesizer. Each new kind of primitive is logged once.
 
 mod display;
+mod draw;
 pub mod memory;
+mod texture;
 mod transfer;
 
 pub use display::Frame;
 
+use draw::{Draw, Vertex};
 use memory::{LocalMemory, psm};
 use std::collections::BTreeSet;
+use texture::Clut;
 use transfer::Transfer;
 
 pub const PRIVILEGED: u32 = 0x1200_0000;
@@ -22,12 +25,28 @@ pub mod reg {
     pub const XYZF2: u8 = 0x04;
     pub const XYZ2: u8 = 0x05;
     pub const TEX0_1: u8 = 0x06;
+    pub const TEX0_2: u8 = 0x07;
+    pub const CLAMP_1: u8 = 0x08;
     pub const FOG: u8 = 0x0A;
     pub const XYZF3: u8 = 0x0C;
     pub const XYZ3: u8 = 0x0D;
+    pub const TEX1_1: u8 = 0x14;
+    pub const TEX2_1: u8 = 0x16;
+    pub const TEX2_2: u8 = 0x17;
+    pub const XYOFFSET_1: u8 = 0x18;
     pub const PRMODECONT: u8 = 0x1A;
     pub const PRMODE: u8 = 0x1B;
+    pub const TEXCLUT: u8 = 0x1C;
+    pub const TEXA: u8 = 0x3B;
+    pub const FOGCOL: u8 = 0x3D;
+    pub const SCISSOR_1: u8 = 0x40;
     pub const ALPHA_1: u8 = 0x42;
+    pub const COLCLAMP: u8 = 0x46;
+    pub const TEST_1: u8 = 0x47;
+    pub const PABE: u8 = 0x49;
+    pub const FBA_1: u8 = 0x4A;
+    pub const FRAME_1: u8 = 0x4C;
+    pub const ZBUF_1: u8 = 0x4E;
     pub const BITBLTBUF: u8 = 0x50;
     pub const TRXPOS: u8 = 0x51;
     pub const TRXREG: u8 = 0x52;
@@ -50,7 +69,9 @@ pub struct Gs {
     regs: [u64; reg::COUNT],
     /// Set by ST in a PACKED GIF packet, used by the next RGBAQ.
     pub q: u32,
-    vertices: u32,
+    queue: [Vertex; 3],
+    queued: usize,
+    clut: Clut,
     transfer: Transfer,
     events: u64,
     logged: BTreeSet<String>,
@@ -64,7 +85,9 @@ impl Default for Gs {
             privileged: [0; PRIVILEGED_COUNT],
             regs: [0; reg::COUNT],
             q: 1.0f32.to_bits(),
-            vertices: 0,
+            queue: [Vertex::default(); 3],
+            queued: 0,
+            clut: Clut::default(),
             transfer: Transfer::default(),
             events: 0,
             logged: BTreeSet::new(),
@@ -103,9 +126,17 @@ impl Gs {
         };
         *slot = value;
         match r {
-            reg::PRIM => self.vertices = 0,
-            reg::XYZ2 | reg::XYZF2 => self.kick(),
-            reg::XYZ3 | reg::XYZF3 => self.vertices += 1,
+            reg::PRIM => self.queued = 0,
+            reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => self.vertex(r, value),
+            reg::TEX0_1 | reg::TEX0_2 => self.clut.load(&self.mem, value, self.reg(reg::TEXCLUT)),
+            reg::TEX2_1 | reg::TEX2_2 => {
+                // TEX2 sets TEX0's format and CLUT fields.
+                const FIELDS: u64 = 0x3F << 20 | !0 << 37;
+                let tex0 = &mut self.regs[usize::from(r - reg::TEX2_1 + reg::TEX0_1)];
+                *tex0 = *tex0 & !FIELDS | value & FIELDS;
+                let tex0 = *tex0;
+                self.clut.load(&self.mem, tex0, self.reg(reg::TEXCLUT));
+            }
             reg::TRXDIR => self.start_transfer(),
             reg::HWREG => self.image(&value.to_le_bytes()),
             reg::SIGNAL => self.events |= event::SIGNAL,
@@ -148,35 +179,63 @@ impl Gs {
         }
     }
 
-    fn kick(&mut self) {
-        self.vertices += 1;
+    /// XYZ2 and XYZF2 draw when the queue is full; XYZ3 and XYZF3 only queue.
+    fn vertex(&mut self, r: u8, value: u64) {
+        let (z, fog) = if matches!(r, reg::XYZF2 | reg::XYZF3) {
+            ((value >> 32) as u32 & 0xFF_FFFF, (value >> 56) as u8)
+        } else {
+            ((value >> 32) as u32, (self.reg(reg::FOG) >> 56) as u8)
+        };
+        let (rgbaq, st, uv) = (self.reg(reg::RGBAQ), self.reg(reg::ST), self.reg(reg::UV));
         let prim = self.reg(reg::PRIM);
-        let needed = match prim & 7 {
+        let kind = prim & 7;
+        let needed = match kind {
             0 => 1,
-            1 | 6 => 2,
-            2 => 2,
-            3 => 3,
-            4 | 5 => 3,
+            1 | 2 | 6 => 2,
+            3..=5 => 3,
             _ => return self.log_once("primitive of type 7, which does not exist".into()),
         };
-        if self.vertices < needed {
+        self.queue[self.queued] = Vertex {
+            x: value as i32 & 0xFFFF,
+            y: (value >> 16) as i32 & 0xFFFF,
+            z,
+            rgba: rgbaq as u32,
+            q: f32::from_bits((rgbaq >> 32) as u32),
+            s: f32::from_bits(st as u32),
+            t: f32::from_bits((st >> 32) as u32),
+            u: (uv & 0x3FFF) as f32 / 16.0,
+            v: ((uv >> 16) & 0x3FFF) as f32 / 16.0,
+            fog,
+        };
+        self.queued += 1;
+        if self.queued < needed {
             return;
         }
-        if matches!(prim & 7, 0 | 1 | 3 | 6) {
-            self.vertices = 0;
+        if matches!(r, reg::XYZ2 | reg::XYZF2) {
+            let attributes = if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { self.reg(reg::PRMODE) };
+            self.log_primitive(kind, attributes);
+            let q = self.queue[needed - 1].q;
+            Draw::new(&self.regs, &self.clut, attributes, q).primitive(&mut self.mem, kind, &self.queue[..needed]);
         }
-        let attributes = if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { self.reg(reg::PRMODE) };
+        match kind {
+            2 => (self.queue[0], self.queued) = (self.queue[1], 1),
+            4 => (self.queue[0], self.queue[1], self.queued) = (self.queue[1], self.queue[2], 2),
+            5 => (self.queue[1], self.queued) = (self.queue[2], 2),
+            _ => self.queued = 0,
+        }
+    }
+
+    fn log_primitive(&mut self, kind: u64, attributes: u64) {
         let context = (attributes >> 9) as u8 & 1;
         let textured = attributes & (1 << 4) != 0;
         let blended = attributes & (1 << 6) != 0;
         let key = (
-            prim & 7 | attributes & 0x1F8,
+            kind | attributes & 0x1F8,
             if textured { self.reg(reg::TEX0_1 + context) >> 20 } else { 0 },
             if blended { self.reg(reg::ALPHA_1 + context) } else { 0 },
         );
         if self.primitives.insert(key) {
-            let kind = describe_primitive(prim & 7, attributes, self);
-            eprintln!("[gs] first {kind}");
+            eprintln!("[gs] first {}", describe_primitive(kind, attributes, self));
         }
     }
 

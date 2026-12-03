@@ -2,6 +2,8 @@
 //! a block, each level ordered per format. A buffer is a base block and a
 //! width in 64-pixel units.
 
+use std::sync::OnceLock;
+
 pub mod psm {
     pub const CT32: u32 = 0x00;
     pub const CT24: u32 = 0x01;
@@ -101,38 +103,48 @@ struct Place {
     shift: u32,
 }
 
-fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
+/// A pixel's storage unit: a word, or a halfword, byte or nibble in the
+/// layouts that pack pixels more tightly.
+fn unit(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
     let z = if psm & 0x30 == 0x30 { Z_BLOCK_XOR } else { 0 };
     let block = |page: u32, in_page: u32| ((bp + page * 32 + in_page) ^ z) % BLOCKS;
     match psm {
         psm::CT16 | psm::Z16 | psm::CT16S | psm::Z16S => {
             let order = if matches!(psm, psm::CT16 | psm::Z16) { block16 } else { block16s };
-            let b = block((y >> 6) * bw + (x >> 6), order((x >> 4) & 3, (y >> 3) & 7));
-            let half = b * 128 + column16(x & 15, y & 7);
-            Place { word: (half >> 1) as usize, shift: (half & 1) * 16 }
+            block((y >> 6) * bw + (x >> 6), order((x >> 4) & 3, (y >> 3) & 7)) * 128 + column16(x & 15, y & 7)
         }
         psm::T8 => {
-            let b = block((y >> 6) * (bw >> 1) + (x >> 7), block32((x >> 4) & 7, (y >> 4) & 3));
-            let byte = b * 256 + column8(x & 15, y & 15);
-            Place { word: (byte >> 2) as usize, shift: (byte & 3) * 8 }
+            block((y >> 6) * (bw >> 1) + (x >> 7), block32((x >> 4) & 7, (y >> 4) & 3)) * 256 + column8(x & 15, y & 15)
         }
         psm::T4 => {
-            let b = block((y >> 7) * (bw >> 1) + (x >> 7), block16((x >> 5) & 3, (y >> 4) & 7));
-            let nibble = b * 512 + column4(x & 31, y & 15);
-            Place { word: (nibble >> 3) as usize, shift: (nibble & 7) * 4 }
+            block((y >> 7) * (bw >> 1) + (x >> 7), block16((x >> 5) & 3, (y >> 4) & 7)) * 512 + column4(x & 31, y & 15)
         }
         // Also T8H, T4HL and T4HH, which live in part of a 32-bit word.
-        _ => {
-            let b = block((y >> 5) * bw + (x >> 6), block32((x >> 3) & 7, (y >> 3) & 3));
-            let shift = match psm {
-                psm::T8H => 24,
-                psm::T4HL => 24,
-                psm::T4HH => 28,
-                _ => 0,
-            };
-            Place { word: (b * 64 + column32(x & 7, y & 7)) as usize, shift }
-        }
+        _ => block((y >> 5) * bw + (x >> 6), block32((x >> 3) & 7, (y >> 3) & 3)) * 64 + column32(x & 7, y & 7),
     }
+}
+
+/// log2 of the units in a word.
+fn unit_bits(psm: u32) -> u32 {
+    match psm {
+        psm::CT16 | psm::Z16 | psm::CT16S | psm::Z16S => 1,
+        psm::T8 => 2,
+        psm::T4 => 3,
+        _ => 0,
+    }
+}
+
+fn fixed_shift(psm: u32) -> u32 {
+    match psm {
+        psm::T8H | psm::T4HL => 24,
+        psm::T4HH => 28,
+        _ => 0,
+    }
+}
+
+fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
+    let (u, bits) = (unit(psm, bp, bw, x, y), unit_bits(psm));
+    Place { word: (u >> bits) as usize, shift: (u & ((1 << bits) - 1)) * (32 >> bits) + fixed_shift(psm) }
 }
 
 fn stored_bits(psm: u32) -> u32 {
@@ -152,6 +164,94 @@ pub struct LocalMemory {
 impl Default for LocalMemory {
     fn default() -> Self {
         LocalMemory { words: vec![0; WORDS].into_boxed_slice() }
+    }
+}
+
+const COORDS: usize = 2048;
+
+/// The layouts split into a row part and a column part that add up to the
+/// unit, so a buffer's addresses can come from two tables.
+struct Tables {
+    rows: Box<[u32]>,
+    /// 8- and 4-bit layouts have a second set, for the rows whose columns
+    /// swap halves.
+    columns: Box<[u32]>,
+}
+
+static TABLES: [[OnceLock<Tables>; 64]; 5] = [const { [const { OnceLock::new() }; 64] }; 5];
+
+/// Fast addressing for one buffer, for drawing.
+#[derive(Clone, Copy)]
+pub struct Swizzle {
+    tables: &'static Tables,
+    base: u32,
+    xor: u32,
+    swaps: bool,
+    unit_bits: u32,
+    shift: u32,
+    mask: u32,
+}
+
+impl Swizzle {
+    pub fn new(psm: u32, bp: u32, bw: u32) -> Self {
+        let (index, plain) = match psm {
+            psm::CT16 | psm::Z16 => (1, psm::CT16),
+            psm::CT16S | psm::Z16S => (2, psm::CT16S),
+            psm::T8 => (3, psm::T8),
+            psm::T4 => (4, psm::T4),
+            _ => (0, psm::CT32),
+        };
+        let tables = TABLES[index][bw as usize & 63].get_or_init(|| {
+            let sets = if index >= 3 { 2 } else { 1 };
+            Tables {
+                rows: (0..COORDS as u32).map(|y| unit(plain, 0, bw, 0, y)).collect(),
+                columns: (0..sets)
+                    .flat_map(|set| {
+                        (0..COORDS as u32)
+                            .map(move |x| unit(plain, 0, bw, x, set * 2).wrapping_sub(unit(plain, 0, bw, 0, set * 2)))
+                    })
+                    .collect(),
+            }
+        });
+        let bits = unit_bits(psm);
+        let per_block = 64 << bits;
+        Swizzle {
+            tables,
+            base: bp * per_block,
+            xor: if psm & 0x30 == 0x30 { Z_BLOCK_XOR * per_block } else { 0 },
+            swaps: index >= 3,
+            unit_bits: bits,
+            shift: fixed_shift(psm),
+            mask: stored_bits(psm),
+        }
+    }
+
+    #[inline]
+    fn place(&self, x: u32, y: u32) -> Place {
+        let (x, y) = (x as usize & (COORDS - 1), y as usize & (COORDS - 1));
+        let set = if self.swaps { ((y >> 2) ^ (y >> 1)) & 1 } else { 0 };
+        let u = self.base.wrapping_add(self.tables.rows[y]).wrapping_add(self.tables.columns[set * COORDS + x]);
+        let u = (u ^ self.xor) & (((WORDS as u32) << self.unit_bits) - 1);
+        let bits = self.unit_bits;
+        Place { word: (u >> bits) as usize, shift: (u & ((1 << bits) - 1)) * (32 >> bits) + self.shift }
+    }
+
+    #[inline]
+    pub fn read(&self, mem: &LocalMemory, x: u32, y: u32) -> u32 {
+        let p = self.place(x, y);
+        (mem.words[p.word] >> p.shift) & self.mask
+    }
+
+    #[inline]
+    pub fn write(&self, mem: &mut LocalMemory, x: u32, y: u32, value: u32) {
+        let p = self.place(x, y);
+        let word = &mut mem.words[p.word];
+        if self.mask == u32::MAX {
+            *word = value;
+        } else {
+            let mask = self.mask << p.shift;
+            *word = (*word & !mask) | ((value << p.shift) & mask);
+        }
     }
 }
 
@@ -231,6 +331,45 @@ mod tests {
         m.write(psm::T4, 0, 2, 3, 5, 0x7);
         assert_eq!(m.read(psm::T4, 0, 2, 3, 5), 0x7);
         assert_eq!(m.read(psm::T4, 0, 2, 2, 5), 0);
+    }
+
+    #[test]
+    fn swizzle_tables_match_the_formulas() {
+        let formats = [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z16,
+            psm::Z16S,
+        ];
+        let mut seed = 1u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for psm in formats {
+            for (bp, bw) in [(0, 1), (0x8C0, 10), (0x1A40, 16), (0x3FA0, 2), (0x3FF5, 7), (37, 63)] {
+                let s = Swizzle::new(psm, bp, bw);
+                for _ in 0..2000 {
+                    let (x, y) = (next() % 2048, next() % 2048);
+                    assert_eq!(
+                        s.place(x, y),
+                        place(psm, bp, bw, x, y),
+                        "{} bp {bp:#X} bw {bw} at ({x}, {y})",
+                        psm::name(psm)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

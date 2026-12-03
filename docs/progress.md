@@ -164,7 +164,21 @@
   coordinates; blended (Cs-0)*As+Cd or (0-Cs)*As+Cd) and gouraud triangles.
   Nothing draws them yet, so the picture stays black. VIF1 gets one MPG
   (VU1 code) at startup, and no VU1 calls on the title screen
-- [ ] Sprites and triangles drawn into GS memory
+- [x] Sprites and triangles drawn into GS memory, in software: points, lines,
+  triangles (strips and fans, flat or gouraud, top-left fill rule) and
+  sprites, with the vertex queue (XYZ3 queues without drawing). Textures in
+  every format, UV or STQ, point or bilinear, the four wrap modes, the
+  texture functions, and CLUTs loaded on TEX0/TEX2 writes as CLD asks (CSM1
+  and CSM2, CSA). Scissor, alpha test, destination alpha test, depth test
+  in every Z format, alpha blending with PABE, COLCLAMP and FBA, fog, and
+  FBMSK. Drawing uses per-format address tables (a row part plus a column
+  part), checked against the swizzle formulas. The game draws 640x224
+  fields (SMODE2 frame mode), and the display reads them at that height.
+  The FROM SOFTWARE logo and the title screen now show: the background
+  streams in as eight 640x32 strips, the menu is drawn subtractively.
+  Drawing costs about 6 ms a frame there, and the title keeps its 60 frames
+  a second
+- [ ] VU1 microprograms, for what the game draws past the title screen
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook
