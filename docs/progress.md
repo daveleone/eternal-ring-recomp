@@ -30,8 +30,18 @@
   does not translate yet. Startup stops at the tail call `j 0x001E6560`
   (0x001E6620): no known function starts there. It already runs on a bad stack,
   as SetupThread (syscall 60) is not implemented
+- [x] Function discovery: each function is followed to the return or jump
+  that nothing branches past; the code after it starts a new function, and so
+  does every `j` target (this GCC only uses `j` for tail calls). 3,612 functions
+  (was 1,718): 1,717 called, 48 tail called, 1,846 found after a return. Of the
+  1,895 not called, 1,333 are referenced by a pointer in data or code. All 80 jump tables are
+  resolved and become a C `switch`. `break` in delay slots is translated.
+  2,226 instructions left: 2,225 VU0, and one `beq` in the delay slot of an
+  empty function at 0x001D46DC. Startup now gets past the C++ constructors and
+  stops on the kernel: syscalls 60, 61, 100, 120, 18, 22 and 122 are not
+  implemented, and it loops calling syscall 122 (SifGetReg) in 0x001D4028,
+  waiting for the IOP
 - [ ] VU0 macro ops (COP2 incl. `lqc2`/`sqc2`)
-- [ ] Jump tables, function-pointer discovery
 - Milestone: compiles, reaches the main loop with stubbed syscalls
 
 ## Step 2: kernel and I/O replacements

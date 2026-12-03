@@ -18,7 +18,7 @@ pub struct Game {
     pub entry: u32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Recomp {
     pub text_start: u32,
     pub text_end: u32,
@@ -27,7 +27,6 @@ pub struct Recomp {
     #[serde(default)]
     pub function: Vec<Function>,
     #[serde(default)]
-    #[allow(dead_code)] // used once jump-table translation lands
     pub jump_table: Vec<JumpTable>,
 }
 
@@ -42,8 +41,8 @@ pub struct Function {
     pub name: Option<String>,
 }
 
+/// A jump table the analysis cannot find on its own.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)] // used once jump-table translation lands
 pub struct JumpTable {
     pub jr_address: u32,
     pub table_address: u32,

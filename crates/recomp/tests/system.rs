@@ -89,3 +89,13 @@ fn break_stops_with_its_code_and_address() {
     let out = stops("break_code", &[addiu(V0, ZERO, 1), brk(7)]);
     assert!(out.contains("break 7 at 00100004"), "{out}");
 }
+
+#[test]
+fn break_in_a_likely_delay_slot() {
+    // GCC's division by zero check: `beql divisor, zero, 1f; break 7; 1:`.
+    let p = Program::new(&[beql(A1, ZERO, 0, 2), brk(7), jr(RA), nop()]).build("break_delay_slot");
+
+    let out = p.stops(&State::default());
+    assert!(out.contains("break 7 at 00100004"), "{out}");
+    p.run(&State::default().reg(A1, 3));
+}

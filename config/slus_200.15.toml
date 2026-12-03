@@ -49,6 +49,7 @@ functions_per_file = 64
 # name = "main_loop"  # optional, for readability
 
 # Jump tables (switch statements) the analysis cannot resolve on its own.
+# `cargo xtask recomp` lists the `jr` it could not resolve.
 # [[recomp.jump_table]]
 # jr_address = 0x00123500
 # table_address = 0x00360000

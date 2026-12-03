@@ -2,11 +2,12 @@
 //!
 //! Branch conditions are evaluated before the delay slot, which may overwrite
 //! the registers being compared. Jumps within the function become `goto`,
-//! jumps to other functions become tail calls, and anything not known at
-//! translation time goes through `rt_call_indirect`.
+//! jumps to other functions become tail calls, jump tables become a `switch`
+//! of `goto`s, and anything not known at translation time goes through
+//! `rt_call_indirect`.
 
 use super::{Program, Stats, insn};
-use crate::analysis::Function;
+use crate::analysis::{Function, JumpTable};
 use r5900::{Cond, Flow, Insn, disassemble};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -23,9 +24,10 @@ fn labels(program: &Program, range: &Range<u32>) -> BTreeSet<u32> {
     let mut labels: BTreeSet<u32> = range
         .clone()
         .step_by(4)
-        .filter_map(|addr| match program.code.insn(addr).flow(addr) {
-            Flow::Branch { target, link: false, .. } | Flow::Jump { target, link: false } => Some(target),
-            _ => None,
+        .flat_map(|addr| match program.code.insn(addr).flow(addr) {
+            Flow::Branch { target, link: false, .. } | Flow::Jump { target, link: false } => vec![target],
+            Flow::JumpRegister { .. } => program.jump_tables.get(&addr).map(|t| t.targets.clone()).unwrap_or_default(),
+            _ => vec![],
         })
         .filter(|target| range.contains(target))
         .collect();
@@ -190,12 +192,29 @@ impl FunctionWriter<'_> {
             self.set_return_address(2, rd, addr);
         }
         self.delay_slot(addr, 2);
+        if let Some(table) = self.program.jump_tables.get(&addr) {
+            self.jump_table(table);
+        }
         self.line(2, format!("ctx->pc = 0x{addr:08X}u;"));
         self.line(2, "rt_call_indirect(ctx, target);");
         if link.is_none() {
             self.line(2, "return;");
         }
         self.line(1, "}");
+    }
+
+    /// Targets outside the function (never, after analysis) fall through to `rt_call_indirect`.
+    fn jump_table(&mut self, table: &JumpTable) {
+        let targets: BTreeSet<u32> = table.targets.iter().copied().filter(|t| self.range.contains(t)).collect();
+        self.line(
+            2,
+            format!("switch (target) {{ // jump table at 0x{:08X}, {} entries", table.table, table.targets.len()),
+        );
+        for target in targets {
+            self.line(2, format!("case 0x{target:08X}u: goto {};", label(target)));
+        }
+        self.line(2, "default: break;");
+        self.line(2, "}");
     }
 
     fn transfer(&self, from: u32, target: u32) -> String {
@@ -238,6 +257,8 @@ impl FunctionWriter<'_> {
         self.comment(indent, addr, insn);
         let (stmt, translated) = match insn.flow(addr) {
             Flow::Next => plain(addr, insn),
+            // GCC puts the `break 7` of a division by zero check there.
+            Flow::Break => (format!("rt_break(ctx, 0x{addr:08X}u, {});", insn.code()), true),
             // A jump in a delay slot is undefined behaviour on MIPS.
             _ => (unimplemented(addr, insn), false),
         };

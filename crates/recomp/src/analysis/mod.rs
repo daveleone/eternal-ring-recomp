@@ -1,19 +1,26 @@
 //! Finding functions in the code.
 //!
-//! First pass (what is here now): every call target (`JAL`, `BGEZAL`, ...),
-//! the entry point and the config's manual list each start a function; a
-//! function ends where the next one starts. That is crude but matches how the
-//! PS2's GCC lays out code.
+//! Function starts come from call targets (`JAL`, `BGEZAL`, ...), the entry
+//! point and the config. Each function is then followed from its start to
+//! find where it ends (see [`functions`]); that also finds functions only
+//! reached by tail calls or through pointers, and resolves switch statements
+//! compiled to jump tables (see [`jump_table`]).
 //!
-//! Still to do: functions only reached through pointers (scan data for
-//! addresses inside .text that land on plausible prologues), jump tables
-//! (resolve `lui/addiu/sll/addu/lw/jr` patterns), tail calls via `j`.
+//! Still to do: functions only reached through pointers that the sweep
+//! cannot tell apart from the code before them (after a call that never
+//! returns, or after an unresolved `jr`).
 
-use crate::config::Config;
+mod functions;
+mod jump_table;
+
 use anyhow::{Result, ensure};
-use r5900::{Flow, Insn};
+use r5900::Insn;
 use std::collections::BTreeMap;
 
+pub use functions::analyze;
+
+/// The executable's loaded segment. Instructions are only read inside the
+/// text range; data (jump tables) anywhere in the segment.
 pub struct Code<'a> {
     pub base: u32,
     bytes: &'a [u8],
@@ -40,11 +47,19 @@ impl<'a> Code<'a> {
     }
 
     pub fn get(&self, addr: u32) -> Option<Insn> {
-        if !self.contains(addr) || !addr.is_multiple_of(4) {
+        if !self.contains(addr) {
             return None;
         }
-        let o = (addr - self.base) as usize;
-        Some(Insn(u32::from_le_bytes(self.bytes[o..o + 4].try_into().ok()?)))
+        self.word(addr).map(Insn)
+    }
+
+    /// A word anywhere in the segment's file data; `None` outside it or unaligned.
+    pub fn word(&self, addr: u32) -> Option<u32> {
+        if !addr.is_multiple_of(4) {
+            return None;
+        }
+        let o = addr.checked_sub(self.base)? as usize;
+        Some(u32::from_le_bytes(self.bytes.get(o..o + 4)?.try_into().ok()?))
     }
 
     pub fn addrs(&self) -> impl Iterator<Item = u32> + '_ {
@@ -52,39 +67,46 @@ impl<'a> Code<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub start: u32,
     pub end: u32,
     pub name: Option<String>,
 }
 
-pub fn find_functions(code: &Code, entry: u32, config: &Config) -> Vec<Function> {
-    let mut starts: BTreeMap<u32, Option<String>> = BTreeMap::new();
-    starts.insert(entry, Some("entry".into()));
-    for addr in code.addrs() {
-        let target = match code.insn(addr).flow(addr) {
-            Flow::Jump { target, link: true } | Flow::Branch { target, link: true, .. } => target,
-            _ => continue,
-        };
-        if code.contains(target) {
-            starts.entry(target).or_insert(None);
-        }
-    }
-    let mut fixed_ends = BTreeMap::new();
-    for f in &config.recomp.function {
-        starts.insert(f.address, f.name.clone());
-        if let Some(size) = f.size {
-            fixed_ends.insert(f.address, f.address + size);
-        }
-    }
-    let list: Vec<(u32, Option<String>)> = starts.into_iter().collect();
-    list.iter()
-        .enumerate()
-        .map(|(i, (start, name))| {
-            let next = list.get(i + 1).map_or(code.end, |n| n.0);
-            let end = fixed_ends.get(start).copied().unwrap_or(next);
-            Function { start: *start, end, name: name.clone() }
-        })
-        .collect()
+/// A `jr` through a table of addresses inside its function (a `switch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpTable {
+    pub table: u32,
+    /// Entries in table order; may repeat.
+    pub targets: Vec<u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Analysis {
+    pub functions: Vec<Function>,
+    /// Keyed by the address of the `jr`.
+    pub jump_tables: BTreeMap<u32, JumpTable>,
+    pub report: Report,
+}
+
+/// What the analysis found, for the recompiler's summary.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Function starts by how they were found. A start found several ways
+    /// counts under the first: entry, config, call, tail call, after a return.
+    pub from_calls: usize,
+    pub from_config: usize,
+    pub from_tail_calls: usize,
+    pub after_returns: usize,
+    /// `jr` through a register other than `ra` that is not a resolved jump table.
+    pub unresolved_jumps: Vec<u32>,
+    /// Conditional branches to another function: (from, to). GCC does not
+    /// emit those, so each is a sign of a wrong boundary.
+    pub branches_out: Vec<(u32, u32)>,
+    /// Jumps and branches to addresses outside the code: (from, to).
+    pub outside_code: Vec<(u32, u32)>,
+    /// Functions that run into the next one instead of ending in a return or
+    /// jump (after a call that never returns, or a wrong boundary).
+    pub functions_falling_through: usize,
 }
