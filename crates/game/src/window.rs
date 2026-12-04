@@ -49,12 +49,17 @@ pub fn run(keyboard: Arc<Input>, game: impl FnOnce(VblankHook) -> Result<()> + S
 }
 
 fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&mut Gs) + Send + 'static {
+    let mut was_memory_view = false;
     move |gs: &mut Gs| {
-        let picture = if screen.memory_view.load(Ordering::Relaxed) {
+        let memory_view = screen.memory_view.load(Ordering::Relaxed);
+        let picture = if memory_view {
             Some((gs.memory_view(), 1.0))
         } else {
-            gs.display().map(|f| (f, DISPLAY_ASPECT))
+            // Coming back from the memory view, the picture is needed even unchanged.
+            let frame = if was_memory_view { gs.display() } else { gs.display_if_changed() };
+            frame.map(|f| (f, DISPLAY_ASPECT))
         };
+        was_memory_view = memory_view;
         if let Some(picture) = picture {
             *screen.frame.lock().unwrap() = Some(picture);
             let _ = proxy.send_event(Wake::Frame);

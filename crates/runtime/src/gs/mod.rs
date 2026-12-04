@@ -87,6 +87,9 @@ pub struct Gs {
     /// An empty batch, drawn before, to use again.
     spare: Option<Batch>,
     transfer: Transfer,
+    /// Pages written since the display was last read, and where it read.
+    changed: PageSet,
+    shown: Option<display::Shown>,
     /// What a local-to-host transfer has left for the EE to read.
     download: VecDeque<u128>,
     events: u64,
@@ -109,6 +112,8 @@ impl Default for Gs {
             drawing: None,
             spare: None,
             transfer: Transfer::default(),
+            changed: PageSet::default(),
+            shown: None,
             download: VecDeque::new(),
             events: 0,
             logged: BTreeSet::new(),
@@ -175,6 +180,7 @@ impl Gs {
 
     pub fn image(&mut self, data: &[u8]) {
         self.before_writing(self.transfer.pages);
+        self.changed.add(self.transfer.pages);
         if !self.transfer.push(&self.mem, data) {
             self.log_once("image data with no transfer to take it".into());
         }
@@ -223,6 +229,7 @@ impl Gs {
                     self.log_once(format!("copy from {} to {}", psm::name(spsm), psm::name(dpsm)));
                 }
                 transfer::local_to_local(&self.mem, buf, pos, size);
+                self.changed = PageSet::ALL;
             }
             _ => self.transfer = Transfer::default(),
         }
@@ -317,6 +324,7 @@ impl Gs {
         if f.texture.is_some_and(|t| written.clone().any(|&w| overlaps(t, w))) {
             // It samples what it draws: on one thread, in order.
             self.flush();
+            written.for_each(|&w| self.changed.add(w));
             let to = Target { mem: &self.mem, clut: &self.clut, rows: Rows::ALL };
             return primitive.draw.primitive(to, primitive.kind, &primitive.vertices);
         }
@@ -335,6 +343,7 @@ impl Gs {
         for pages in written {
             if !b.written.contains(pages) {
                 b.written.push(*pages);
+                self.changed.add(*pages);
             }
         }
         for bin in &mut b.bins[rows.first as usize / BIN_ROWS..=rows.last as usize / BIN_ROWS] {
@@ -475,6 +484,29 @@ fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
     n >= p || m >= p || (b + p - a % p) % p < n || (a + p - b % p) % p < m
 }
 
+/// One bit for each page of local memory.
+#[derive(Clone, Copy, Default)]
+struct PageSet([u64; memory::PAGES as usize / 64]);
+
+impl PageSet {
+    const ALL: PageSet = PageSet([u64::MAX; memory::PAGES as usize / 64]);
+
+    fn add(&mut self, run: (u32, u32)) {
+        for p in Self::each(run) {
+            self.0[p / 64] |= 1 << (p % 64);
+        }
+    }
+
+    fn any(&self, run: (u32, u32)) -> bool {
+        Self::each(run).any(|p| self.0[p / 64] & 1 << (p % 64) != 0)
+    }
+
+    /// The pages of a run, which wraps around local memory.
+    fn each((first, count): (u32, u32)) -> impl Iterator<Item = usize> {
+        (first..first + count.min(memory::PAGES)).map(|p| (p % memory::PAGES) as usize)
+    }
+}
+
 impl Default for Batch {
     fn default() -> Self {
         Batch {
@@ -572,6 +604,14 @@ mod tests {
         assert!(overlaps((510, 4), (1, 1)), "wraps to page 1");
         assert!(!overlaps((510, 2), (0, 5)));
         assert!(overlaps((5, 1), (0, 512)), "all of memory");
+    }
+
+    #[test]
+    fn page_sets_wrap_around_the_end_of_memory() {
+        let mut set = PageSet::default();
+        set.add((510, 4));
+        assert!(set.any((0, 1)) && set.any((511, 1)) && set.any((1, 3)));
+        assert!(!set.any((2, 508)));
     }
 
     /// Two GSs fed the same writes: one draws in batches, the other one

@@ -1,7 +1,7 @@
 //! Reading the displayed picture out of local memory, as the CRT circuits do.
 
-use super::Gs;
-use super::memory::{self, psm};
+use super::memory::{self, Swizzle, psm};
+use super::{Gs, PageSet};
 
 const PMODE: u32 = 0x1200_0000;
 const SMODE2: u32 = 0x1200_0020;
@@ -20,8 +20,27 @@ pub struct Frame {
 
 impl Frame {
     fn read(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Self {
-        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| pixel(x, y)).collect();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            pixels.extend((0..width).map(|x| pixel(x, y)));
+        }
         Frame { width, height, pixels }
+    }
+}
+
+/// The area of local memory the picture comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shown {
+    format: u32,
+    bp: u32,
+    bw: u32,
+    at: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Shown {
+    fn pages(&self) -> (u32, u32) {
+        memory::area_pages(self.format, self.bp, self.bw, self.at, self.size)
     }
 }
 
@@ -29,6 +48,30 @@ impl Gs {
     /// When both circuits are on, circuit 1: merging is not done yet. Waits
     /// for whatever still draws into the displayed area.
     pub fn display(&mut self) -> Option<Frame> {
+        let shown = self.shown()?;
+        Some(self.read_shown(shown))
+    }
+
+    /// The picture, unless it is the one the last read gave: the same area,
+    /// with nothing written into its pages since.
+    pub fn display_if_changed(&mut self) -> Option<Frame> {
+        let shown = self.shown()?;
+        if self.shown == Some(shown) && !self.changed.any(shown.pages()) {
+            return None;
+        }
+        Some(self.read_shown(shown))
+    }
+
+    fn read_shown(&mut self, s: Shown) -> Frame {
+        self.before_reading(s.pages());
+        self.shown = Some(s);
+        self.changed = PageSet::default();
+        let from = Swizzle::new(s.format, s.bp, s.bw);
+        let ((x0, y0), (width, height)) = (s.at, s.size);
+        Frame::read(width, height, |x, y| rgba(s.format, from.read(&self.mem, x0 + x, y0 + y)))
+    }
+
+    fn shown(&self) -> Option<Shown> {
         let pmode = self.privileged(PMODE);
         let (dispfb, display) = match pmode & 3 {
             0 => return None,
@@ -47,10 +90,7 @@ impl Gs {
         if self.privileged(SMODE2) & 3 == 3 {
             height /= 2;
         }
-        self.before_reading(memory::area_pages(format, bp, bw, (dbx, dby), (width, height)));
-        Some(Frame::read(width, height, |x, y| {
-            rgba(format, self.mem.read(format, bp, bw, (dbx + x) & 0x7FF, (dby + y) & 0x7FF))
-        }))
+        Some(Shown { format, bp, bw, at: (dbx, dby), size: (width, height) })
     }
 
     pub fn memory_view(&mut self) -> Frame {
@@ -116,6 +156,39 @@ mod tests {
         sprite(&mut gs, 200);
         gs.display();
         assert!(gs.drawing.is_some(), "drawing elsewhere goes on");
+    }
+
+    #[test]
+    fn a_picture_is_read_again_only_once_it_changes() {
+        let mut gs = Gs::default();
+        gs.write_privileged(PMODE, 0x66);
+        gs.write_privileged(DISPFB2, 0x1400);
+        gs.write_privileged(DISPLAY2, 0x001B_F9FF_0183_227C);
+        let sprite = |gs: &mut Gs, fbp: u64| {
+            gs.write(reg::FRAME_1, fbp | 10 << 16);
+            gs.write(reg::ZBUF_1, 1 << 32);
+            gs.write(reg::SCISSOR_1, 639 << 16 | 447 << 48);
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::XYZ2, 0);
+            gs.write(reg::XYZ2, 256 | 256 << 16);
+        };
+        assert!(gs.display_if_changed().is_some());
+        assert!(gs.display_if_changed().is_none());
+        sprite(&mut gs, 200);
+        assert!(gs.display_if_changed().is_none(), "drawn elsewhere");
+        sprite(&mut gs, 0);
+        assert!(gs.display_if_changed().is_some(), "drawn into it, still queued");
+        // A 2x1 upload to (4, 0) of the picture.
+        gs.write(reg::BITBLTBUF, 10 << 48);
+        gs.write(reg::TRXPOS, 4 << 32);
+        gs.write(reg::TRXREG, 2 | 1 << 32);
+        gs.write(reg::TRXDIR, 0);
+        gs.write(reg::HWREG, 0x2222_2222_1111_1111);
+        assert_eq!(gs.display_if_changed().unwrap().pixels[4], 0xFF11_1111);
+        assert!(gs.display_if_changed().is_none());
+        gs.write_privileged(DISPFB2, 0x1400 | 200);
+        assert!(gs.display_if_changed().is_some(), "another buffer");
+        assert!(gs.display().is_some(), "read anyway");
     }
 
     #[test]
