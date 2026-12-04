@@ -6,11 +6,11 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > of the instructions in the game's functions, and the result compiles and starts running.
 > Startup gets through the IOP and CD/DVD setup, reads the game's data table from
 > `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
-> the memory card, skips the movies (they are not played yet), then loops through the
-> title screen and its demo as if nobody pressed Start. A window shows what the GS
-> displays: the logos and the title screen, drawn in software (Tab shows all of GS
-> memory instead). Next: controller input to get past the title screen, the VU1
-> microprograms for the 3D scenes, then sound. See
+> the memory card and skips the movies (they are not played yet). A window shows what
+> the GS displays, drawn in software: the logos, the title screen and, after New Game,
+> the opening scene on the boat (the sea is still missing). The keyboard or a gamepad
+> plays the controller. Next: GS readback for the screen transitions, the VU1
+> microprograms for the rest of the 3D scenes, then sound. See
 > [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
@@ -38,6 +38,20 @@ cargo xtask run
 ```
 
 `cargo xtask run --headless` runs without a window, logging only.
+
+## Controls
+
+A DualShock 2 in the first controller port. Any gamepad works through [gilrs](https://crates.io/crates/gilrs);
+the last one used drives the controller. On the keyboard (by key position, so other
+layouts get the same shape):
+
+| PS2 | Key | PS2 | Key |
+|---|---|---|---|
+| D-pad | arrow keys | L1 / R1 | Q / W |
+| Cross / Circle | Z / X | L2 / R2 | 1 / 2 |
+| Square / Triangle | A / S | Start / Select | Enter / Backspace |
+
+Tab switches the window between the picture and all of GS memory.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
 elsewhere): each save is a directory in it, as on a real card.

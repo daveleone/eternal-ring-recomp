@@ -129,6 +129,7 @@ pub fn call(ctx: &mut Ctx, rt: &mut Runtime) {
     rt.mem.write32(client + client::END_PARAM, end_param);
 
     let reply = match call.server {
+        0x8000_0100 | 0x8000_0101 => rt.sif.pad.call(&mut rt.mem, &call),
         0x8000_0400 => rt.sif.mc.call(&mut rt.mem, &call),
         0x8000_0592..=0x8000_059A => rt.sif.cdvd.call(&mut rt.mem, &call),
         _ => Reply::Unhandled,
@@ -244,6 +245,11 @@ mod tests {
         rt.mem.write32(0x0001_0000, 0);
         call(&mut ctx(&[CLIENT, 0, 0, 0x0001_0010, 4, 0x0001_0000, 4, 0]), &mut rt);
         assert_eq!(rt.mem.read32(0x0001_0000), 2, "sceCdDiskReady: ready");
+
+        bind(&mut ctx(&[CLIENT, 0x8000_0100, 0]), &mut rt);
+        rt.mem.write32(0x0001_0100, 18);
+        call(&mut ctx(&[CLIENT, 1, 0, 0x0001_0100, 128, 0x0001_0100, 128, 0]), &mut rt);
+        assert!(rt.mem.read32(0x0001_010C) >= 0x204, "libpad's version check");
     }
 
     #[test]

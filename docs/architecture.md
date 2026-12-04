@@ -41,7 +41,7 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 | `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started; VIF1 only passes DIRECT data on for now |
 | `vu` | VU1 microprograms (4 of them) | Hand translation, checked against an interpreter |
 | `gs` | Graphics | Local memory, transfers and a software rasterizer in Rust. The window (wgpu) is in `crates/game` |
-| `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card |
+| `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card. Keyboard and gamepad (gilrs) input is read in `crates/game` |
 | `audio` | Music, sound effects, voice | Original sound modules on an IOP interpreter + SPU2 |
 | `fmv` | .PSS cutscenes | Hooked and played with ffmpeg |
 

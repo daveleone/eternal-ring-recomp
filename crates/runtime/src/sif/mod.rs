@@ -5,7 +5,7 @@
 //! | Module             | Replacement                                    |
 //! |--------------------|------------------------------------------------|
 //! | cdvdman (kernel)   | reads from the extracted files in `game/`      |
-//! | PADMAN + SIO2MAN   | controllers via gilrs / keyboard              |
+//! | PADMAN + SIO2MAN   | a DualShock 2: keyboard, or a gamepad (gilrs)  |
 //! | MCMAN + MCSERV     | memory card as files in `saves/mc0/`           |
 //! | FSIOPSND, LIBSD, SDRDRV, MODHSYN, MODMIDI | forwarded to `audio` |
 //!
@@ -15,6 +15,7 @@
 pub mod cdvd;
 mod dma;
 pub mod mc;
+pub mod pad;
 pub mod rpc;
 
 /// `SifGetReg`/`SifSetReg` numbers of the hardware registers (0x1000_F200...).
@@ -56,6 +57,7 @@ pub struct Sif {
     pub rpc: rpc::Rpc,
     pub cdvd: cdvd::Cdvd,
     pub mc: mc::Mc,
+    pub pad: pad::Pad,
 }
 
 impl Default for Sif {
@@ -69,6 +71,7 @@ impl Default for Sif {
             rpc: rpc::Rpc::default(),
             cdvd: cdvd::Cdvd::default(),
             mc: mc::Mc::default(),
+            pad: pad::Pad::default(),
         }
     }
 }

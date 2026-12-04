@@ -126,6 +126,7 @@ impl Runtime {
     }
 
     fn vblank(&mut self) {
+        self.sif.pad.vblank(&mut self.mem);
         if let Some(hook) = &mut self.on_vblank {
             hook(&self.gs);
         }

@@ -1,16 +1,18 @@
 //! The game's window. The game runs on its own thread and hands the picture
-//! over at every vblank. Tab switches to a view of all of GS memory.
+//! over at every vblank. The keyboard plays the controller; Tab switches to a
+//! view of all of GS memory.
 
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
 use runtime::gs::{Frame, Gs};
+use runtime::sif::pad::{Input, State, button};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const TITLE: &str = "Eternal Ring";
@@ -28,7 +30,7 @@ enum Wake {
     Exited(Result<(), String>),
 }
 
-pub fn run(game: impl FnOnce(VblankHook) -> Result<()> + Send + 'static) -> Result<()> {
+pub fn run(keyboard: Arc<Input>, game: impl FnOnce(VblankHook) -> Result<()> + Send + 'static) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
@@ -41,7 +43,7 @@ pub fn run(game: impl FnOnce(VblankHook) -> Result<()> + Send + 'static) -> Resu
         })
         .context("starting the game thread")?;
 
-    let mut app = App { screen, window: None, gpu: None, outcome: Ok(()) };
+    let mut app = App { screen, keyboard, held: 0, window: None, gpu: None, outcome: Ok(()) };
     event_loop.run_app(&mut app)?;
     app.outcome
 }
@@ -62,6 +64,8 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
 
 struct App {
     screen: Arc<Screen>,
+    keyboard: Arc<Input>,
+    held: u16,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     outcome: Result<()>,
@@ -81,7 +85,10 @@ impl ApplicationHandler<Wake> for App {
             Ok((window, gpu)) => {
                 self.window = Some(window);
                 self.gpu = Some(gpu);
-                eprintln!("[window] Tab switches between the picture and GS memory");
+                eprintln!(
+                    "[window] controller: arrows, Z cross, X circle, A square, S triangle, Q L1, W R1, \
+                     1 L2, 2 R2, Enter Start, Backspace Select. Tab switches to GS memory"
+                );
             }
             Err(e) => {
                 self.outcome = Err(e.context("setting up the window (`--headless` runs without one)"));
@@ -110,13 +117,21 @@ impl ApplicationHandler<Wake> for App {
             // The game thread cannot be stopped: end the process with it.
             WindowEvent::CloseRequested => std::process::exit(0),
             WindowEvent::Resized(size) => gpu.resize(size.width, size.height),
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent { logical_key: Key::Named(NamedKey::Tab), state: ElementState::Pressed, repeat: false, .. },
-                ..
-            } => {
-                let memory = !self.screen.memory_view.fetch_xor(true, Ordering::Relaxed);
-                window.set_title(if memory { "Eternal Ring: GS memory" } else { TITLE });
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, .. }, .. } => {
+                if let PhysicalKey::Code(code) = physical_key
+                    && let Some(bit) = key_button(code)
+                {
+                    self.held = if state == ElementState::Pressed { self.held | bit } else { self.held & !bit };
+                    self.keyboard.set(State { buttons: self.held, ..State::default() });
+                } else if logical_key == Key::Named(NamedKey::Tab) && state == ElementState::Pressed && !repeat {
+                    let memory = !self.screen.memory_view.fetch_xor(true, Ordering::Relaxed);
+                    window.set_title(if memory { "Eternal Ring: GS memory" } else { TITLE });
+                }
+            }
+            // Keys let go of elsewhere would stay held.
+            WindowEvent::Focused(false) => {
+                self.held = 0;
+                self.keyboard.set(State::default());
             }
             WindowEvent::RedrawRequested => {
                 if let Some((frame, aspect)) = self.screen.frame.lock().unwrap().take() {
@@ -130,6 +145,27 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
     }
+}
+
+/// By position, so other layouts get the same shape.
+fn key_button(code: KeyCode) -> Option<u16> {
+    Some(match code {
+        KeyCode::ArrowUp => button::UP,
+        KeyCode::ArrowDown => button::DOWN,
+        KeyCode::ArrowLeft => button::LEFT,
+        KeyCode::ArrowRight => button::RIGHT,
+        KeyCode::KeyZ => button::CROSS,
+        KeyCode::KeyX => button::CIRCLE,
+        KeyCode::KeyA => button::SQUARE,
+        KeyCode::KeyS => button::TRIANGLE,
+        KeyCode::KeyQ => button::L1,
+        KeyCode::KeyW => button::R1,
+        KeyCode::Digit1 => button::L2,
+        KeyCode::Digit2 => button::R2,
+        KeyCode::Enter => button::START,
+        KeyCode::Backspace => button::SELECT,
+        _ => return None,
+    })
 }
 
 const SHADER: &str = r"

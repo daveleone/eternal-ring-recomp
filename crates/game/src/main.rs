@@ -1,9 +1,12 @@
+mod gamepad;
 mod window;
 
 use anyhow::{Context, Result, bail};
+use runtime::sif::pad::Input;
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(has_game_code)]
 unsafe extern "C" {
@@ -53,13 +56,15 @@ fn main() -> Result<()> {
              Run `cargo xtask extract <your iso>` and `cargo xtask recomp` first, then rebuild."
         );
     }
+    let gamepad = gamepad::spawn();
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None);
+        return run(None, vec![gamepad]);
     }
-    window::run(|hook| run(Some(hook)))
+    let keyboard = Arc::new(Input::default());
+    window::run(keyboard.clone(), move |hook| run(Some(hook), vec![keyboard, gamepad]))
 }
 
-fn run(on_vblank: Option<VblankHook>) -> Result<()> {
+fn run(on_vblank: Option<VblankHook>, inputs: Vec<Arc<Input>>) -> Result<()> {
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"));
@@ -81,6 +86,9 @@ fn run(on_vblank: Option<VblankHook>) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../saves"));
     rt.sif.mc.insert(runtime::sif::mc::Card::open(&save_dir.join("mc0"))?);
+    for input in inputs {
+        rt.sif.pad.connect(input);
+    }
     if let Some(hook) = on_vblank {
         rt.on_vblank(hook);
     }
