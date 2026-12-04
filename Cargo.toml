@@ -7,6 +7,7 @@ members = [
     "crates/runtime",
     "crates/game",
     "crates/xtask",
+    "crates/vu1-check",
 ]
 default-members = ["crates/game"]
 
@@ -19,6 +20,7 @@ publish = false
 [workspace.dependencies]
 r5900 = { path = "crates/r5900" }
 formats = { path = "crates/formats" }
+recomp = { path = "crates/recomp" }
 runtime = { path = "crates/runtime" }
 anyhow = "1"
 corosensei = "0.3"

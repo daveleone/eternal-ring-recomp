@@ -214,7 +214,7 @@ pub(super) enum Lower {
     },
 }
 
-pub(super) fn decode(w: u32, pc: usize) -> Lower {
+pub(super) const fn decode(w: u32, pc: usize) -> Lower {
     use Lower::*;
     let (ft, fs) = (reg(w, 16) as u8, reg(w, 11) as u8);
     let (it, is) = (ft & 0xF, fs & 0xF);
@@ -223,9 +223,21 @@ pub(super) fn decode(w: u32, pc: usize) -> Lower {
     let imm15 = (((w >> 10) & 0x7800) | (w & 0x7FF)) as u16;
     let imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
     let imm24 = w & 0xFF_FFFF;
-    let target = (pc as isize + 1 + isize::from(imm11 as i16)).rem_euclid(CODE_SIZE as isize) as u16;
+    let target = (pc as isize + 1 + imm11 as i16 as isize).rem_euclid(CODE_SIZE as isize) as u16;
     let link = (pc + 2) as u16;
-    let branch = |cond| Branch { cond, is, it, target };
+    let cond = match w >> 25 {
+        0x20 => Some(Cond::Always),
+        0x28 => Some(Cond::Eq),
+        0x29 => Some(Cond::Ne),
+        0x2C => Some(Cond::Ltz),
+        0x2D => Some(Cond::Gtz),
+        0x2E => Some(Cond::Lez),
+        0x2F => Some(Cond::Gez),
+        _ => None,
+    };
+    if let Some(cond) = cond {
+        return Branch { cond, is, it, target };
+    }
     match w >> 25 {
         0x00 => Lq { ft, is, imm: imm11, dest: d },
         0x01 => Sq { fs, it, imm: imm11, dest: d },
@@ -245,16 +257,9 @@ pub(super) fn decode(w: u32, pc: usize) -> Lower {
         0x1A => FmAnd { it, is },
         0x1B => FmOr { it, is },
         0x1C => FcGet(it),
-        0x20 => branch(Cond::Always),
         0x21 => Bal { it, link, target },
         0x24 => Jr { is },
         0x25 => Jalr { it, is, link },
-        0x28 => branch(Cond::Eq),
-        0x29 => branch(Cond::Ne),
-        0x2C => branch(Cond::Ltz),
-        0x2D => branch(Cond::Gtz),
-        0x2E => branch(Cond::Lez),
-        0x2F => branch(Cond::Gez),
         0x40 => decode_op(w, ft, fs, d),
         op => Invalid { key: 0x100 | op, w },
     }
@@ -262,20 +267,22 @@ pub(super) fn decode(w: u32, pc: usize) -> Lower {
 
 /// Opcode 0x40: integer arithmetic, and a second opcode in bits 10-6 and
 /// 1-0 when bits 5-2 are all set.
-fn decode_op(w: u32, ft: u8, fs: u8, d: u32) -> Lower {
+const fn decode_op(w: u32, ft: u8, fs: u8, d: u32) -> Lower {
     use Lower::*;
     let (it, is, id) = (ft & 0xF, fs & 0xF, reg(w, 6) as u8 & 0xF);
     let (fsf, ftf) = (((w >> 21) & 3) as u8, ((w >> 23) & 3) as u8);
     let code = ((w >> 4) & 0x7C) | (w & 3);
-    let int = |op| Int { op, id, is, it };
-    match w & 0x3F {
-        0x30 => return int(self::Int::Add),
-        0x31 => return int(self::Int::Sub),
+    let op = match w & 0x3F {
+        0x30 => Some(self::Int::Add),
+        0x31 => Some(self::Int::Sub),
         0x32 => return AddImm { it, is, imm: ((((w >> 6) as i32) << 27) >> 27) as u16 },
-        0x34 => return int(self::Int::And),
-        0x35 => return int(self::Int::Or),
-        0x3C..=0x3F => {}
+        0x34 => Some(self::Int::And),
+        0x35 => Some(self::Int::Or),
+        0x3C..=0x3F => None,
         _ => return Invalid { key: 0x300 | code, w },
+    };
+    if let Some(op) = op {
+        return Int { op, id, is, it };
     }
     match code {
         // LNOP is a MOVE that writes nothing.
@@ -464,6 +471,7 @@ impl Vu1 {
 }
 
 /// ILW and ILWR read the first field dest selects.
+#[inline(always)]
 fn field(q: [u32; 4], dest: u32) -> u32 {
     (0..4).find(|k| dest & (8 >> k) != 0).map_or(0, |k| q[k])
 }

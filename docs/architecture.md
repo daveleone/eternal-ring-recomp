@@ -2,8 +2,9 @@
 
 ```
 your ISO ──xtask extract──► game/            (SLUS_200.15, IRX modules, ERDATA.BIN, videos)
-game/SLUS_200.15 + config ──recomp──► generated/*.c
+game/SLUS_200.15 + config ──recomp──► generated/*.c, generated/vu1.rs
 generated/*.c ──clang──┐
+generated/vu1.rs ──────┤
 crates/runtime (Rust) ─┴─► eternal-ring executable
 ```
 
@@ -20,6 +21,12 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
    `rt_unimplemented(ctx, pc, word)`, so the output always compiles and the
    runtime names the next instruction to implement.
 3. `generated/table.c` lists every function, sorted by address, for indirect calls.
+4. **VU1 programs** are taken from the MPG packets the game uploads at startup
+   and written to `generated/vu1.rs`, a block for each place a run can start:
+   the program's start, branch targets, and the pair after a branch or an end.
+   Each pair is a call to the interpreter's own code with the pair decoded at
+   compile time, so rustc keeps only what that pair does. A block runs to its
+   branch or end, and the next one is found by its address.
 
 ## The boundary between C and Rust
 
@@ -39,7 +46,7 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 | `intc` | Interrupt controller | Interrupts taken when translated code enters the runtime; handlers run like the kernel's |
 | `video` | Vertical blank timing, GS CSR | Host clock at the TV standard's field rate |
 | `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started; VIF1 fills VU1's memories, as much of a code's data at a time as a transfer holds, starts its programs, passes DIRECT data on, and reads GS memory back when FDR turns it around |
-| `vu` | VU1 microprograms (4 of them) | An interpreter of instruction pairs decoded as they are loaded, without a pipeline; XGKICK feeds GIF path 1 |
+| `vu` | VU1 microprograms (4 of them) | Compiled by recomp, and run that way while code memory holds them; otherwise an interpreter of instruction pairs decoded as they are loaded. No pipeline; XGKICK feeds GIF path 1 |
 | `gs` | Graphics | Local memory, transfers and a software rasterizer in Rust, which hands batches of primitives to several threads and goes on while they draw. The window (wgpu) is in `crates/game` |
 | `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card. Keyboard and gamepad (gilrs) input is read in `crates/game` |
 | `audio` | Music, sound effects, voice | Original sound modules on an IOP interpreter + SPU2 |

@@ -27,7 +27,9 @@ Four, linked in as `.DVP.overlay..*` sections:
 | 0x3000 | 0x490 | 146 |
 
 All four fit in VU1 micro memory at once. The game uploads them with VIF1 MPG
-at startup, from copies in `.vudata` (0x003527A0 to 0x00353D90).
+at startup, from copies in `.vudata` (0x003527A0 to 0x00353D90). The overlay
+sections' own bytes in the file are not the code, so recomp takes each
+program from those MPG packets.
 
 They look compiler-scheduled and software-pipelined, the way VCL writes them.
 The one the opening scene uses, at 0x1000, transforms a batch at TOP by a

@@ -226,8 +226,8 @@
   instructions at least), so this gives the same results. The opening
   scene now shows its sea, coast and surf, drawn by the program at 0x1000
 - [ ] Speed. The opening scene draws about 30,000 vertices a frame through
-  VU1 and runs at about 29 frames a second where the game wants 30 (it was
-  11, then 15, 20 and 25), and at about 28 in the window. The window
+  VU1 and runs at the 30 frames a second the game wants nearly all the
+  time, in the window too (it was 11, then 15, 20, 25 and 29). The window
   reads the picture only when it changed: the GS notes the pages drawing,
   uploads and copies write into, so a vblank between two frames reads
   nothing. A read takes about 0.9 ms where it took 2, in all 24 ms a
@@ -245,14 +245,19 @@
   and written once that batch is drawn, before the next one starts. CLUT
   loads and the display wait only for batches that touch their pages, or
   for held data, and help draw them; a primitive that samples what it
-  draws is drawn alone. Interpreting the
-  VU1 program takes about 12 ms a frame where it took 23 (some 12.5 ns an
-  instruction, from 24): each instruction pair is decoded once, when VIF1
-  loads it, with its branch target worked out, and FMAC operations work on
-  their four fields without branches. VIF1 unpacks a frame's 2.3 MB in about
-  0.5 ms where it took 8: UNPACK, MPG and DIRECT take as much of their data
-  as a transfer holds at once, not one word at a time, and V4-32 vectors,
-  nearly all of it, are copied as they are
+  draws is drawn alone. The game's four VU1 programs are compiled by recomp,
+  and the scene's takes about 7.5 ms a frame where interpreting it takes
+  12.5 (it took 23 before pairs were decoded as they are loaded), leaving
+  out the drawing its XGKICKs start. Each block is the interpreter's code
+  for its pairs, decoded at compile time, so the compiler keeps only what
+  each pair does; VU1 runs it where code memory still holds the program it
+  was compiled from, and interprets anything else (`ER_VU1_INTERPRET=1`
+  interprets everything). The interpreter decodes each instruction pair
+  once, when VIF1 loads it, with its branch target worked out, and FMAC
+  operations work on their four fields without branches. VIF1 unpacks a
+  frame's 2.3 MB in about 0.5 ms where it took 8: UNPACK, MPG and DIRECT
+  take as much of their data as a transfer holds at once, not one word at a
+  time, and V4-32 vectors, nearly all of it, are copied as they are
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook
