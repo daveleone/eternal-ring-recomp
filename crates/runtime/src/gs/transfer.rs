@@ -1,6 +1,6 @@
 //! Transfers into, within and out of local memory, as TRXDIR starts them.
 
-use super::memory::{LocalMemory, Swizzle, psm};
+use super::memory::{self, LocalMemory, Swizzle, psm};
 
 const COORD_MASK: u32 = 0x7FF;
 
@@ -18,20 +18,25 @@ pub struct Transfer {
     y: u32,
     partial: [u8; 4],
     partial_len: usize,
+    /// The pages an upload writes, as `memory::pages` gives them.
+    pub pages: (u32, u32),
 }
 
 impl Transfer {
     pub fn host_to_local(buf: u64, pos: u64, size: u64) -> Self {
         let (width, height) = (size as u32 & 0xFFF, (size >> 32) as u32 & 0xFFF);
         let psm = (buf >> 56) as u32 & 0x3F;
+        let (dbp, dbw) = ((buf >> 32) as u32 & 0x3FFF, (buf >> 48) as u32 & 0x3F);
+        let (x0, y0) = ((pos >> 32) as u32 & COORD_MASK, (pos >> 48) as u32 & COORD_MASK);
         Transfer {
             active: width > 0 && height > 0,
             psm,
-            at: Some(Swizzle::new(psm, (buf >> 32) as u32 & 0x3FFF, (buf >> 48) as u32 & 0x3F)),
-            x0: (pos >> 32) as u32 & COORD_MASK,
-            y0: (pos >> 48) as u32 & COORD_MASK,
+            at: Some(Swizzle::new(psm, dbp, dbw)),
+            x0,
+            y0,
             width,
             height,
+            pages: memory::area_pages(psm, dbp, dbw, (x0, y0), (width, height)),
             ..Transfer::default()
         }
     }

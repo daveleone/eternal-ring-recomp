@@ -1,9 +1,10 @@
 //! Texture sampling and the CLUT buffer.
 
-use super::memory::{LocalMemory, Swizzle, psm};
+use super::memory::{self, LocalMemory, Swizzle, psm};
 
 /// The GS's CLUT buffer: 512 halfwords. A 32-bit entry keeps its low half in
 /// the first 256 and its high half in the second.
+#[derive(Clone)]
 pub struct Clut {
     halves: [u16; 512],
     cbp: [u32; 2],
@@ -31,6 +32,17 @@ impl Clut {
                 n @ (4 | 5) => self.cbp[n as usize - 4] != cbp,
                 _ => false,
             }
+    }
+
+    /// The pages a load for this TEX0 reads.
+    pub fn pages(tex0: u64, texclut: u64) -> (u32, u32) {
+        let cbp = (tex0 >> 37) as u32 & 0x3FFF;
+        if tex0 & (1 << 55) != 0 {
+            let (cbw, cou, cov) = (texclut as u32 & 0x3F, (texclut >> 6) as u32 & 0x3F, (texclut >> 12) as u32 & 0x3FF);
+            memory::pages(psm::CT16, cbp, cbw, cou * 16 + 256, cov + 1)
+        } else {
+            memory::pages((tex0 >> 51) as u32 & 0xF, cbp, 1, 16, 16)
+        }
     }
 
     /// Loads what a TEX0 or TEX2 write asks for. A non-indexed format loads

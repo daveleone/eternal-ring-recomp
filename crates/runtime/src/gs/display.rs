@@ -1,7 +1,7 @@
 //! Reading the displayed picture out of local memory, as the CRT circuits do.
 
 use super::Gs;
-use super::memory::psm;
+use super::memory::{self, psm};
 
 const PMODE: u32 = 0x1200_0000;
 const SMODE2: u32 = 0x1200_0020;
@@ -26,8 +26,9 @@ impl Frame {
 }
 
 impl Gs {
-    /// When both circuits are on, circuit 1: merging is not done yet.
-    pub fn display(&self) -> Option<Frame> {
+    /// When both circuits are on, circuit 1: merging is not done yet. Waits
+    /// for whatever still draws into the displayed area.
+    pub fn display(&mut self) -> Option<Frame> {
         let pmode = self.privileged(PMODE);
         let (dispfb, display) = match pmode & 3 {
             0 => return None,
@@ -46,12 +47,14 @@ impl Gs {
         if self.privileged(SMODE2) & 3 == 3 {
             height /= 2;
         }
+        self.before_reading(memory::area_pages(format, bp, bw, (dbx, dby), (width, height)));
         Some(Frame::read(width, height, |x, y| {
             rgba(format, self.mem.read(format, bp, bw, (dbx + x) & 0x7FF, (dby + y) & 0x7FF))
         }))
     }
 
-    pub fn memory_view(&self) -> Frame {
+    pub fn memory_view(&mut self) -> Frame {
+        self.flush();
         Frame::read(1024, 1024, |x, y| rgba(psm::CT32, self.mem.read(psm::CT32, 0, 16, x, y)))
     }
 }
@@ -72,6 +75,7 @@ fn rgba(format: u32, value: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gs::reg;
 
     /// What this game sets: circuit 2, 640x224 PSMCT32 fields at page 0.
     #[test]
@@ -86,6 +90,32 @@ mod tests {
         assert_eq!(frame.pixels[640 * 448 - 1], 0xFF12_3456);
         gs.write_privileged(SMODE2, 3);
         assert_eq!(gs.display().unwrap().height, 224);
+    }
+
+    /// It waits for what draws into the picture, and only for that.
+    #[test]
+    fn display_waits_for_drawing_into_it() {
+        let mut gs = Gs::default();
+        gs.write_privileged(PMODE, 0x66);
+        gs.write_privileged(DISPFB2, 0x1400);
+        gs.write_privileged(DISPLAY2, 0x001B_F9FF_0183_227C);
+        // A flat 16x16 sprite into a 640-wide frame at page `fbp`, handed to
+        // the drawing threads.
+        let sprite = |gs: &mut Gs, fbp: u64| {
+            gs.write(reg::FRAME_1, fbp | 10 << 16);
+            gs.write(reg::ZBUF_1, 1 << 32);
+            gs.write(reg::SCISSOR_1, 639 << 16 | 447 << 48);
+            gs.write(reg::RGBAQ, 0x8011_2233);
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::XYZ2, 0);
+            gs.write(reg::XYZ2, 256 | 256 << 16);
+            gs.submit();
+        };
+        sprite(&mut gs, 0);
+        assert_eq!(gs.display().unwrap().pixels[0], rgba(psm::CT32, 0x8011_2233));
+        sprite(&mut gs, 200);
+        gs.display();
+        assert!(gs.drawing.is_some(), "drawing elsewhere goes on");
     }
 
     #[test]
