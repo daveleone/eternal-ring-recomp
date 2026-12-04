@@ -48,8 +48,8 @@ pub fn run(keyboard: Arc<Input>, game: impl FnOnce(VblankHook) -> Result<()> + S
     app.outcome
 }
 
-fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&Gs) + Send + 'static {
-    move |gs: &Gs| {
+fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&mut Gs) + Send + 'static {
+    move |gs: &mut Gs| {
         let picture = if screen.memory_view.load(Ordering::Relaxed) {
             Some((gs.memory_view(), 1.0))
         } else {

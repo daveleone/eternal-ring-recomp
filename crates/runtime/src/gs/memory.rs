@@ -149,20 +149,39 @@ fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
     Place { word: (u >> bits) as usize, shift: (u & ((1 << bits) - 1)) * (32 >> bits) + fixed_shift(psm) }
 }
 
-/// The pages a `width` by `height` buffer at block `bp` can touch: the first
-/// and how many, rounded out.
-pub fn pages(psm: u32, bp: u32, bw: u32, width: u32, height: u32) -> (u32, u32) {
-    let (pw, ph) = match unit_bits(psm) {
+/// A page's width and height in pixels.
+fn page_size(psm: u32) -> (u32, u32) {
+    match unit_bits(psm) {
         1 => (64, 64),
         2 => (128, 64),
         3 => (128, 128),
         _ => (64, 32),
-    };
+    }
+}
+
+/// The pages a `width` by `height` buffer at block `bp` can touch: the first
+/// and how many, rounded out.
+pub fn pages(psm: u32, bp: u32, bw: u32, width: u32, height: u32) -> (u32, u32) {
+    let (pw, ph) = page_size(psm);
     let stride = (bw.max(1) * 64).div_ceil(pw);
     // Columns past the buffer's width run on into the next row of pages.
     let past = if width > bw * 64 { width.div_ceil(pw) } else { 0 };
     let unaligned = u32::from(!bp.is_multiple_of(32));
     (bp / 32, height.div_ceil(ph) * stride + past + unaligned)
+}
+
+/// The pages a `width` by `height` area at (`x`, `y`) of a buffer can
+/// touch, from the first page of its first row to the last of its last.
+pub fn area_pages(psm: u32, bp: u32, bw: u32, (x, y): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+    if width == 0 || height == 0 || x + width > bw * 64 || y + height > 2048 {
+        return pages(psm, bp, bw, x + width, y + height);
+    }
+    let (pw, ph) = page_size(psm);
+    // As `unit` steps through rows of pages.
+    let stride = if pw == 128 { bw >> 1 } else { bw };
+    let page = |x: u32, y: u32| y / ph * stride + x / pw;
+    let (first, last) = (page(x, y), page(x + width - 1, y + height - 1));
+    (bp / 32 + first, last - first + 1 + u32::from(!bp.is_multiple_of(32)))
 }
 
 fn stored_bits(psm: u32) -> u32 {
@@ -334,6 +353,33 @@ mod tests {
         assert_eq!(pages(psm::T8, 64, 2, 128, 128), (2, 2), "PSMT8 pages are 128x64");
         assert_eq!(pages(psm::CT32, 33, 1, 64, 32), (1, 2), "starting part way into a page");
         assert_eq!(pages(psm::T8, 0, 2, 256, 64), (0, 3), "wider than the buffer");
+        assert_eq!(area_pages(psm::CT32, 0, 10, (64, 64), (64, 32)), (21, 1), "one page of a 640-wide buffer");
+    }
+
+    #[test]
+    fn areas_cover_the_pages_of_their_pixels() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for psm in [psm::CT32, psm::CT16, psm::CT16S, psm::T8, psm::T4, psm::Z32, psm::Z16] {
+            for _ in 0..200 {
+                let (bp, bw) = (rand(BLOCKS), 1 + rand(12));
+                let (x, y) = (rand(bw * 64), rand(1024));
+                let (w, h) = (1 + rand((bw * 64 - x).min(96)), 1 + rand(96));
+                let (first, count) = area_pages(psm, bp, bw, (x, y), (w, h));
+                for (px, py) in (y..y + h).flat_map(|py| (x..x + w).map(move |px| (px, py))) {
+                    let page = place(psm, bp, bw, px, py).word as u32 / 2048;
+                    assert!(
+                        (page + PAGES - first) % PAGES < count,
+                        "PSM {psm:02X} at {bp}, width {bw}: ({px}, {py}) is on page {page}, past {first} + {count}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

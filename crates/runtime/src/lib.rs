@@ -63,7 +63,7 @@ pub struct Callback {
     pub arg: u32,
 }
 
-pub type VblankHook = Box<dyn FnMut(&gs::Gs)>;
+pub type VblankHook = Box<dyn FnMut(&mut gs::Gs)>;
 
 pub struct Runtime {
     pub mem: Memory,
@@ -123,15 +123,14 @@ impl Runtime {
         })
     }
 
-    pub fn on_vblank(&mut self, hook: impl FnMut(&gs::Gs) + 'static) {
+    pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs) + 'static) {
         self.on_vblank = Some(Box::new(hook));
     }
 
     fn vblank(&mut self) {
         self.sif.pad.vblank(&mut self.mem);
         if let Some(hook) = &mut self.on_vblank {
-            self.gs.flush();
-            hook(&self.gs);
+            hook(&mut self.gs);
         }
     }
 

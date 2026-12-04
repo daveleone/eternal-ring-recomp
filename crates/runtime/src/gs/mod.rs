@@ -11,8 +11,9 @@ pub use display::Frame;
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
-use pool::Pool;
+use pool::{Pool, Running};
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use texture::Clut;
 use transfer::Transfer;
@@ -69,7 +70,8 @@ pub mod event {
 }
 
 pub struct Gs {
-    pub mem: LocalMemory,
+    /// Shared with the drawing threads.
+    pub mem: Arc<LocalMemory>,
     privileged: [u64; PRIVILEGED_COUNT],
     busdir: u64,
     regs: [u64; reg::COUNT],
@@ -77,8 +79,13 @@ pub struct Gs {
     pub q: u32,
     queue: [Vertex; 3],
     queued: usize,
-    clut: Clut,
+    /// Shared with the drawing threads: a load while they draw copies it.
+    clut: Arc<Clut>,
     batch: Batch,
+    /// The batch the drawing threads have.
+    drawing: Option<(Running, Arc<Work>)>,
+    /// An empty batch, drawn before, to use again.
+    spare: Option<Batch>,
     transfer: Transfer,
     /// What a local-to-host transfer has left for the EE to read.
     download: VecDeque<u128>,
@@ -90,15 +97,17 @@ pub struct Gs {
 impl Default for Gs {
     fn default() -> Self {
         Gs {
-            mem: LocalMemory::default(),
+            mem: Arc::default(),
             privileged: [0; PRIVILEGED_COUNT],
             busdir: 0,
             regs: [0; reg::COUNT],
             q: 1.0f32.to_bits(),
             queue: [Vertex::default(); 3],
             queued: 0,
-            clut: Clut::default(),
+            clut: Arc::default(),
             batch: Batch::default(),
+            drawing: None,
+            spare: None,
             transfer: Transfer::default(),
             download: VecDeque::new(),
             events: 0,
@@ -165,7 +174,7 @@ impl Gs {
     }
 
     pub fn image(&mut self, data: &[u8]) {
-        self.flush();
+        self.before_writing(self.transfer.pages);
         if !self.transfer.push(&self.mem, data) {
             self.log_once("image data with no transfer to take it".into());
         }
@@ -185,7 +194,6 @@ impl Gs {
     }
 
     fn start_transfer(&mut self) {
-        self.flush();
         let (buf, pos, size) = (self.reg(reg::BITBLTBUF), self.reg(reg::TRXPOS), self.reg(reg::TRXREG));
         self.download.clear();
         match self.reg(reg::TRXDIR) & 3 {
@@ -199,6 +207,7 @@ impl Gs {
                 self.transfer = t;
             }
             1 => {
+                self.flush();
                 let spsm = (buf >> 24) as u32 & 0x3F;
                 if psm::bits(spsm) == 0 {
                     self.log_once(format!("download in PSM 0x{spsm:02X}, which does not exist"));
@@ -208,6 +217,7 @@ impl Gs {
                 self.download = transfer::local_to_host(&self.mem, buf, pos, size).into();
             }
             2 => {
+                self.flush();
                 let (spsm, dpsm) = ((buf >> 24) as u32 & 0x3F, (buf >> 56) as u32 & 0x3F);
                 if spsm != dpsm {
                     self.log_once(format!("copy from {} to {}", psm::name(spsm), psm::name(dpsm)));
@@ -255,7 +265,7 @@ impl Gs {
             self.log_primitive(kind, attributes);
             let q = self.queue[needed - 1].q;
             let vertices = [self.queue[0], self.queue[1], self.queue[2]];
-            self.draw(Queued { draw: Draw::new(&self.regs, attributes, q), kind, vertices });
+            self.draw(Queued { draw: Draw::new(&self.regs, attributes, q), kind, vertices, clut: 0 });
         }
         match kind {
             2 => (self.queue[0], self.queued) = (self.queue[1], 1),
@@ -265,16 +275,41 @@ impl Gs {
         }
     }
 
+    /// Primitives already queued keep the entries they were queued with. The
+    /// new entries may come from pages being drawn into: those are drawn first.
     fn load_clut(&mut self, tex0: u64) {
-        if self.clut.loads(tex0) {
-            self.flush();
+        if !self.clut.loads(tex0) {
+            return;
         }
-        self.clut.load(&self.mem, tex0, self.reg(reg::TEXCLUT));
+        let texclut = self.reg(reg::TEXCLUT);
+        self.before_reading(Clut::pages(tex0, texclut));
+        Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
+    }
+
+    /// Draws first whatever draws into `pages`, before they are read here.
+    fn before_reading(&mut self, pages: (u32, u32)) {
+        let hit = |b: &Batch| b.written.iter().any(|&w| overlaps(w, pages));
+        if hit(&self.batch) {
+            self.flush();
+        } else if self.drawing.as_ref().is_some_and(|(_, w)| hit(&w.batch)) {
+            self.finish_drawing();
+        }
+    }
+
+    /// Draws first whatever samples or draws into `pages`, before they are
+    /// written here.
+    fn before_writing(&mut self, pages: (u32, u32)) {
+        let hit = |b: &Batch| b.read.iter().chain(&b.written).any(|&p| overlaps(p, pages));
+        if hit(&self.batch) {
+            self.flush();
+        } else if self.drawing.as_ref().is_some_and(|(_, w)| hit(&w.batch)) {
+            self.finish_drawing();
+        }
     }
 
     /// Queues a primitive, drawing the batch first if the two would touch
     /// each other's texture.
-    fn draw(&mut self, primitive: Queued) {
+    fn draw(&mut self, mut primitive: Queued) {
         let Some(rows) = primitive.draw.rows(primitive.kind, &primitive.vertices) else { return };
         let f = primitive.draw.footprint;
         let written = [Some(f.frame), f.depth];
@@ -289,7 +324,7 @@ impl Gs {
         if f.texture.is_some_and(|t| b.written.iter().any(|&w| overlaps(t, w)))
             || written.clone().any(|&w| b.read.iter().any(|&r| overlaps(r, w)))
         {
-            self.flush();
+            self.submit();
         }
         let b = &mut self.batch;
         if let Some(t) = f.texture
@@ -305,46 +340,55 @@ impl Gs {
         for bin in &mut b.bins[rows.first as usize / BIN_ROWS..=rows.last as usize / BIN_ROWS] {
             bin.push(b.queued.len() as u32);
         }
+        if !b.cluts.last().is_some_and(|c| Arc::ptr_eq(c, &self.clut)) {
+            b.cluts.push(self.clut.clone());
+        }
+        primitive.clut = b.cluts.len() as u32 - 1;
         b.queued.push(primitive);
         if b.queued.len() >= BATCH || b.read.len() + b.written.len() > 64 {
-            self.flush();
+            self.submit();
         }
     }
 
-    /// Draws the primitives that are waiting. Whatever reads local memory
-    /// from outside, such as the display, needs this first.
+    /// Draws the primitives that are waiting and waits for them. Whatever
+    /// reads or writes local memory from outside, such as the display or a
+    /// transfer, needs this first.
     pub fn flush(&mut self) {
+        self.submit();
+        self.finish_drawing();
+    }
+
+    /// Hands the primitives waiting to the drawing threads, once they have
+    /// drawn the batch before, and goes on without waiting for them.
+    fn submit(&mut self) {
         if self.batch.queued.is_empty() {
             return;
         }
-        let b = &mut self.batch;
+        self.finish_drawing();
+        let batch = std::mem::replace(&mut self.batch, self.spare.take().unwrap_or_default());
         // The fullest bins first, so that no thread is left with a big one at the end.
-        let mut order: Vec<usize> = (0..BINS).filter(|&i| !b.bins[i].is_empty()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(b.bins[i].len()));
-        let (mem, clut, queued, bins) = (&self.mem, &self.clut, &b.queued, &b.bins);
-        let next = AtomicUsize::new(0);
-        let work = |_| {
-            while let Some(&i) = order.get(next.fetch_add(1, Relaxed)) {
-                let first = (i * BIN_ROWS) as i32;
-                let to = Target { mem, clut, rows: Rows { first, last: first + BIN_ROWS as i32 - 1 } };
-                for &k in &bins[i] {
-                    let q = &queued[k as usize];
-                    q.draw.primitive(to, q.kind, &q.vertices);
-                }
+        let mut order: Vec<usize> = (0..BINS).filter(|&i| !batch.bins[i].is_empty()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(batch.bins[i].len()));
+        let work = Arc::new(Work { mem: self.mem.clone(), batch, order, next: AtomicUsize::new(0) });
+        let job = work.clone();
+        self.drawing = Some((Pool::get().start(Box::new(move |_| job.draw())), work));
+    }
+
+    /// Helps the drawing threads with their batch and waits for them.
+    fn finish_drawing(&mut self) {
+        let Some((running, work)) = self.drawing.take() else { return };
+        Pool::get().wait(running);
+        // The threads have let go of it: its buffers serve again.
+        if let Ok(Work { mut batch, order, .. }) = Arc::try_unwrap(work) {
+            for i in order {
+                batch.bins[i].clear();
             }
-        };
-        if order.len() > 1 {
-            Pool::get().run(&work);
-        } else {
-            work(0);
+            batch.queued.clear();
+            batch.read.clear();
+            batch.written.clear();
+            batch.cluts.clear();
+            self.spare = Some(batch);
         }
-        let b = &mut self.batch;
-        for i in order {
-            b.bins[i].clear();
-        }
-        b.queued.clear();
-        b.read.clear();
-        b.written.clear();
     }
 
     fn log_primitive(&mut self, kind: u64, attributes: u64) {
@@ -380,6 +424,8 @@ struct Queued {
     draw: Draw,
     kind: u64,
     vertices: [Vertex; 3],
+    /// Which of the batch's CLUTs it draws with.
+    clut: u32,
 }
 
 /// Primitives waiting to be drawn together by several threads, each taking
@@ -393,6 +439,33 @@ struct Batch {
     /// Pages the queued primitives sample, and pages they draw into.
     read: Vec<(u32, u32)>,
     written: Vec<(u32, u32)>,
+    /// The CLUT entries the queued primitives draw with, as they were when
+    /// each was queued.
+    cluts: Vec<Arc<Clut>>,
+}
+
+/// A batch the drawing threads have.
+struct Work {
+    mem: Arc<LocalMemory>,
+    batch: Batch,
+    /// The bins with primitives, in the order the threads take them.
+    order: Vec<usize>,
+    next: AtomicUsize,
+}
+
+impl Work {
+    fn draw(&self) {
+        let b = &self.batch;
+        while let Some(&i) = self.order.get(self.next.fetch_add(1, Relaxed)) {
+            let first = (i * BIN_ROWS) as i32;
+            let rows = Rows { first, last: first + BIN_ROWS as i32 - 1 };
+            for &k in &b.bins[i] {
+                let q = &b.queued[k as usize];
+                let to = Target { mem: &self.mem, clut: &b.cluts[q.clut as usize], rows };
+                q.draw.primitive(to, q.kind, &q.vertices);
+            }
+        }
+    }
 }
 
 /// Whether two runs of pages, each a first page and a count, share one.
@@ -404,7 +477,13 @@ fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
 
 impl Default for Batch {
     fn default() -> Self {
-        Batch { queued: Vec::new(), bins: vec![Vec::new(); BINS], read: Vec::new(), written: Vec::new() }
+        Batch {
+            queued: Vec::new(),
+            bins: vec![Vec::new(); BINS],
+            read: Vec::new(),
+            written: Vec::new(),
+            cluts: Vec::new(),
+        }
     }
 }
 
