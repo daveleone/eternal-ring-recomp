@@ -15,6 +15,7 @@ impl Runtime {
             intc::STAT => u64::from(self.intc.stat),
             intc::MASK => u64::from(self.kernel.intc.enabled & intc::CAUSES),
             video::GS_CSR => self.video.csr(),
+            vif::VIF1_STAT => u64::from(self.vif.vif1_stat(self.gs.download_len())),
             dmac::STAT => u64::from(self.dmac.stat | (self.kernel.dmac.enabled & dmac::CHANNEL_BITS) << 16),
             a if Dmac::owns(a) => u64::from(self.dmac.read(a)),
             a if Vif::owns(a) => u64::from(self.vif.read(a)),
@@ -41,6 +42,13 @@ impl Runtime {
             a => return self.gif.write_register(a, value as u32) || self.gs.write_privileged(a, value),
         }
         true
+    }
+
+    pub(crate) fn read_register128(&mut self, addr: u32) -> Option<u128> {
+        match physical(addr) {
+            vif::VIF1_FIFO => Some(self.gs.read_fifo().unwrap_or(0)),
+            _ => None,
+        }
     }
 
     pub(crate) fn write_register128(&mut self, addr: u32, value: u128) -> bool {
@@ -99,6 +107,36 @@ mod tests {
         assert_eq!(rt.read_register(0x1000_A000), Some(0x1), "done");
         assert_eq!(rt.read_register(dmac::STAT), Some(1 << dmac::GIF));
         assert_eq!(rt.video.csr() & 2, 2, "FINISH");
+    }
+
+    /// As libgraph's `sceGsExecStoreImage` reads a 4x5 PSMCT32 rectangle:
+    /// whole multiples of 8 quadwords by DMA, the rest from the FIFO.
+    #[test]
+    fn downloads_reach_memory_through_vif1() {
+        use crate::gs::memory::psm;
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        for i in 0..20 {
+            rt.gs.mem.write(psm::CT32, 0, 1, i % 4, i / 4, 100 + i);
+        }
+        rt.gs.write(reg::BITBLTBUF, 1 << 16);
+        rt.gs.write(reg::TRXPOS, 0);
+        rt.gs.write(reg::TRXREG, 4 | 5 << 32);
+        rt.gs.write(reg::TRXDIR, 1);
+        assert_eq!(rt.read_register(vif::VIF1_STAT), Some(0), "the FIFO still runs toward the GS");
+        rt.write_register(vif::VIF1_STAT, 1 << 23);
+        assert_eq!(rt.read_register(vif::VIF1_STAT), Some(1 << 23 | 5 << 24));
+
+        rt.write_register(0x1000_9010, 0x3000);
+        rt.write_register(0x1000_9020, 4);
+        rt.write_register(0x1000_9000, 0x100);
+        assert_eq!(rt.read_register(0x1000_9000), Some(0), "done");
+        let words: Vec<u32> = (0..16).map(|i| rt.mem.read32(0x3000 + 4 * i)).collect();
+        assert_eq!(words, (100..116).collect::<Vec<_>>());
+
+        assert_eq!(rt.read_register(vif::VIF1_STAT), Some(1 << 23 | 1 << 24));
+        let last = rt.read_register128(0xB000_5000).unwrap();
+        assert_eq!(last, 116 | 117 << 32 | 118 << 64 | 119 << 96);
+        assert_eq!(rt.read_register(vif::VIF1_STAT), Some(1 << 23));
     }
 
     #[test]

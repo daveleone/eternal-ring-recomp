@@ -157,6 +157,25 @@ impl Dmac {
         self.finish(ch);
     }
 
+    /// A normal-mode transfer toward memory, of quadwords from `source`.
+    pub fn receive(&mut self, ch: usize, mem: &mut Memory, source: &mut dyn FnMut() -> Option<u128>) {
+        let c = &mut self.channels[ch];
+        let mut problem = (c.chcr & CHCR_MODE != 0)
+            .then(|| "chain or interleaved transfer to memory: done as a normal one".to_string());
+        for _ in 0..c.qwc {
+            let Some(q) = source() else {
+                problem = Some("transfer to memory ended early: nothing more to read".into());
+                break;
+            };
+            mem.write128(address(c.madr), q);
+            c.madr = c.madr.wrapping_add(16);
+        }
+        if let Some(problem) = problem {
+            self.log_once(format!("{} {problem}", CHANNELS[ch]));
+        }
+        self.finish(ch);
+    }
+
     pub fn skip(&mut self, ch: usize) {
         self.log_once(format!("{} transfers are not emulated: each ends at once", CHANNELS[ch]));
         self.finish(ch);
@@ -230,9 +249,12 @@ fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool)
 }
 
 /// Bit 31 of a DMA address selects scratchpad.
+fn address(addr: u32) -> u32 {
+    if addr & (1 << 31) != 0 { 0x7000_0000 | (addr & 0x3FF0) } else { addr & 0x01FF_FFF0 }
+}
+
 fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
-    let addr = if addr & (1 << 31) != 0 { 0x7000_0000 | (addr & 0x3FF0) } else { addr & 0x01FF_FFF0 };
-    let bytes = mem.read_bytes(addr, qwc as usize * 16);
+    let bytes = mem.read_bytes(address(addr), qwc as usize * 16);
     bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect()
 }
 
@@ -240,6 +262,8 @@ impl Runtime {
     pub(crate) fn run_dma(&mut self, ch: usize) {
         let Runtime { dmac, mem, gif, vif, gs, .. } = self;
         match ch {
+            // FDR has turned VIF1's FIFO around: a download from the GS.
+            VIF1 if dmac.channels[VIF1].chcr & CHCR_DIR == 0 => dmac.receive(ch, mem, &mut || gs.read_fifo()),
             GIF => dmac.transfer(ch, mem, &mut |words| gif.write(Path::Three, gs, &quadwords(words))),
             VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, words)),
             _ => dmac.skip(ch),
@@ -296,6 +320,21 @@ mod tests {
         let c = dmac.channels[GIF];
         assert_eq!((c.chcr, c.madr, c.qwc), (0x1, 0x2030, 0));
         assert_eq!(dmac.stat, 1 << GIF);
+    }
+
+    #[test]
+    fn transfer_to_memory_stops_when_the_source_runs_dry() {
+        let mut mem = Memory::new();
+        let mut dmac = Dmac::default();
+        dmac.write(0x1000_9010, 0x8000_0100);
+        dmac.write(0x1000_9020, 3);
+        assert_eq!(dmac.write(0x1000_9000, 0x100), Some(VIF1));
+        let mut left = vec![7u128, 8];
+        dmac.receive(VIF1, &mut mem, &mut || (!left.is_empty()).then(|| left.remove(0)));
+        assert_eq!([mem.read128(0x7000_0100), mem.read128(0x7000_0110)], [7, 8], "into scratchpad");
+        let c = dmac.channels[VIF1];
+        assert_eq!((c.chcr, c.madr, c.qwc), (0, 0x8000_0120, 0));
+        assert_eq!(dmac.stat, 1 << VIF1);
     }
 
     #[test]

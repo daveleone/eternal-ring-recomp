@@ -10,7 +10,7 @@ pub use display::Frame;
 
 use draw::{Draw, Vertex};
 use memory::{LocalMemory, psm};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use texture::Clut;
 use transfer::Transfer;
 
@@ -76,6 +76,8 @@ pub struct Gs {
     queued: usize,
     clut: Clut,
     transfer: Transfer,
+    /// What a local-to-host transfer has left for the EE to read.
+    download: VecDeque<u128>,
     events: u64,
     logged: BTreeSet<String>,
     primitives: BTreeSet<(u64, u64, u64)>,
@@ -93,6 +95,7 @@ impl Default for Gs {
             queued: 0,
             clut: Clut::default(),
             transfer: Transfer::default(),
+            download: VecDeque::new(),
             events: 0,
             logged: BTreeSet::new(),
             primitives: BTreeSet::new(),
@@ -162,12 +165,22 @@ impl Gs {
         }
     }
 
+    /// The next quadword of a download, as the VIF1 FIFO hands it out.
+    pub fn read_fifo(&mut self) -> Option<u128> {
+        self.download.pop_front()
+    }
+
+    pub fn download_len(&self) -> usize {
+        self.download.len()
+    }
+
     pub fn take_events(&mut self) -> u64 {
         std::mem::take(&mut self.events)
     }
 
     fn start_transfer(&mut self) {
         let (buf, pos, size) = (self.reg(reg::BITBLTBUF), self.reg(reg::TRXPOS), self.reg(reg::TRXREG));
+        self.download.clear();
         match self.reg(reg::TRXDIR) & 3 {
             0 => {
                 let t = Transfer::host_to_local(buf, pos, size);
@@ -178,7 +191,15 @@ impl Gs {
                 self.log_once(format!("first upload in {}", psm::name(t.psm())));
                 self.transfer = t;
             }
-            1 => self.log_once("GS to EE transfer: not supported".into()),
+            1 => {
+                let spsm = (buf >> 24) as u32 & 0x3F;
+                if psm::bits(spsm) == 0 {
+                    self.log_once(format!("download in PSM 0x{spsm:02X}, which does not exist"));
+                    return;
+                }
+                self.log_once(format!("first download in {}", psm::name(spsm)));
+                self.download = transfer::local_to_host(&self.mem, buf, pos, size).into();
+            }
             2 => {
                 let (spsm, dpsm) = ((buf >> 24) as u32 & 0x3F, (buf >> 56) as u32 & 0x3F);
                 if spsm != dpsm {

@@ -1,6 +1,6 @@
-//! Transfers into and within local memory, as TRXDIR starts them.
+//! Transfers into, within and out of local memory, as TRXDIR starts them.
 
-use super::memory::{LocalMemory, psm};
+use super::memory::{LocalMemory, Swizzle, psm};
 
 const COORD_MASK: u32 = 0x7FF;
 
@@ -96,6 +96,39 @@ pub fn local_to_local(mem: &mut LocalMemory, buf: u64, pos: u64, size: u64) {
     }
 }
 
+/// Packs the rectangle as uploads arrive, then pads it to whole quadwords.
+pub fn local_to_host(mem: &LocalMemory, buf: u64, pos: u64, size: u64) -> Vec<u128> {
+    let (bp, bw, psm) = (buf as u32 & 0x3FFF, (buf >> 16) as u32 & 0x3F, (buf >> 24) as u32 & 0x3F);
+    let (sx, sy) = (pos as u32 & COORD_MASK, (pos >> 16) as u32 & COORD_MASK);
+    let (width, height) = (size as u32 & 0xFFF, (size >> 32) as u32 & 0xFFF);
+    let bits = psm::bits(psm) as usize;
+    let at = Swizzle::new(psm, bp, bw);
+    let mut bytes = Vec::with_capacity((width * height) as usize * bits / 8 + 16);
+    let mut low_nibble = None;
+    for y in 0..height {
+        for x in 0..width {
+            let value = at.read(mem, sx + x, sy + y);
+            if bits == 4 {
+                match low_nibble.take() {
+                    None => low_nibble = Some(value as u8),
+                    Some(low) => bytes.push(low | (value as u8) << 4),
+                }
+            } else {
+                bytes.extend_from_slice(&value.to_le_bytes()[..bits / 8]);
+            }
+        }
+    }
+    bytes.extend(low_nibble);
+    bytes
+        .chunks(16)
+        .map(|chunk| {
+            let mut q = [0; 16];
+            q[..chunk.len()].copy_from_slice(chunk);
+            u128::from_le_bytes(q)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +167,23 @@ mod tests {
         t.push(&mut mem, &[0x21, 0x43]);
         let row: Vec<u32> = (0..4).map(|x| mem.read(psm::T4, 0, 2, x, 0)).collect();
         assert_eq!(row, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn downloads_pack_like_uploads() {
+        let mut mem = LocalMemory::default();
+        let pixels: Vec<u8> = (1..=24).collect();
+        upload(psm::CT24, 1, 5, 7, 4, 2).push(&mut mem, &pixels);
+        let buf = 1 << 16 | u64::from(psm::CT24) << 24;
+        let q = local_to_host(&mem, buf, 5 | 7 << 16, 4 | 2 << 32);
+        let mut bytes: Vec<u8> = q.iter().flat_map(|q| q.to_le_bytes()).collect();
+        assert_eq!(bytes.len(), 32, "padded to whole quadwords");
+        bytes.truncate(24);
+        assert_eq!(bytes, pixels);
+
+        upload(psm::T4, 2, 0, 0, 3, 1).push(&mut mem, &[0x21, 0x03]);
+        let buf = 2 << 16 | u64::from(psm::T4) << 24;
+        assert_eq!(local_to_host(&mem, buf, 0, 3 | 1 << 32), [0x0321]);
     }
 
     #[test]
