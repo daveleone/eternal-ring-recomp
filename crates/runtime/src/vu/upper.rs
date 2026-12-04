@@ -1,9 +1,9 @@
 //! Upper instructions: the FMAC operations on VF registers and ACC.
 
-use super::{Vu1, dest, float, reg, result, set};
+use super::{Vu1, dest, float, reg, results, set};
 
 #[derive(Debug, Clone, Copy)]
-enum Op {
+pub(super) enum Op {
     Add,
     Sub,
     Mul,
@@ -19,12 +19,38 @@ use Op::*;
 const BROADCAST: [Op; 7] = [Add, Sub, Madd, Msub, Max, Mini, Mul];
 /// Opcodes 0x20 to 0x27, and their ACC forms: Q, then I.
 const Q_AND_I: [Op; 8] = [Add, Madd, Add, Madd, Sub, Msub, Sub, Msub];
+/// ITOF and FTOI 0, 4, 12 and 15.
+const SCALES: [f32; 4] = [1.0, 16.0, 4096.0, 32768.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum To {
-    Vf(usize),
+    Vf(u8),
     Acc,
     Clip,
+}
+
+/// The second operand.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum B {
+    /// One field of ft, in every field.
+    Field(u8, u8),
+    Q,
+    I,
+    Vf(u8),
+    /// OPMULA and OPMSUB multiply fs.yzx by ft.zxy: half a cross product each.
+    Cross(u8),
+}
+
+/// An upper instruction, decoded when VIF1 loads it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Upper {
+    Fmac { op: Op, to: To, dest: u32, fs: u8, b: B },
+    ToFloat { ft: u8, fs: u8, dest: u32, scale: f32 },
+    ToInt { ft: u8, fs: u8, dest: u32, scale: f32 },
+    Abs { ft: u8, fs: u8, dest: u32 },
+    Clip { fs: u8, ft: u8 },
+    Nop,
+    Invalid(u32),
 }
 
 /// An upper instruction's result, written after the lower instruction runs.
@@ -36,100 +62,122 @@ pub(super) struct Write {
     mac: Option<u32>,
 }
 
+pub(super) fn decode(w: u32) -> Upper {
+    let (ft, fs, fd) = (reg(w, 16) as u8, reg(w, 11) as u8, reg(w, 6) as u8);
+    let bc = B::Field(ft, (w & 3) as u8);
+    let (op, b) = match w & 0x3F {
+        o @ 0x00..=0x1B => (BROADCAST[o as usize >> 2], bc),
+        0x1C => (Mul, B::Q),
+        0x1D => (Max, B::I),
+        0x1E => (Mul, B::I),
+        0x1F => (Mini, B::I),
+        o @ 0x20..=0x27 => (Q_AND_I[o as usize - 0x20], if o & 2 == 0 { B::Q } else { B::I }),
+        0x28 => (Add, B::Vf(ft)),
+        0x29 => (Madd, B::Vf(ft)),
+        0x2A => (Mul, B::Vf(ft)),
+        0x2B => (Max, B::Vf(ft)),
+        0x2C => (Sub, B::Vf(ft)),
+        0x2D => (Msub, B::Vf(ft)),
+        0x2E => (Msub, B::Cross(ft)),
+        0x2F => (Mini, B::Vf(ft)),
+        0x3C..=0x3F => return special(w, ft, fs, bc),
+        _ => return Upper::Invalid(w),
+    };
+    Upper::Fmac { op, to: To::Vf(fd), dest: dest(w), fs, b }
+}
+
+/// Opcodes 0x3C to 0x3F, with 7 more opcode bits in the fd field: the ACC
+/// forms, conversions, ABS, CLIP and NOP.
+fn special(w: u32, ft: u8, fs: u8, bc: B) -> Upper {
+    let (d, code) = (dest(w), ((w >> 4) & 0x7C) | (w & 3));
+    let (op, b) = match code {
+        0x00..=0x0F | 0x18..=0x1B => (BROADCAST[code as usize >> 2], bc),
+        0x10..=0x13 => return Upper::ToFloat { ft, fs, dest: d, scale: SCALES[(code & 3) as usize] },
+        0x14..=0x17 => return Upper::ToInt { ft, fs, dest: d, scale: SCALES[(code & 3) as usize] },
+        0x1C => (Mul, B::Q),
+        0x1D => return Upper::Abs { ft, fs, dest: d },
+        0x1E => (Mul, B::I),
+        0x1F => return Upper::Clip { fs, ft },
+        0x20..=0x27 => (Q_AND_I[code as usize - 0x20], if code & 2 == 0 { B::Q } else { B::I }),
+        0x28 => (Add, B::Vf(ft)),
+        0x29 => (Madd, B::Vf(ft)),
+        0x2A => (Mul, B::Vf(ft)),
+        0x2C => (Sub, B::Vf(ft)),
+        0x2D => (Msub, B::Vf(ft)),
+        0x2E => (Mul, B::Cross(ft)),
+        0x2F => return Upper::Nop,
+        _ => return Upper::Invalid(w),
+    };
+    Upper::Fmac { op, to: To::Acc, dest: d, fs, b }
+}
+
 impl Vu1 {
-    pub(super) fn upper(&mut self, w: u32) -> Option<Write> {
-        let (ft, fs, fd) = (reg(w, 16), reg(w, 11), reg(w, 6));
-        let (s, t) = (self.vf[fs], self.vf[ft]);
-        let bc = [t[(w & 3) as usize]; 4];
-        let qi = |o: u32| if o & 2 == 0 { [self.q; 4] } else { [self.i; 4] };
-        let (op, b) = match w & 0x3F {
-            o @ 0x00..=0x1B => (BROADCAST[o as usize >> 2], bc),
-            0x1C => (Mul, [self.q; 4]),
-            0x1D => (Max, [self.i; 4]),
-            0x1E => (Mul, [self.i; 4]),
-            0x1F => (Mini, [self.i; 4]),
-            o @ 0x20..=0x27 => (Q_AND_I[o as usize - 0x20], qi(o)),
-            0x28 => (Add, t),
-            0x29 => (Madd, t),
-            0x2A => (Mul, t),
-            0x2B => (Max, t),
-            0x2C => (Sub, t),
-            0x2D => (Msub, t),
-            0x2E => return Some(self.arith(Msub, To::Vf(fd), dest(w), yzx(s), zxy(t))),
-            0x2F => (Mini, t),
-            0x3C..=0x3F => return self.special(w, s, t, bc),
-            o => {
-                self.log_once(0x200 | o, &format!("upper instruction 0x{w:08X} does not exist: skipped"));
+    #[inline(always)]
+    pub(super) fn upper(&mut self, u: Upper) -> Option<Write> {
+        let vf = |r: u8| self.vf(r);
+        Some(match u {
+            Upper::Fmac { op, to, dest, fs, b } => {
+                let mut a = vf(fs);
+                let b = match b {
+                    B::Field(ft, k) => [self.element(ft, k); 4],
+                    B::Q => [self.q; 4],
+                    B::I => [self.i; 4],
+                    B::Vf(ft) => vf(ft),
+                    B::Cross(ft) => {
+                        a = [a[1], a[2], a[0], a[3]];
+                        let t = vf(ft);
+                        [t[2], t[0], t[1], t[3]]
+                    }
+                };
+                self.fmac(op, to, dest, a, b)
+            }
+            Upper::ToFloat { ft, fs, dest, scale } => {
+                let value = vf(fs).map(|x| (x as i32 as f32 / scale).to_bits());
+                Write { to: To::Vf(ft), dest, value, mac: None }
+            }
+            Upper::ToInt { ft, fs, dest, scale } => {
+                let value = vf(fs).map(|x| (float(x) * scale) as i32 as u32);
+                Write { to: To::Vf(ft), dest, value, mac: None }
+            }
+            Upper::Abs { ft, fs, dest } => {
+                Write { to: To::Vf(ft), dest, value: vf(fs).map(|x| x & 0x7FFF_FFFF), mac: None }
+            }
+            Upper::Clip { fs, ft } => clip(vf(fs), vf(ft)),
+            Upper::Nop => return None,
+            Upper::Invalid(w) => {
+                let key = if w & 0x3C == 0x3C { 0x400 | ((w >> 4) & 0x7C) | (w & 3) } else { 0x200 | (w & 0x3F) };
+                self.invalid(key, "upper", w);
                 return None;
             }
-        };
-        Some(self.arith(op, To::Vf(fd), dest(w), s, b))
+        })
     }
 
-    /// Opcodes 0x3C to 0x3F, with 7 more opcode bits in the fd field: the ACC
-    /// forms, conversions, ABS, CLIP and NOP.
-    fn special(&mut self, w: u32, s: [u32; 4], t: [u32; 4], bc: [u32; 4]) -> Option<Write> {
-        let (ft, d) = (reg(w, 16), dest(w));
-        let code = ((w >> 4) & 0x7C) | (w & 3);
-        let (op, b) = match code {
-            0x00..=0x0F | 0x18..=0x1B => (BROADCAST[code as usize >> 2], bc),
-            0x10..=0x13 => {
-                let scale = (1u32 << [0, 4, 12, 15][(code & 3) as usize]) as f32;
-                let value = s.map(|x| (x as i32 as f32 / scale).to_bits());
-                return Some(Write { to: To::Vf(ft), dest: d, value, mac: None });
+    /// All four fields are worked out; `dest` picks the ones written and flagged.
+    #[inline(always)]
+    fn fmac(&self, op: Op, to: To, dest: u32, a: [u32; 4], b: [u32; 4]) -> Write {
+        let (x, y) = (a.map(float), b.map(float));
+        let acc = self.acc;
+        let r = match op {
+            Add => lanes(acc, x, y, |_, x, y| x + y),
+            Sub => lanes(acc, x, y, |_, x, y| x - y),
+            Mul => lanes(acc, x, y, |_, x, y| x * y),
+            Madd => lanes(acc, x, y, |acc, x, y| acc + x * y),
+            Msub => lanes(acc, x, y, |acc, x, y| acc - x * y),
+            Max => {
+                let value = std::array::from_fn(|k| if x[k] >= y[k] { a[k] } else { b[k] });
+                return Write { to, dest, value, mac: None };
             }
-            0x14..=0x17 => {
-                let scale = (1u32 << [0, 4, 12, 15][(code & 3) as usize]) as f32;
-                let value = s.map(|x| (float(x) * scale) as i32 as u32);
-                return Some(Write { to: To::Vf(ft), dest: d, value, mac: None });
-            }
-            0x1C => (Mul, [self.q; 4]),
-            0x1D => return Some(Write { to: To::Vf(ft), dest: d, value: s.map(|x| x & 0x7FFF_FFFF), mac: None }),
-            0x1E => (Mul, [self.i; 4]),
-            0x1F => return Some(clip(s, t)),
-            0x20..=0x27 => (Q_AND_I[code as usize - 0x20], if code & 2 == 0 { [self.q; 4] } else { [self.i; 4] }),
-            0x28 => (Add, t),
-            0x29 => (Madd, t),
-            0x2A => (Mul, t),
-            0x2C => (Sub, t),
-            0x2D => (Msub, t),
-            0x2E => return Some(self.arith(Mul, To::Acc, d, yzx(s), zxy(t))),
-            0x2F => return None,
-            _ => {
-                self.log_once(0x400 | code, &format!("upper instruction 0x{w:08X} does not exist: skipped"));
-                return None;
+            Mini => {
+                let value = std::array::from_fn(|k| if x[k] < y[k] { a[k] } else { b[k] });
+                return Write { to, dest, value, mac: None };
             }
         };
-        Some(self.arith(op, To::Acc, d, s, b))
+        let (value, mac) = results(r);
+        // dest's bits sit where the zero flags do.
+        Write { to, dest, value, mac: Some(mac & (dest * 0x1111)) }
     }
 
-    fn arith(&self, op: Op, to: To, dest: u32, a: [u32; 4], b: [u32; 4]) -> Write {
-        let mut value = [0; 4];
-        let mut mac = 0;
-        for k in (0..4).filter(|k| dest & (8 >> k) != 0) {
-            let (x, y) = (float(a[k]), float(b[k]));
-            let r = match op {
-                Add => x + y,
-                Sub => x - y,
-                Mul => x * y,
-                Madd => float(self.acc[k]) + x * y,
-                Msub => float(self.acc[k]) - x * y,
-                Max => {
-                    value[k] = if x >= y { a[k] } else { b[k] };
-                    continue;
-                }
-                Mini => {
-                    value[k] = if x < y { a[k] } else { b[k] };
-                    continue;
-                }
-            };
-            let (bits, flags) = result(r);
-            value[k] = bits;
-            mac |= flags >> k;
-        }
-        Write { to, dest, value, mac: (!matches!(op, Max | Mini)).then_some(mac) }
-    }
-
+    #[inline(always)]
     pub(super) fn commit(&mut self, w: Write) {
         match w.to {
             To::Vf(r) => self.set_vf(r, w.dest, w.value),
@@ -139,19 +187,16 @@ impl Vu1 {
         if let Some(mac) = w.mac {
             self.mac = mac;
             // Zero, sign, underflow and overflow in any field, and their sticky copies.
-            let zsuo = (0..4).filter(|b| mac & (0xF << (4 * b)) != 0).fold(0, |s, b| s | 1 << b);
+            let any = |b: u32| u32::from(mac & (0xF << (4 * b)) != 0) << b;
+            let zsuo = any(0) | any(1) | any(2) | any(3);
             self.status = (self.status & !0xF) | zsuo | zsuo << 6;
         }
     }
 }
 
-/// OPMULA and OPMSUB multiply fs.yzx by ft.zxy: half a cross product each.
-fn yzx(v: [u32; 4]) -> [u32; 4] {
-    [v[1], v[2], v[0], v[3]]
-}
-
-fn zxy(v: [u32; 4]) -> [u32; 4] {
-    [v[2], v[0], v[1], v[3]]
+fn lanes(acc: [u32; 4], x: [f32; 4], y: [f32; 4], f: impl Fn(f32, f32, f32) -> f32) -> [f32; 4] {
+    let acc = acc.map(float);
+    std::array::from_fn(|k| f(acc[k], x[k], y[k]))
 }
 
 /// Six new bits for the clip flag: x, y and z beyond +|w| or -|w|.
@@ -180,7 +225,7 @@ mod tests {
     }
 
     fn exec(vu: &mut Vu1, w: u32) {
-        if let Some(write) = vu.upper(w) {
+        if let Some(write) = vu.upper(decode(w)) {
             vu.commit(write);
         }
     }

@@ -163,7 +163,7 @@ impl Stream {
             }
             Next::Mpg { addr, left, low: None } => Next::Mpg { addr, left, low: Some(w) },
             Next::Mpg { addr, left, low: Some(low) } => {
-                vu1.code[addr as usize % vu::CODE_SIZE] = u64::from(low) | u64::from(w) << 32;
+                vu1.write_code(addr as usize, u64::from(low) | u64::from(w) << 32);
                 if left > 1 { Next::Mpg { addr: addr + 1, left: left - 1, low: None } } else { Next::Code }
             }
             Next::Direct { left, mut quad, have } => {
@@ -444,7 +444,7 @@ mod tests {
         let (top, tops, itop) = (0x1000_3CE0, 0x1000_3CC0, 0x1000_3CD0);
         let mut r = Rig::default();
         // Programs that end at once.
-        r.vu1.code.fill(0x4000_02FF_8000_033C);
+        (0..vu::CODE_SIZE).for_each(|a| r.vu1.write_code(a, 0x4000_02FF_8000_033C));
         // BASE 0x20, OFFSET 0x40, ITOP 7; then unpacks at TOPS + 1 around MSCAL and MSCNT.
         r.send(&[0x0100_0404, 0x0300_0020, 0x0200_0040, 0x0400_0007]);
         r.send(&[0x6C01_8001, 1, 1, 1, 1, 0x1400_0200]);
@@ -477,7 +477,7 @@ mod tests {
     fn mpg_loads_code() {
         let mut r = Rig::default();
         r.send(&[0x4A02_0010, 0x8000_033C, 0x2FF, 0x4000_0001, 0x1FF, 0x0100_0101]);
-        assert_eq!(r.vu1.code[0x10..0x12], [0x2FF_8000_033C, 0x1FF_4000_0001]);
+        assert_eq!(r.vu1.code()[0x10..0x12], [0x2FF_8000_033C, 0x1FF_4000_0001]);
         assert_eq!(r.vif.read(CYCLE), 0x0101);
     }
 

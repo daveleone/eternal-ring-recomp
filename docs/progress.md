@@ -226,18 +226,20 @@
   instructions at least), so this gives the same results. The opening
   scene now shows its sea, coast and surf, drawn by the program at 0x1000
 - [ ] Speed. The opening scene draws about 30,000 vertices a frame through
-  VU1 and runs at about 15 frames a second where the game wants 30 (it
-  was 11). The GS work for one of its frames takes about 15 ms where it
-  took 50: drawing runs on several threads, one per core but one, up to 8.
-  Primitives wait in a batch, sorted into bins of 4 rows; the threads take
-  the bins, fullest first, and each draws its bin's primitives in order,
-  clipped to those rows. No word of a frame or Z buffer holds pixels of two
-  rows, so the picture is the one a single thread draws. A primitive that
-  samples pages the batch draws into, or draws into pages it samples, waits
-  for the batch to be drawn, and so do CLUT loads, transfers and the
+  VU1 and runs at about 20 frames a second where the game wants 30 (it was
+  11, then 15). The GS work for one of its frames takes about 15 ms where
+  it took 50: drawing runs on several threads, one per core but one, up to
+  8. Primitives wait in a batch, sorted into bins of 4 rows; the threads
+  take the bins, fullest first, and each draws its bin's primitives in
+  order, clipped to those rows. No word of a frame or Z buffer holds pixels
+  of two rows, so the picture is the one a single thread draws. A primitive
+  that samples pages the batch draws into, or draws into pages it samples,
+  waits for the batch to be drawn, and so do CLUT loads, transfers and the
   display; one that samples what it draws is drawn alone. Interpreting the
-  VU1 program, about 20 ms a frame (some 22 ns an instruction), is now the
-  largest cost
+  VU1 program takes about 12 ms a frame where it took 23 (some 12.5 ns an
+  instruction, from 24): each instruction pair is decoded once, when VIF1
+  loads it, with its branch target worked out, and FMAC operations work on
+  their four fields without branches
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

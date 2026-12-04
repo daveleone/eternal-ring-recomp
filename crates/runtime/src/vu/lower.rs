@@ -9,149 +9,434 @@ use crate::gs::Gs;
 const INVALID: u32 = 0x10;
 const DIVIDE: u32 = 0x20;
 
-impl Vu1 {
-    /// Returns where the instruction branches to, after its delay slot.
-    pub(super) fn lower(&mut self, w: u32, pc: usize, gif: &mut Gif, gs: &mut Gs) -> Option<usize> {
-        let (it, is) = (reg(w, 16), reg(w, 11));
-        let d = dest(w);
-        let imm11 = (((w << 21) as i32) >> 21) as u16;
-        let imm15 = (((w >> 10) & 0x7800) | (w & 0x7FF)) as u16;
-        let imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
-        let imm24 = w & 0xFF_FFFF;
-        let target = (pc as isize + 1 + isize::from(imm11 as i16)).rem_euclid(CODE_SIZE as isize) as usize;
-        let (vs, vt) = (self.vi(is), self.vi(it));
-        match w >> 25 {
-            0x00 => self.set_vf(it, d, self.load(vs.wrapping_add(imm11))),
-            0x01 => self.store(vt.wrapping_add(imm11), d, self.vf[is]),
-            0x04 => self.set_vi(it, field(self.load(vs.wrapping_add(imm11)), d) as u16),
-            0x05 => self.store(vs.wrapping_add(imm11), d, [u32::from(vt); 4]),
-            0x08 => self.set_vi(it, vs.wrapping_add(imm15)),
-            0x09 => self.set_vi(it, vs.wrapping_sub(imm15)),
-            0x10 => self.set_vi(1, u16::from(self.clip == imm24)),
-            0x11 => self.clip = imm24,
-            0x12 => self.set_vi(1, u16::from(self.clip & imm24 != 0)),
-            0x13 => self.set_vi(1, u16::from(self.clip | imm24 == 0xFF_FFFF)),
-            0x14 => self.set_vi(it, u16::from(self.status & 0xFFF == imm12)),
-            0x15 => self.status = (self.status & 0x3F) | (imm12 & 0xFC0),
-            0x16 => self.set_vi(it, (self.status & imm12) as u16),
-            0x17 => self.set_vi(it, u16::from((self.status | imm12) & 0xFFF == 0xFFF)),
-            0x18 => self.set_vi(it, u16::from(self.mac as u16 == vs)),
-            0x1A => self.set_vi(it, self.mac as u16 & vs),
-            0x1B => self.set_vi(it, u16::from(self.mac as u16 | vs == 0xFFFF)),
-            0x1C => self.set_vi(it, (self.clip & 0xFFF) as u16),
-            0x20 => return Some(target),
-            0x21 => {
-                self.set_vi(it, (pc + 2) as u16);
-                return Some(target);
-            }
-            0x24 => return Some(usize::from(vs) % CODE_SIZE),
-            0x25 => {
-                self.set_vi(it, (pc + 2) as u16);
-                return Some(usize::from(vs) % CODE_SIZE);
-            }
-            0x28 => return (vt == vs).then_some(target),
-            0x29 => return (vt != vs).then_some(target),
-            0x2C => return ((vs as i16) < 0).then_some(target),
-            0x2D => return ((vs as i16) > 0).then_some(target),
-            0x2E => return ((vs as i16) <= 0).then_some(target),
-            0x2F => return ((vs as i16) >= 0).then_some(target),
-            0x40 => self.lower_op(w, gif, gs),
-            op => self.log_once(0x100 | op, &format!("lower instruction 0x{w:08X} does not exist: skipped")),
-        }
-        None
-    }
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Int {
+    Add,
+    Sub,
+    And,
+    Or,
+}
 
-    /// Opcode 0x40: integer arithmetic, and a second opcode in bits 10-6
-    /// and 1-0 when bits 5-2 are all set.
-    fn lower_op(&mut self, w: u32, gif: &mut Gif, gs: &mut Gs) {
-        let (it, is, id) = (reg(w, 16), reg(w, 11), reg(w, 6));
-        let d = dest(w);
-        let (vs, vt) = (self.vi(is), self.vi(it));
-        let code = ((w >> 4) & 0x7C) | (w & 3);
-        // fs.fsf and ft.ftf, for the instructions that take one field.
-        let element = self.vf[is][((w >> 21) & 3) as usize];
-        let other = self.vf[it][((w >> 23) & 3) as usize];
-        match w & 0x3F {
-            0x30 => return self.set_vi(id, vs.wrapping_add(vt)),
-            0x31 => return self.set_vi(id, vs.wrapping_sub(vt)),
-            0x32 => return self.set_vi(it, vs.wrapping_add(((((w >> 6) as i32) << 27) >> 27) as u16)),
-            0x34 => return self.set_vi(id, vs & vt),
-            0x35 => return self.set_vi(id, vs | vt),
-            0x3C..=0x3F => {}
-            _ => return self.log_once(0x300 | code, &format!("lower instruction 0x{w:08X} does not exist: skipped")),
-        }
-        match code {
-            0x30 => self.set_vf(it, d, self.vf[is]),
-            0x31 => {
-                let s = self.vf[is];
-                self.set_vf(it, d, [s[1], s[2], s[3], s[0]]);
-            }
-            0x34 => {
-                self.set_vf(it, d, self.load(vs));
-                self.set_vi(is, vs.wrapping_add(1));
-            }
-            0x35 => {
-                self.store(vt, d, self.vf[is]);
-                self.set_vi(it, vt.wrapping_add(1));
-            }
-            0x36 => {
-                self.set_vi(is, vs.wrapping_sub(1));
-                self.set_vf(it, d, self.load(vs.wrapping_sub(1)));
-            }
-            0x37 => {
-                self.set_vi(it, vt.wrapping_sub(1));
-                self.store(vt.wrapping_sub(1), d, self.vf[is]);
-            }
-            0x38 => self.divide(element, other, false),
-            0x39 => self.square_root(other),
-            0x3A => self.divide(element, other, true),
-            // WAITQ and WAITP: results are always there.
-            0x3B | 0x7B => {}
-            0x3C => self.set_vi(it, element as u16),
-            0x3D => self.set_vf(it, d, [vs as i16 as u32; 4]),
-            0x3E => self.set_vi(it, field(self.load(vs), d) as u16),
-            0x3F => self.store(vs, d, [u32::from(vt); 4]),
-            0x40 => {
-                self.r = next_random(self.r);
-                self.set_vf(it, d, [self.r; 4]);
-            }
-            0x41 => self.set_vf(it, d, [self.r; 4]),
-            0x42 => self.r = ONE | (element & 0x7F_FFFF),
-            0x43 => self.r = ONE | ((self.r ^ element) & 0x7F_FFFF),
-            0x64 => self.set_vf(it, d, [self.p; 4]),
-            0x68 => self.set_vi(it, self.top),
-            0x69 => self.set_vi(it, self.itop),
-            0x6C => self.xgkick(vs, gif, gs),
-            0x70..=0x7E => {
-                let [x, y, z, w4] = self.vf[is].map(float);
-                let (e, sq) = (float(element), x * x + y * y + z * z);
-                let p = match code {
-                    0x70 => sq,
-                    0x71 => 1.0 / sq,
-                    0x72 => sq.sqrt(),
-                    0x73 => 1.0 / sq.sqrt(),
-                    0x74 => y.atan2(x),
-                    0x75 => z.atan2(x),
-                    0x76 => x + y + z + w4,
-                    0x78 => e.sqrt(),
-                    0x79 => 1.0 / e.sqrt(),
-                    0x7A => 1.0 / e,
-                    0x7C => e.sin(),
-                    0x7D => e.atan(),
-                    0x7E => (-e).exp(),
-                    _ => {
-                        return self
-                            .log_once(0x300 | code, &format!("lower instruction 0x{w:08X} does not exist: skipped"));
-                    }
-                };
-                self.p = result(p).0;
-            }
-            _ => self.log_once(0x300 | code, &format!("lower instruction 0x{w:08X} does not exist: skipped")),
-        }
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Cond {
+    Always,
+    Eq,
+    Ne,
+    Ltz,
+    Gtz,
+    Lez,
+    Gez,
+}
+
+/// A lower instruction, decoded when VIF1 loads it: VI register numbers
+/// are 0 to 15, and branches know their target.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Lower {
+    Nop,
+    /// The lower word is a value for I.
+    Loi(u32),
+    Lq {
+        ft: u8,
+        is: u8,
+        imm: u16,
+        dest: u32,
+    },
+    Lqi {
+        ft: u8,
+        is: u8,
+        dest: u32,
+    },
+    Lqd {
+        ft: u8,
+        is: u8,
+        dest: u32,
+    },
+    Sq {
+        fs: u8,
+        it: u8,
+        imm: u16,
+        dest: u32,
+    },
+    Sqi {
+        fs: u8,
+        it: u8,
+        dest: u32,
+    },
+    Sqd {
+        fs: u8,
+        it: u8,
+        dest: u32,
+    },
+    /// ILW and ILWR, ISW and ISWR.
+    Ilw {
+        it: u8,
+        is: u8,
+        imm: u16,
+        dest: u32,
+    },
+    Isw {
+        it: u8,
+        is: u8,
+        imm: u16,
+        dest: u32,
+    },
+    /// IADDIU, ISUBIU and IADDI.
+    AddImm {
+        it: u8,
+        is: u8,
+        imm: u16,
+    },
+    Int {
+        op: Int,
+        id: u8,
+        is: u8,
+        it: u8,
+    },
+    FcEq(u32),
+    FcSet(u32),
+    FcAnd(u32),
+    FcOr(u32),
+    FcGet(u8),
+    FsEq {
+        it: u8,
+        imm: u32,
+    },
+    FsSet(u32),
+    FsAnd {
+        it: u8,
+        imm: u32,
+    },
+    FsOr {
+        it: u8,
+        imm: u32,
+    },
+    FmEq {
+        it: u8,
+        is: u8,
+    },
+    FmAnd {
+        it: u8,
+        is: u8,
+    },
+    FmOr {
+        it: u8,
+        is: u8,
+    },
+    Branch {
+        cond: Cond,
+        is: u8,
+        it: u8,
+        target: u16,
+    },
+    Bal {
+        it: u8,
+        link: u16,
+        target: u16,
+    },
+    Jr {
+        is: u8,
+    },
+    Jalr {
+        it: u8,
+        is: u8,
+        link: u16,
+    },
+    Move {
+        ft: u8,
+        fs: u8,
+        dest: u32,
+    },
+    Mr32 {
+        ft: u8,
+        fs: u8,
+        dest: u32,
+    },
+    /// DIV and RSQRT: fs.fsf over ft.ftf.
+    Div {
+        fs: u8,
+        fsf: u8,
+        ft: u8,
+        ftf: u8,
+        root: bool,
+    },
+    Sqrt {
+        ft: u8,
+        ftf: u8,
+    },
+    Mtir {
+        it: u8,
+        fs: u8,
+        fsf: u8,
+    },
+    Mfir {
+        ft: u8,
+        is: u8,
+        dest: u32,
+    },
+    Rnext {
+        ft: u8,
+        dest: u32,
+    },
+    Rget {
+        ft: u8,
+        dest: u32,
+    },
+    Rinit {
+        fs: u8,
+        fsf: u8,
+    },
+    Rxor {
+        fs: u8,
+        fsf: u8,
+    },
+    Mfp {
+        ft: u8,
+        dest: u32,
+    },
+    Xtop {
+        it: u8,
+    },
+    Xitop {
+        it: u8,
+    },
+    Xgkick {
+        is: u8,
+    },
+    /// ESADD to EEXP, by their opcode.
+    Efu {
+        code: u8,
+        fs: u8,
+        fsf: u8,
+    },
+    Invalid {
+        key: u32,
+        w: u32,
+    },
+}
+
+pub(super) fn decode(w: u32, pc: usize) -> Lower {
+    use Lower::*;
+    let (ft, fs) = (reg(w, 16) as u8, reg(w, 11) as u8);
+    let (it, is) = (ft & 0xF, fs & 0xF);
+    let d = dest(w);
+    let imm11 = (((w << 21) as i32) >> 21) as u16;
+    let imm15 = (((w >> 10) & 0x7800) | (w & 0x7FF)) as u16;
+    let imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
+    let imm24 = w & 0xFF_FFFF;
+    let target = (pc as isize + 1 + isize::from(imm11 as i16)).rem_euclid(CODE_SIZE as isize) as u16;
+    let link = (pc + 2) as u16;
+    let branch = |cond| Branch { cond, is, it, target };
+    match w >> 25 {
+        0x00 => Lq { ft, is, imm: imm11, dest: d },
+        0x01 => Sq { fs, it, imm: imm11, dest: d },
+        0x04 => Ilw { it, is, imm: imm11, dest: d },
+        0x05 => Isw { it, is, imm: imm11, dest: d },
+        0x08 => AddImm { it, is, imm: imm15 },
+        0x09 => AddImm { it, is, imm: imm15.wrapping_neg() },
+        0x10 => FcEq(imm24),
+        0x11 => FcSet(imm24),
+        0x12 => FcAnd(imm24),
+        0x13 => FcOr(imm24),
+        0x14 => FsEq { it, imm: imm12 },
+        0x15 => FsSet(imm12),
+        0x16 => FsAnd { it, imm: imm12 },
+        0x17 => FsOr { it, imm: imm12 },
+        0x18 => FmEq { it, is },
+        0x1A => FmAnd { it, is },
+        0x1B => FmOr { it, is },
+        0x1C => FcGet(it),
+        0x20 => branch(Cond::Always),
+        0x21 => Bal { it, link, target },
+        0x24 => Jr { is },
+        0x25 => Jalr { it, is, link },
+        0x28 => branch(Cond::Eq),
+        0x29 => branch(Cond::Ne),
+        0x2C => branch(Cond::Ltz),
+        0x2D => branch(Cond::Gtz),
+        0x2E => branch(Cond::Lez),
+        0x2F => branch(Cond::Gez),
+        0x40 => decode_op(w, ft, fs, d),
+        op => Invalid { key: 0x100 | op, w },
+    }
+}
+
+/// Opcode 0x40: integer arithmetic, and a second opcode in bits 10-6 and
+/// 1-0 when bits 5-2 are all set.
+fn decode_op(w: u32, ft: u8, fs: u8, d: u32) -> Lower {
+    use Lower::*;
+    let (it, is, id) = (ft & 0xF, fs & 0xF, reg(w, 6) as u8 & 0xF);
+    let (fsf, ftf) = (((w >> 21) & 3) as u8, ((w >> 23) & 3) as u8);
+    let code = ((w >> 4) & 0x7C) | (w & 3);
+    let int = |op| Int { op, id, is, it };
+    match w & 0x3F {
+        0x30 => return int(self::Int::Add),
+        0x31 => return int(self::Int::Sub),
+        0x32 => return AddImm { it, is, imm: ((((w >> 6) as i32) << 27) >> 27) as u16 },
+        0x34 => return int(self::Int::And),
+        0x35 => return int(self::Int::Or),
+        0x3C..=0x3F => {}
+        _ => return Invalid { key: 0x300 | code, w },
+    }
+    match code {
+        // LNOP is a MOVE that writes nothing.
+        0x30 if ft == 0 || d == 0 => Nop,
+        0x30 => Move { ft, fs, dest: d },
+        0x31 => Mr32 { ft, fs, dest: d },
+        0x34 => Lqi { ft, is, dest: d },
+        0x35 => Sqi { fs, it, dest: d },
+        0x36 => Lqd { ft, is, dest: d },
+        0x37 => Sqd { fs, it, dest: d },
+        0x38 => Div { fs, fsf, ft, ftf, root: false },
+        0x39 => Sqrt { ft, ftf },
+        0x3A => Div { fs, fsf, ft, ftf, root: true },
+        // WAITQ and WAITP: results are always there.
+        0x3B | 0x7B => Nop,
+        0x3C => Mtir { it, fs, fsf },
+        0x3D => Mfir { ft, is, dest: d },
+        0x3E => Ilw { it, is, imm: 0, dest: d },
+        0x3F => Isw { it, is, imm: 0, dest: d },
+        0x40 => Rnext { ft, dest: d },
+        0x41 => Rget { ft, dest: d },
+        0x42 => Rinit { fs, fsf },
+        0x43 => Rxor { fs, fsf },
+        0x64 => Mfp { ft, dest: d },
+        0x68 => Xtop { it },
+        0x69 => Xitop { it },
+        0x6C => Xgkick { is },
+        0x70..=0x76 | 0x78..=0x7A | 0x7C..=0x7E => Efu { code: code as u8, fs, fsf },
+        _ => Invalid { key: 0x300 | code, w },
     }
 }
 
 impl Vu1 {
+    /// Returns where the instruction branches to, after its delay slot.
+    #[inline(always)]
+    pub(super) fn lower(&mut self, l: Lower, gif: &mut Gif, gs: &mut Gs) -> Option<usize> {
+        use Lower::*;
+        match l {
+            Nop => {}
+            Loi(value) => self.i = value,
+            Lq { ft, is, imm, dest } => self.set_vf(ft, dest, self.load(self.vi(is).wrapping_add(imm))),
+            Lqi { ft, is, dest } => {
+                let at = self.vi(is);
+                self.set_vf(ft, dest, self.load(at));
+                self.set_vi(is, at.wrapping_add(1));
+            }
+            Lqd { ft, is, dest } => {
+                let at = self.vi(is).wrapping_sub(1);
+                self.set_vi(is, at);
+                self.set_vf(ft, dest, self.load(at));
+            }
+            Sq { fs, it, imm, dest } => self.store(self.vi(it).wrapping_add(imm), dest, self.vf(fs)),
+            Sqi { fs, it, dest } => {
+                let at = self.vi(it);
+                self.store(at, dest, self.vf(fs));
+                self.set_vi(it, at.wrapping_add(1));
+            }
+            Sqd { fs, it, dest } => {
+                let at = self.vi(it).wrapping_sub(1);
+                self.set_vi(it, at);
+                self.store(at, dest, self.vf(fs));
+            }
+            Ilw { it, is, imm, dest } => self.set_vi(it, field(self.load(self.vi(is).wrapping_add(imm)), dest) as u16),
+            Isw { it, is, imm, dest } => self.store(self.vi(is).wrapping_add(imm), dest, [u32::from(self.vi(it)); 4]),
+            AddImm { it, is, imm } => self.set_vi(it, self.vi(is).wrapping_add(imm)),
+            Int { op, id, is, it } => {
+                let (s, t) = (self.vi(is), self.vi(it));
+                self.set_vi(
+                    id,
+                    match op {
+                        self::Int::Add => s.wrapping_add(t),
+                        self::Int::Sub => s.wrapping_sub(t),
+                        self::Int::And => s & t,
+                        self::Int::Or => s | t,
+                    },
+                );
+            }
+            FcEq(imm) => self.set_vi(1, u16::from(self.clip == imm)),
+            FcSet(imm) => self.clip = imm,
+            FcAnd(imm) => self.set_vi(1, u16::from(self.clip & imm != 0)),
+            FcOr(imm) => self.set_vi(1, u16::from(self.clip | imm == 0xFF_FFFF)),
+            FcGet(it) => self.set_vi(it, (self.clip & 0xFFF) as u16),
+            FsEq { it, imm } => self.set_vi(it, u16::from(self.status & 0xFFF == imm)),
+            FsSet(imm) => self.status = (self.status & 0x3F) | (imm & 0xFC0),
+            FsAnd { it, imm } => self.set_vi(it, (self.status & imm) as u16),
+            FsOr { it, imm } => self.set_vi(it, u16::from((self.status | imm) & 0xFFF == 0xFFF)),
+            FmEq { it, is } => self.set_vi(it, u16::from(self.mac as u16 == self.vi(is))),
+            FmAnd { it, is } => self.set_vi(it, self.mac as u16 & self.vi(is)),
+            FmOr { it, is } => self.set_vi(it, u16::from(self.mac as u16 | self.vi(is) == 0xFFFF)),
+            Branch { cond, is, it, target } => {
+                let (s, t) = (self.vi(is), self.vi(it));
+                let taken = match cond {
+                    Cond::Always => true,
+                    Cond::Eq => t == s,
+                    Cond::Ne => t != s,
+                    Cond::Ltz => (s as i16) < 0,
+                    Cond::Gtz => (s as i16) > 0,
+                    Cond::Lez => (s as i16) <= 0,
+                    Cond::Gez => (s as i16) >= 0,
+                };
+                return taken.then_some(usize::from(target));
+            }
+            Bal { it, link, target } => {
+                self.set_vi(it, link);
+                return Some(usize::from(target));
+            }
+            Jr { is } => return Some(usize::from(self.vi(is)) % CODE_SIZE),
+            Jalr { it, is, link } => {
+                let to = self.vi(is);
+                self.set_vi(it, link);
+                return Some(usize::from(to) % CODE_SIZE);
+            }
+            Move { ft, fs, dest } => self.set_vf(ft, dest, self.vf(fs)),
+            Mr32 { ft, fs, dest } => {
+                let s = self.vf(fs);
+                self.set_vf(ft, dest, [s[1], s[2], s[3], s[0]]);
+            }
+            Div { fs, fsf, ft, ftf, root } => self.divide(self.element(fs, fsf), self.element(ft, ftf), root),
+            Sqrt { ft, ftf } => self.square_root(self.element(ft, ftf)),
+            Mtir { it, fs, fsf } => self.set_vi(it, self.element(fs, fsf) as u16),
+            Mfir { ft, is, dest } => self.set_vf(ft, dest, [self.vi(is) as i16 as u32; 4]),
+            Rnext { ft, dest } => {
+                self.r = next_random(self.r);
+                self.set_vf(ft, dest, [self.r; 4]);
+            }
+            Rget { ft, dest } => self.set_vf(ft, dest, [self.r; 4]),
+            Rinit { fs, fsf } => self.r = ONE | (self.element(fs, fsf) & 0x7F_FFFF),
+            Rxor { fs, fsf } => self.r = ONE | ((self.r ^ self.element(fs, fsf)) & 0x7F_FFFF),
+            Mfp { ft, dest } => self.set_vf(ft, dest, [self.p; 4]),
+            Xtop { it } => self.set_vi(it, self.top),
+            Xitop { it } => self.set_vi(it, self.itop),
+            Xgkick { is } => self.xgkick(self.vi(is), gif, gs),
+            Efu { code, fs, fsf } => self.efu(code, self.vf(fs), self.element(fs, fsf)),
+            Invalid { key, w } => self.invalid(key, "lower", w),
+        }
+        None
+    }
+
+    /// The EFU's functions of fs or fs.fsf, into P.
+    #[inline(never)]
+    fn efu(&mut self, code: u8, v: [u32; 4], element: u32) {
+        let [x, y, z, w] = v.map(float);
+        let (e, sq) = (float(element), x * x + y * y + z * z);
+        let p = match code {
+            0x70 => sq,
+            0x71 => 1.0 / sq,
+            0x72 => sq.sqrt(),
+            0x73 => 1.0 / sq.sqrt(),
+            0x74 => y.atan2(x),
+            0x75 => z.atan2(x),
+            0x76 => x + y + z + w,
+            0x78 => e.sqrt(),
+            0x79 => 1.0 / e.sqrt(),
+            0x7A => 1.0 / e,
+            0x7C => e.sin(),
+            0x7D => e.atan(),
+            _ => (-e).exp(),
+        };
+        self.p = result(p);
+    }
+
     /// DIV and RSQRT: Q = n / d, or n / sqrt(|d|). Dividing by zero gives the
     /// largest float, signed like the result would be.
     fn divide(&mut self, n: u32, d: u32, root: bool) {
@@ -162,14 +447,14 @@ impl Vu1 {
             flags |= if x == 0.0 { INVALID } else { DIVIDE };
             (if root { n } else { n ^ d } & 0x8000_0000) | 0x7FFF_FFFF
         } else {
-            result(x / divisor).0
+            result(x / divisor)
         };
         self.division_flags(flags);
     }
 
     fn square_root(&mut self, d: u32) {
         let y = float(d);
-        self.q = result(y.abs().sqrt()).0;
+        self.q = result(y.abs().sqrt());
         self.division_flags(if y < 0.0 { INVALID } else { 0 });
     }
 
@@ -217,7 +502,7 @@ mod tests {
     }
 
     fn exec(vu: &mut Vu1, w: u32) -> Option<usize> {
-        vu.lower(w, 0x100, &mut Gif::default(), &mut Gs::default())
+        vu.lower(decode(w, 0x100), &mut Gif::default(), &mut Gs::default())
     }
 
     #[test]
@@ -362,9 +647,9 @@ mod tests {
                 (NOP, LNOP),
             ],
         );
-        vu.code[0x18] = u64::from(LNOP) | u64::from(NOP) << 32;
-        vu.code[0x1A] = u64::from(0x24u32 << 25 | 15 << 11) | u64::from(NOP) << 32;
-        vu.code[0x1B] = u64::from(iaddiu(5, 5, 10)) | u64::from(NOP) << 32;
+        vu.write_code(0x18, u64::from(LNOP) | u64::from(NOP) << 32);
+        vu.write_code(0x1A, u64::from(0x24u32 << 25 | 15 << 11) | u64::from(NOP) << 32);
+        vu.write_code(0x1B, u64::from(iaddiu(5, 5, 10)) | u64::from(NOP) << 32);
         run(&mut vu, 0x10);
         assert_eq!(vu.vi[1..6], [0, 3, 3, 1, 10]);
         assert_eq!((vu.vi[15], vu.tpc), (0x17, 0x19));
