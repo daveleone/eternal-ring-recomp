@@ -30,7 +30,7 @@ and compile it into a native executable on your machine.
 # 1. Copy the game files out of your disc image (checks it is the supported version)
 cargo xtask extract path/to/eternal-ring.iso
 
-# 2. Translate the game's code into C (written to generated/)
+# 2. Translate the game's code into C, and its VU1 programs into Rust (written to generated/)
 cargo xtask recomp
 
 # 3. Build and run
@@ -62,9 +62,10 @@ elsewhere): each save is a directory in it, as on a real card.
 |---|---|
 | `crates/r5900` | R5900 (PS2 main CPU) instruction decoder and disassembler |
 | `crates/formats` | Readers for ISO 9660, ELF, VU overlay sections, IRX modules, `ERDATA.BIN` |
-| `crates/recomp` | The recompiler: finds functions and emits C |
+| `crates/recomp` | The recompiler: finds functions and emits C, and turns the VU1 programs into Rust |
+| `crates/vu1-check` | Random VU1 programs, compiled and checked against the interpreter |
 | `crates/runtime` | The PS2 environment the translated code runs in (memory, kernel, graphics, audio, I/O) |
-| `crates/game` | The final executable: links the runtime with the generated C |
+| `crates/game` | The final executable: links the runtime with the generated code |
 | `crates/xtask` | Project commands (`extract`, `recomp`, `run`) |
 | `include/` | C headers shared by the generated code and the runtime |
 | `config/` | Per-game configuration (hashes, function overrides, jump tables, hooks) |

@@ -8,6 +8,10 @@
 //!   0x3000 (about 680 instructions in total). VIF1 loads them and their data
 //!   into [`Vu1`], which decodes each instruction pair as it is loaded and
 //!   interprets them when VIF1 starts one.
+//! * The recompiler also turns those programs into Rust ([`Program`]): each
+//!   pair becomes a call of [`Vu1::exec`] on a [`Pair`] decoded at compile
+//!   time, so the compiler leaves only what the pair does. VU1 runs that code
+//!   where its code memory holds the program, and interprets the rest.
 //!
 //! Instructions run one after the other, with no pipeline: every result is
 //! there for the next instruction. The game's programs read Q, P and the clip
@@ -31,13 +35,13 @@ pub const DATA_SIZE: usize = 1024;
 const I_BIT: u32 = 1 << 31;
 const E_BIT: u32 = 1 << 30;
 /// A program that runs longer is stopped.
-const LIMIT: u32 = 1 << 24;
+pub const LIMIT: u32 = 1 << 24;
 const ONE: u32 = 0x3F80_0000;
 
 pub struct Vu1 {
     code: Box<[u64; CODE_SIZE]>,
     pairs: Box<[Pair; CODE_SIZE]>,
-    pub data: Box<[[u32; 4]; DATA_SIZE]>,
+    pub data: [[u32; 4]; DATA_SIZE],
     vf: [[u32; 4]; 32],
     vi: [u16; 16],
     acc: [u32; 4],
@@ -53,7 +57,31 @@ pub struct Vu1 {
     itop: u16,
     /// Where MSCNT continues: after the last program's end.
     tpc: usize,
+    programs: &'static [Program],
+    /// By instruction: 1 + the index in `programs` of the program with a
+    /// block starting there, if code memory holds that program.
+    entries: Box<[u8; CODE_SIZE]>,
+    /// Code was written since `entries` was worked out.
+    stale: bool,
     logged: BTreeSet<u32>,
+}
+
+/// A VU1 program the recompiler compiled.
+pub struct Program {
+    /// In instructions.
+    pub addr: usize,
+    pub code: &'static [u64],
+    /// Where `run` can start: each is the start of a block.
+    pub starts: &'static [u16],
+    /// Runs blocks from `pc` while each fits in the instructions left.
+    pub run: fn(vu: &mut Vu1, pc: usize, left: &mut u32, gif: &mut Gif, gs: &mut Gs) -> Exit,
+}
+
+pub enum Exit {
+    /// The program ended: MSCNT continues there.
+    End(usize),
+    /// The interpreter goes on from there, with no branch pending.
+    Interpret(usize),
 }
 
 impl Default for Vu1 {
@@ -63,7 +91,7 @@ impl Default for Vu1 {
         Vu1 {
             code: Box::new([0; CODE_SIZE]),
             pairs: (0..CODE_SIZE).map(|pc| Pair::decode(0, pc)).collect::<Box<_>>().try_into().unwrap(),
-            data: Box::new([[0; 4]; DATA_SIZE]),
+            data: [[0; 4]; DATA_SIZE],
             vf,
             vi: [0; 16],
             acc: [0; 4],
@@ -77,21 +105,24 @@ impl Default for Vu1 {
             top: 0,
             itop: 0,
             tpc: 0,
+            programs: &[],
+            entries: Box::new([0; CODE_SIZE]),
+            stale: false,
             logged: BTreeSet::new(),
         }
     }
 }
 
-/// An instruction pair, decoded when it is written.
+/// An instruction pair, decoded when it is written, or when compiled code is.
 #[derive(Debug, Clone, Copy)]
-struct Pair {
+pub struct Pair {
     upper: upper::Upper,
     lower: lower::Lower,
     end: bool,
 }
 
 impl Pair {
-    fn decode(instr: u64, pc: usize) -> Pair {
+    pub const fn decode(instr: u64, pc: usize) -> Pair {
         let (lower, upper) = (instr as u32, (instr >> 32) as u32);
         let lower = if upper & I_BIT != 0 { lower::Lower::Loi(lower) } else { lower::decode(lower, pc) };
         Pair { upper: upper::decode(upper), lower, end: upper & E_BIT != 0 }
@@ -107,6 +138,26 @@ impl Vu1 {
         let addr = addr % CODE_SIZE;
         self.code[addr] = instr;
         self.pairs[addr] = Pair::decode(instr, addr);
+        self.stale = true;
+    }
+
+    /// Compiled programs, run where code memory holds them.
+    pub fn set_programs(&mut self, programs: &'static [Program]) {
+        assert!(programs.len() < usize::from(u8::MAX), "too many VU1 programs");
+        self.programs = programs;
+        self.stale = true;
+    }
+
+    fn find_programs(&mut self) {
+        self.stale = false;
+        self.entries.fill(0);
+        for (n, p) in self.programs.iter().enumerate() {
+            if self.code.get(p.addr..p.addr + p.code.len()) == Some(p.code) {
+                for &s in p.starts {
+                    self.entries[usize::from(s)] = n as u8 + 1;
+                }
+            }
+        }
     }
 
     /// Runs from `start`, in instructions, or from where the last program
@@ -114,18 +165,36 @@ impl Vu1 {
     pub fn run(&mut self, start: Option<u32>, top: u32, itop: u32, gif: &mut Gif, gs: &mut Gs) {
         self.top = top as u16;
         self.itop = itop as u16;
+        if self.stale {
+            self.find_programs();
+        }
         let mut pc = start.map_or(self.tpc, |s| s as usize % CODE_SIZE);
         let mut branch = None;
         let mut ending = false;
-        for _ in 0..LIMIT {
-            let pair = self.pairs[pc];
-            // Both halves read the registers as they were before the pair; when
-            // both write one, the upper's result stays.
-            let write = self.upper(pair.upper);
-            let jump = self.lower(pair.lower, gif, gs);
-            if let Some(w) = write {
-                self.commit(w);
+        let mut left = LIMIT;
+        // False for one instruction after compiled code gives up, so that the
+        // interpreter gets past what stopped it.
+        let mut compiled = true;
+        while left > 0 {
+            let program = self.entries[pc];
+            if program != 0 && compiled && branch.is_none() && !ending {
+                let run = self.programs[usize::from(program - 1)].run;
+                match run(self, pc, &mut left, gif, gs) {
+                    Exit::End(next) => {
+                        self.tpc = next;
+                        return;
+                    }
+                    Exit::Interpret(at) => {
+                        pc = at;
+                        compiled = false;
+                        continue;
+                    }
+                }
             }
+            compiled = true;
+            left -= 1;
+            let pair = self.pairs[pc];
+            let jump = self.exec(pair, gif, gs);
             let next: usize = std::mem::replace(&mut branch, jump).unwrap_or(pc + 1) % CODE_SIZE;
             if ending {
                 self.tpc = next;
@@ -136,6 +205,45 @@ impl Vu1 {
         }
         self.tpc = pc;
         self.log_once(u32::MAX, "a program ran for 16M instructions without ending: stopped");
+    }
+
+    /// Runs one pair, and returns where its branch goes, after the delay slot.
+    #[inline(always)]
+    pub fn exec(&mut self, pair: Pair, gif: &mut Gif, gs: &mut Gs) -> Option<usize> {
+        // Both halves read the registers as they were before the pair; when
+        // both write one, the upper's result stays.
+        let write = self.upper(pair.upper);
+        let jump = self.lower(pair.lower, gif, gs);
+        if let Some(w) = write {
+            self.commit(w);
+        }
+        jump
+    }
+
+    /// Everything a program can change, for checking compiled programs
+    /// against the interpreter.
+    pub fn state(&self) -> State {
+        State {
+            vf: self.vf,
+            vi: self.vi,
+            acc: self.acc,
+            i: self.i,
+            q: self.q,
+            p: self.p,
+            r: self.r,
+            mac: self.mac,
+            status: self.status,
+            clip: self.clip,
+            tpc: self.tpc,
+            data: self.data.to_vec(),
+        }
+    }
+
+    pub fn set_state(&mut self, s: &State) {
+        (self.vf, self.vi, self.acc) = (s.vf, s.vi, s.acc);
+        (self.i, self.q, self.p, self.r) = (s.i, s.q, s.p, s.r);
+        (self.mac, self.status, self.clip, self.tpc) = (s.mac, s.status, s.clip, s.tpc);
+        self.data.copy_from_slice(&s.data);
     }
 
     fn log_once(&mut self, key: u32, message: &str) {
@@ -149,35 +257,42 @@ impl Vu1 {
         self.log_once(key, &format!("{half} instruction 0x{w:08X} does not exist: skipped"));
     }
 
+    #[inline(always)]
     fn vi(&self, r: u8) -> u16 {
         self.vi[usize::from(r & 0xF)]
     }
 
+    #[inline(always)]
     fn set_vi(&mut self, r: u8, value: u16) {
         if r & 0xF != 0 {
             self.vi[usize::from(r & 0xF)] = value;
         }
     }
 
+    #[inline(always)]
     fn vf(&self, r: u8) -> [u32; 4] {
         self.vf[usize::from(r & 31)]
     }
 
     /// One field of a VF register: x is 0.
+    #[inline(always)]
     fn element(&self, r: u8, field: u8) -> u32 {
         self.vf(r)[usize::from(field & 3)]
     }
 
+    #[inline(always)]
     fn set_vf(&mut self, r: u8, dest: u32, value: [u32; 4]) {
         if r != 0 {
             set(&mut self.vf[usize::from(r & 31)], dest, value);
         }
     }
 
+    #[inline(always)]
     fn load(&self, addr: u16) -> [u32; 4] {
         self.data[addr as usize % DATA_SIZE]
     }
 
+    #[inline(always)]
     fn store(&mut self, addr: u16, dest: u32, value: [u32; 4]) {
         set(&mut self.data[addr as usize % DATA_SIZE], dest, value);
     }
@@ -213,7 +328,24 @@ impl Vu1 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub vf: [[u32; 4]; 32],
+    pub vi: [u16; 16],
+    pub acc: [u32; 4],
+    pub i: u32,
+    pub q: u32,
+    pub p: u32,
+    pub r: u32,
+    pub mac: u32,
+    pub status: u32,
+    pub clip: u32,
+    pub tpc: usize,
+    pub data: Vec<[u32; 4]>,
+}
+
 /// Writes the fields `dest` selects: x is bit 3, w bit 0.
+#[inline(always)]
 fn set(to: &mut [u32; 4], dest: u32, value: [u32; 4]) {
     let mask: [u32; 4] = std::array::from_fn(|k| 0u32.wrapping_sub(dest >> (3 - k) & 1));
     for k in 0..4 {
@@ -222,17 +354,18 @@ fn set(to: &mut [u32; 4], dest: u32, value: [u32; 4]) {
 }
 
 /// A 5-bit register field.
-fn reg(w: u32, at: u32) -> usize {
+const fn reg(w: u32, at: u32) -> usize {
     ((w >> at) & 0x1F) as usize
 }
 
 /// The dest field, xyzw in bits 24 to 21.
-fn dest(w: u32) -> u32 {
+const fn dest(w: u32) -> u32 {
     (w >> 21) & 0xF
 }
 
 /// All ones where `b` holds, for selects without branches that work on the
 /// four fields at once.
+#[inline(always)]
 fn mask(b: bool) -> u32 {
     0u32.wrapping_sub(u32::from(b))
 }
@@ -241,6 +374,7 @@ const SIGN: u32 = 0x8000_0000;
 
 /// A VU float as an `f32`: no denormals, and exponent 255 is a number,
 /// read here as the largest `f32`.
+#[inline(always)]
 fn float(x: u32) -> f32 {
     let exp = x & 0x7F80_0000;
     let (zero, huge) = (mask(exp == 0), mask(exp == 0x7F80_0000));
@@ -249,6 +383,7 @@ fn float(x: u32) -> f32 {
 
 /// `f32` results as VU floats, with their MAC flags: zero in bits 3 to 0
 /// for fields x to w, then sign, underflow and overflow 4, 8 and 12 bits up.
+#[inline(always)]
 fn results(r: [f32; 4]) -> ([u32; 4], u32) {
     let bits = r.map(f32::to_bits);
     let exp = bits.map(|b| b & 0x7F80_0000);
@@ -259,6 +394,7 @@ fn results(r: [f32; 4]) -> ([u32; 4], u32) {
 }
 
 /// Each field's top bit: x in bit 3, w in bit 0.
+#[inline(always)]
 fn top_bits(m: [u32; 4]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {

@@ -62,7 +62,7 @@ pub(super) struct Write {
     mac: Option<u32>,
 }
 
-pub(super) fn decode(w: u32) -> Upper {
+pub(super) const fn decode(w: u32) -> Upper {
     let (ft, fs, fd) = (reg(w, 16) as u8, reg(w, 11) as u8, reg(w, 6) as u8);
     let bc = B::Field(ft, (w & 3) as u8);
     let (op, b) = match w & 0x3F {
@@ -88,7 +88,7 @@ pub(super) fn decode(w: u32) -> Upper {
 
 /// Opcodes 0x3C to 0x3F, with 7 more opcode bits in the fd field: the ACC
 /// forms, conversions, ABS, CLIP and NOP.
-fn special(w: u32, ft: u8, fs: u8, bc: B) -> Upper {
+const fn special(w: u32, ft: u8, fs: u8, bc: B) -> Upper {
     let (d, code) = (dest(w), ((w >> 4) & 0x7C) | (w & 3));
     let (op, b) = match code {
         0x00..=0x0F | 0x18..=0x1B => (BROADCAST[code as usize >> 2], bc),
@@ -194,12 +194,14 @@ impl Vu1 {
     }
 }
 
+#[inline(always)]
 fn lanes(acc: [u32; 4], x: [f32; 4], y: [f32; 4], f: impl Fn(f32, f32, f32) -> f32) -> [f32; 4] {
     let acc = acc.map(float);
     std::array::from_fn(|k| f(acc[k], x[k], y[k]))
 }
 
 /// Six new bits for the clip flag: x, y and z beyond +|w| or -|w|.
+#[inline(always)]
 fn clip(s: [u32; 4], t: [u32; 4]) -> Write {
     let w = float(t[3]).abs();
     let bits = (0..3).fold(0, |bits, k| {

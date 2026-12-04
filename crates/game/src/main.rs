@@ -8,6 +8,12 @@ use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(has_vu1_code)]
+#[allow(clippy::all)]
+mod vu1 {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../generated/vu1.rs"));
+}
+
 #[cfg(has_game_code)]
 unsafe extern "C" {
     static recomp_funcs: [FuncEntry; 0];
@@ -80,6 +86,10 @@ fn run(on_vblank: Option<VblankHook>, inputs: Vec<Arc<Input>>) -> Result<()> {
     let funcs = translated_functions();
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
+    #[cfg(has_vu1_code)]
+    if std::env::var_os("ER_VU1_INTERPRET").is_none() {
+        rt.vu1.set_programs(vu1::PROGRAMS);
+    }
     rt.load_elf(&elf)?;
     rt.sif.cdvd.insert(runtime::disc::Disc::open(&game_dir)?);
     let save_dir = std::env::var_os("ER_SAVE_DIR")

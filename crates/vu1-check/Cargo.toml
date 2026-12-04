@@ -1,0 +1,13 @@
+[package]
+name = "vu1-check"
+description = "Random VU1 programs, compiled by recomp and checked against the interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+runtime.workspace = true
+
+[build-dependencies]
+recomp.workspace = true

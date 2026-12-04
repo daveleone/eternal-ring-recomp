@@ -92,7 +92,7 @@ pub fn emit(code: &Code, analysis: &Analysis, options: &Options, out_dir: &Path)
 fn remove_old_output(out_dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(out_dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "c" || e == "h") {
+        if path.extension().is_some_and(|e| e == "c" || e == "h" || e == "rs") {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
     }

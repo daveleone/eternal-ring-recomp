@@ -3,7 +3,7 @@
 //! Usage: recomp <config.toml> <game executable> <output dir>
 
 use anyhow::{Context, Result, bail, ensure};
-use recomp::{analysis, codegen, config};
+use recomp::{analysis, codegen, config, vu1};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
@@ -39,6 +39,21 @@ fn main() -> Result<()> {
         stats.translated,
         stats.unimplemented,
         stats.percent_translated()
+    );
+
+    let vudata = elf.section(".vudata").context("no .vudata section")?;
+    let vudata = file
+        .get(vudata.offset as usize..(vudata.offset + vudata.size) as usize)
+        .context(".vudata is outside the file")?;
+    let overlays: Vec<(usize, usize)> =
+        elf.vu_overlays(&file)?.iter().map(|o| (o.vu_addr as usize / 8, o.code.len() / 8)).collect();
+    let programs = vu1::find(&overlays, vudata)?;
+    let out = PathBuf::from(out_dir).join("vu1.rs");
+    std::fs::write(&out, vu1::emit(&programs)).with_context(|| format!("writing {}", out.display()))?;
+    eprintln!(
+        "recomp: {} VU1 programs compiled ({} instructions)",
+        programs.len(),
+        programs.iter().map(|p| p.code.len()).sum::<usize>()
     );
     Ok(())
 }
