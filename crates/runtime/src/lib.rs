@@ -15,6 +15,7 @@ pub mod gif;
 pub mod gs;
 pub mod hooks;
 pub mod intc;
+pub mod iop;
 pub mod kernel;
 pub mod mem;
 mod registers;
@@ -129,6 +130,8 @@ impl Runtime {
 
     fn vblank(&mut self) {
         self.sif.pad.vblank(&mut self.mem);
+        self.sif.iop.run(iop::CLOCK_HZ / 60);
+        self.sif.copy_to_ee(&mut self.mem);
         if let Some(hook) = &mut self.on_vblank {
             hook(&mut self.gs);
         }

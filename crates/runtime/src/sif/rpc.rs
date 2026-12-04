@@ -132,7 +132,9 @@ pub fn call(ctx: &mut Ctx, rt: &mut Runtime) {
         0x8000_0100 | 0x8000_0101 => rt.sif.pad.call(&mut rt.mem, &call),
         0x8000_0400 => rt.sif.mc.call(&mut rt.mem, &call),
         0x8000_0592..=0x8000_059A => rt.sif.cdvd.call(&mut rt.mem, &call),
-        _ => Reply::Unhandled,
+        super::iop::HEAP => rt.sif.iop_heap(&mut rt.mem, &call),
+        super::iop::LOADFILE => rt.sif.loadfile(&mut rt.mem, &call),
+        _ => rt.sif.iop_call(&mut rt.mem, &call),
     };
     if reply == Reply::Unhandled && rt.sif.rpc.first_time(call.server, Some(call.function)) {
         eprintln!(

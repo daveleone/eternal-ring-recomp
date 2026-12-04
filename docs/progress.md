@@ -259,5 +259,30 @@
   take as much of their data as a transfer holds at once, not one word at a
   time, and V4-32 vectors, nearly all of it, are copied as they are
 ## Step 4: audio
+- [x] The sound modules run on an emulated IOP (`runtime::iop`): an R3000A
+  interpreter (MIPS I, without load delays), IRX loading at 64 KB
+  boundaries with its relocations, and modules linked to each other's
+  exports as the IOP's loader links them. Calls into the kernel's libraries
+  end in a `syscall` answered in Rust: intrman, loadcore, sifman, sifcmd,
+  stdio, sysclib, sysmem, thbase and timrman, as far as the modules call
+  them. Threads run by priority, interrupt handlers on a stack of their
+  own; hardware timers raise their interrupts as IOP time passes, and time
+  jumps ahead when every thread waits. LOADFILE loads LIBSD, MODMIDI,
+  MODHSYN, SDRDRV and FSIOPSND from the disc (the other modules stay
+  replaced), the IOP heap hands out IOP memory, the EE's SIF DMA writes IOP
+  memory and the modules' SIF DMA writes EE memory. The game's SDRDRV
+  (0x80000701) and FSIOPSND (0x1010) calls run the server's function on
+  its thread. DMA moves a word a cycle, or, to an SPU2 core in auto-DMA,
+  as fast as the core plays it (a 4-byte sample at 48 kHz); a transfer
+  stopped on the way ends without an interrupt. STATX says the core's
+  transfer is done, which LIBSD's DMA handler waits for.
+  Timers count what their mode says: FSIOPSND's tick counts 66 lines (about
+  240 a second), and its handler reads "compare reached" from the status.
+  cdvdman's reads, for FSIOPSND's voice streaming, come from the disc at
+  once. FSIOPSND's init, the sound data going to SPU2 memory in 16 KB
+  pieces and the per-frame commands are all answered. No sound yet: the
+  SPU2's registers are only stored
+- [ ] SPU2: voices, ADPCM, envelopes, mixing, output through cpal
+- [ ] Voice streaming into the SPU2, reverb
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

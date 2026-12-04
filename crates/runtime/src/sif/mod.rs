@@ -7,16 +7,20 @@
 //! | cdvdman (kernel)   | reads from the extracted files in `game/`      |
 //! | PADMAN + SIO2MAN   | a DualShock 2: keyboard, or a gamepad (gilrs)  |
 //! | MCMAN + MCSERV     | memory card as files in `saves/mc0/`           |
-//! | FSIOPSND, LIBSD, SDRDRV, MODHSYN, MODMIDI | forwarded to `audio` |
+//! | LOADFILE, IOP heap | load modules and hand out memory on [`Iop`]    |
+//! | FSIOPSND, LIBSD, SDRDRV, MODHSYN, MODMIDI | run on [`Iop`]       |
 //!
-//! Everything except audio is replaced by plain Rust, so no IOP code runs
-//! for them.
+//! Everything except sound is replaced by plain Rust, so no IOP code runs
+//! for it. The sound modules are the game's own, run on the emulated IOP.
 
 pub mod cdvd;
 mod dma;
+mod iop;
 pub mod mc;
 pub mod pad;
 pub mod rpc;
+
+use crate::iop::Iop;
 
 /// `SifGetReg`/`SifSetReg` numbers of the hardware registers (0x1000_F200...).
 const MSCOM: u32 = 1;
@@ -35,7 +39,7 @@ const BOOTED: u32 = SIFINIT | CMDINIT | BOOTEND;
 
 /// Where the IOP says it receives SIF commands (SMCOM), in its own 2 MB of
 /// RAM. The EE's command library sends there; nothing on the IOP side reads
-/// that memory, because the modules are replaced.
+/// that memory: commands are answered here.
 pub const IOP_CMD_BUFFER: u32 = 0x000F_0000;
 
 /// The SIF registers, as the EE reads and writes them through the kernel.
@@ -58,6 +62,7 @@ pub struct Sif {
     pub cdvd: cdvd::Cdvd,
     pub mc: mc::Mc,
     pub pad: pad::Pad,
+    pub iop: Iop,
 }
 
 impl Default for Sif {
@@ -72,11 +77,17 @@ impl Default for Sif {
             cdvd: cdvd::Cdvd::default(),
             mc: mc::Mc::default(),
             pad: pad::Pad::default(),
+            iop: Iop::default(),
         }
     }
 }
 
 impl Sif {
+    pub fn insert_disc(&mut self, disc: crate::disc::Disc) {
+        self.cdvd.insert(disc);
+        self.iop.insert_disc(self.cdvd.disc().clone());
+    }
+
     /// `SifGetReg(reg)`. Registers that do not exist read as 0.
     pub fn get_reg(&self, reg: u32) -> u32 {
         match reg {

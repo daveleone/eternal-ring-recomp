@@ -51,6 +51,30 @@ ELENG, and the clip flag at least 4 after CLIP: the latencies, never less.
 
 Also `IOPRP165.IMG` (IOP kernel module replacement image).
 
+The game loads them in this order: SIO2MAN, PADMAN, MCMAN, MCSERV, LIBSD,
+MODMIDI, MODHSYN, SDRDRV, FSIOPSND, after rebooting the IOP with
+`IOPRP165.IMG`. The five sound modules import, by function index:
+
+| Library | Functions |
+|---|---|
+| intrman | 4-9 (handlers, enable, CPU interrupts on/off), 17, 18 (suspend, resume) |
+| loadcore | 4, 5 (cache flushes), 6 (RegisterLibraryEntries) |
+| sifman | 5, 7, 8, 29 (init, SIF DMA and its status, init check) |
+| sifcmd | 14-17, 19, 22 (RPC: init, bind, call, register, queue, loop) |
+| thbase | 4-6, 8, 14, 20, 24-27, 34, 40 (threads, sleep and wakeup, system time) |
+| timrman | 4, 6-8, 11, 16 (hardware timers) |
+| sysmem | 4, 5 (memory) |
+| stdio, sysclib | 4 (`printf`), 23 (`strcpy`) |
+| cdvdman, ioman | 6, 11, 13; 4-6, 8, 9 (FSIOPSND's voice streaming) |
+
+LIBSD exports libsd to the others, MODMIDI and MODHSYN their own
+libraries. SDRDRV serves RPC 0x80000701 and FSIOPSND 0x1010. LIBSD's
+handlers take DMA channels 4 and 7 (interrupts 36 and 40, one per SPU2
+core) and the SPU2's own interrupt (9); FSIOPSND ticks on hardware timer 1,
+which counts horizontal blanks (interrupt 5). FSIOPSND streams voice from
+the disc with cdvdman into two 32 KB halves of IOP memory, which LIBSD's
+block transfer feeds to SPU2 core 1 in auto-DMA, one half after the other.
+
 ## Data
 
 - `ERDATA.BIN` (422 MB): a 16-sector (32 KB) header holding a table of 4096

@@ -9,8 +9,9 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > the memory card and skips the movies (they are not played yet). A window shows what
 > the GS displays, drawn in software: the logos, the title screen and, after New Game,
 > the opening scene, whose sea and coast VU1 draws. That scene runs at about 28 of its 30
-> frames a second for now. The keyboard or a gamepad plays the controller. Next: a faster VU1,
-> then sound. See [docs/progress.md](docs/progress.md).
+> frames a second for now. The keyboard or a gamepad plays the controller. The game's sound
+> modules run on an emulated IOP and answer its sound calls, but nothing is heard yet. Next:
+> the SPU2, so it plays. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,

@@ -91,7 +91,7 @@ fn run(on_vblank: Option<VblankHook>, inputs: Vec<Arc<Input>>) -> Result<()> {
         rt.vu1.set_programs(vu1::PROGRAMS);
     }
     rt.load_elf(&elf)?;
-    rt.sif.cdvd.insert(runtime::disc::Disc::open(&game_dir)?);
+    rt.sif.insert_disc(runtime::disc::Disc::open(&game_dir)?);
     let save_dir = std::env::var_os("ER_SAVE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../saves"));

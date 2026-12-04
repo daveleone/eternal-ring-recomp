@@ -17,6 +17,7 @@ use super::rpc::{Call, Reply};
 use crate::disc::{Disc, SECTOR_SIZE};
 use crate::mem::Memory;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 const INIT: u32 = 0x8000_0592;
 const S_COMMAND: u32 = 0x8000_0593;
@@ -52,14 +53,19 @@ mod search {
 
 #[derive(Debug, Default)]
 pub struct Cdvd {
-    disc: Disc,
+    disc: Rc<Disc>,
     /// Files already found, for the log.
     found: BTreeSet<String>,
 }
 
 impl Cdvd {
     pub fn insert(&mut self, disc: Disc) {
-        self.disc = disc;
+        self.disc = Rc::new(disc);
+    }
+
+    /// The IOP's modules read it too.
+    pub fn disc(&self) -> &Rc<Disc> {
+        &self.disc
     }
 
     pub fn call(&mut self, mem: &mut Memory, call: &Call) -> Reply {
