@@ -6,7 +6,8 @@
 //! * **VU1** runs the game's 4 microprograms, linked into the executable as
 //!   `.DVP.overlay..*` sections at VU addresses 0x0000, 0x1000, 0x2000 and
 //!   0x3000 (about 680 instructions in total). VIF1 loads them and their data
-//!   into [`Vu1`], which interprets them when VIF1 starts one.
+//!   into [`Vu1`], which decodes each instruction pair as it is loaded and
+//!   interprets them when VIF1 starts one.
 //!
 //! Instructions run one after the other, with no pipeline: every result is
 //! there for the next instruction. The game's programs read Q, P and the clip
@@ -34,7 +35,8 @@ const LIMIT: u32 = 1 << 24;
 const ONE: u32 = 0x3F80_0000;
 
 pub struct Vu1 {
-    pub code: Box<[u64; CODE_SIZE]>,
+    code: Box<[u64; CODE_SIZE]>,
+    pairs: Box<[Pair; CODE_SIZE]>,
     pub data: Box<[[u32; 4]; DATA_SIZE]>,
     vf: [[u32; 4]; 32],
     vi: [u16; 16],
@@ -60,6 +62,7 @@ impl Default for Vu1 {
         vf[0][3] = ONE;
         Vu1 {
             code: Box::new([0; CODE_SIZE]),
+            pairs: (0..CODE_SIZE).map(|pc| Pair::decode(0, pc)).collect::<Box<_>>().try_into().unwrap(),
             data: Box::new([[0; 4]; DATA_SIZE]),
             vf,
             vi: [0; 16],
@@ -79,7 +82,33 @@ impl Default for Vu1 {
     }
 }
 
+/// An instruction pair, decoded when it is written.
+#[derive(Debug, Clone, Copy)]
+struct Pair {
+    upper: upper::Upper,
+    lower: lower::Lower,
+    end: bool,
+}
+
+impl Pair {
+    fn decode(instr: u64, pc: usize) -> Pair {
+        let (lower, upper) = (instr as u32, (instr >> 32) as u32);
+        let lower = if upper & I_BIT != 0 { lower::Lower::Loi(lower) } else { lower::decode(lower, pc) };
+        Pair { upper: upper::decode(upper), lower, end: upper & E_BIT != 0 }
+    }
+}
+
 impl Vu1 {
+    pub fn code(&self) -> &[u64; CODE_SIZE] {
+        &self.code
+    }
+
+    pub fn write_code(&mut self, addr: usize, instr: u64) {
+        let addr = addr % CODE_SIZE;
+        self.code[addr] = instr;
+        self.pairs[addr] = Pair::decode(instr, addr);
+    }
+
     /// Runs from `start`, in instructions, or from where the last program
     /// ended. XGKICK sends packets down GIF path 1 as they are kicked.
     pub fn run(&mut self, start: Option<u32>, top: u32, itop: u32, gif: &mut Gif, gs: &mut Gs) {
@@ -89,24 +118,20 @@ impl Vu1 {
         let mut branch = None;
         let mut ending = false;
         for _ in 0..LIMIT {
-            let instr = self.code[pc];
-            let (lower, upper) = (instr as u32, (instr >> 32) as u32);
+            let pair = self.pairs[pc];
             // Both halves read the registers as they were before the pair; when
             // both write one, the upper's result stays.
-            let write = self.upper(upper);
-            let jump = if upper & I_BIT == 0 { self.lower(lower, pc, gif, gs) } else { None };
+            let write = self.upper(pair.upper);
+            let jump = self.lower(pair.lower, gif, gs);
             if let Some(w) = write {
                 self.commit(w);
-            }
-            if upper & I_BIT != 0 {
-                self.i = lower;
             }
             let next: usize = std::mem::replace(&mut branch, jump).unwrap_or(pc + 1) % CODE_SIZE;
             if ending {
                 self.tpc = next;
                 return;
             }
-            ending = upper & E_BIT != 0;
+            ending = pair.end;
             pc = next;
         }
         self.tpc = pc;
@@ -119,19 +144,33 @@ impl Vu1 {
         }
     }
 
-    fn vi(&self, r: usize) -> u16 {
-        self.vi[r & 0xF]
+    #[cold]
+    fn invalid(&mut self, key: u32, half: &str, w: u32) {
+        self.log_once(key, &format!("{half} instruction 0x{w:08X} does not exist: skipped"));
     }
 
-    fn set_vi(&mut self, r: usize, value: u16) {
+    fn vi(&self, r: u8) -> u16 {
+        self.vi[usize::from(r & 0xF)]
+    }
+
+    fn set_vi(&mut self, r: u8, value: u16) {
         if r & 0xF != 0 {
-            self.vi[r & 0xF] = value;
+            self.vi[usize::from(r & 0xF)] = value;
         }
     }
 
-    fn set_vf(&mut self, r: usize, dest: u32, value: [u32; 4]) {
+    fn vf(&self, r: u8) -> [u32; 4] {
+        self.vf[usize::from(r & 31)]
+    }
+
+    /// One field of a VF register: x is 0.
+    fn element(&self, r: u8, field: u8) -> u32 {
+        self.vf(r)[usize::from(field & 3)]
+    }
+
+    fn set_vf(&mut self, r: u8, dest: u32, value: [u32; 4]) {
         if r != 0 {
-            set(&mut self.vf[r], dest, value);
+            set(&mut self.vf[usize::from(r & 31)], dest, value);
         }
     }
 
@@ -176,10 +215,9 @@ impl Vu1 {
 
 /// Writes the fields `dest` selects: x is bit 3, w bit 0.
 fn set(to: &mut [u32; 4], dest: u32, value: [u32; 4]) {
-    for (i, (t, v)) in to.iter_mut().zip(value).enumerate() {
-        if dest & (8 >> i) != 0 {
-            *t = v;
-        }
+    let mask: [u32; 4] = std::array::from_fn(|k| 0u32.wrapping_sub(dest >> (3 - k) & 1));
+    for k in 0..4 {
+        to[k] = to[k] & !mask[k] | value[k] & mask[k];
     }
 }
 
@@ -193,28 +231,51 @@ fn dest(w: u32) -> u32 {
     (w >> 21) & 0xF
 }
 
+/// All ones where `b` holds, for selects without branches that work on the
+/// four fields at once.
+fn mask(b: bool) -> u32 {
+    0u32.wrapping_sub(u32::from(b))
+}
+
+const SIGN: u32 = 0x8000_0000;
+
 /// A VU float as an `f32`: no denormals, and exponent 255 is a number,
 /// read here as the largest `f32`.
 fn float(x: u32) -> f32 {
-    match x & 0x7F80_0000 {
-        0 => f32::from_bits(x & 0x8000_0000),
-        0x7F80_0000 => f32::from_bits((x & 0x8000_0000) | 0x7F7F_FFFF),
-        _ => f32::from_bits(x),
+    let exp = x & 0x7F80_0000;
+    let (zero, huge) = (mask(exp == 0), mask(exp == 0x7F80_0000));
+    f32::from_bits(x & (!(zero | huge) | SIGN) | 0x7F7F_FFFF & huge)
+}
+
+/// `f32` results as VU floats, with their MAC flags: zero in bits 3 to 0
+/// for fields x to w, then sign, underflow and overflow 4, 8 and 12 bits up.
+fn results(r: [f32; 4]) -> ([u32; 4], u32) {
+    let bits = r.map(f32::to_bits);
+    let exp = bits.map(|b| b & 0x7F80_0000);
+    let (zero, over) = (exp.map(|e| mask(e == 0)), exp.map(|e| mask(e == 0x7F80_0000)));
+    let value = std::array::from_fn(|k| bits[k] & (!(zero[k] | over[k]) | SIGN) | 0x7FFF_FFFF & over[k]);
+    let under: [u32; 4] = std::array::from_fn(|k| zero[k] & mask(bits[k] & 0x7F_FFFF != 0));
+    (value, top_bits(zero) | top_bits(bits) << 4 | top_bits(under) << 8 | top_bits(over) << 12)
+}
+
+/// Each field's top bit: x in bit 3, w in bit 0.
+fn top_bits(m: [u32; 4]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_castsi128_ps, _mm_movemask_ps, _mm_set_epi32};
+        let [x, y, z, w] = m.map(|f| f as i32);
+        // SAFETY: every x86_64 CPU has SSE and SSE2.
+        unsafe { _mm_movemask_ps(_mm_castsi128_ps(_mm_set_epi32(x, y, z, w))) as u32 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (m[0] >> 31) << 3 | (m[1] >> 31) << 2 | (m[2] >> 31) << 1 | m[3] >> 31
     }
 }
 
-/// An `f32` result as a VU float, with its MAC flag bits for field x (shift
-/// them right for the others): zero, sign, underflow, overflow.
-fn result(r: f32) -> (u32, u32) {
-    let bits = r.to_bits();
-    let sign = bits & 0x8000_0000;
-    let s = if sign != 0 { 0x80 } else { 0 };
-    match bits & 0x7F80_0000 {
-        0x7F80_0000 => (sign | 0x7FFF_FFFF, s | 0x8000),
-        0 if bits & 0x7F_FFFF != 0 => (sign, s | 0x808),
-        0 => (sign, s | 0x8),
-        _ => (bits, s),
-    }
+/// One result, for the instructions that work on a single field.
+fn result(r: f32) -> u32 {
+    results([r; 4]).0[0]
 }
 
 #[cfg(test)]
@@ -225,7 +286,7 @@ mod tests {
     pub(super) fn program(vu: &mut Vu1, at: usize, pairs: &[(u32, u32)]) {
         for (k, &(upper, lower)) in pairs.iter().enumerate() {
             let e = if k + 1 == pairs.len() { E_BIT } else { 0 };
-            vu.code[at + k] = u64::from(lower) | u64::from(upper | e) << 32;
+            vu.write_code(at + k, u64::from(lower) | u64::from(upper | e) << 32);
         }
     }
 
@@ -245,10 +306,11 @@ mod tests {
         assert_eq!(float(0x7F80_0000), f32::MAX);
         assert_eq!(float(0xFFFF_FFFF), -f32::MAX);
         assert_eq!(float(1), 0.0);
-        assert_eq!(result(f32::INFINITY), (0x7FFF_FFFF, 0x8000));
-        assert_eq!(result(-1e-40), (0x8000_0000, 0x888));
-        assert_eq!(result(-0.0), (0x8000_0000, 0x88));
-        assert_eq!(result(2.0), (f(2.0), 0));
+        let flags = |r: f32| results([r, 0.0, 0.0, 0.0]).1 & 0x8888;
+        assert_eq!((result(f32::INFINITY), flags(f32::INFINITY)), (0x7FFF_FFFF, 0x8000));
+        assert_eq!((result(-1e-40), flags(-1e-40)), (0x8000_0000, 0x888));
+        assert_eq!((result(-0.0), flags(-0.0)), (0x8000_0000, 0x88));
+        assert_eq!((result(2.0), flags(2.0)), (f(2.0), 0));
     }
 
     #[test]
@@ -256,10 +318,10 @@ mod tests {
         let mut vu = Vu1::default();
         // IADDIU vi1, vi0, 1 with E; IADDIU vi2, vi0, 2; then IADDIU vi3, vi0, 3 with E; NOP.
         let iaddiu = |t: u32, imm: u32| 0x1000_0000 | t << 16 | imm;
-        vu.code[0] = u64::from(iaddiu(1, 1)) | u64::from(NOP | E_BIT) << 32;
-        vu.code[1] = u64::from(iaddiu(2, 2)) | u64::from(NOP) << 32;
-        vu.code[2] = u64::from(iaddiu(3, 3)) | u64::from(NOP | E_BIT) << 32;
-        vu.code[3] = u64::from(LNOP) | u64::from(NOP) << 32;
+        vu.write_code(0, u64::from(iaddiu(1, 1)) | u64::from(NOP | E_BIT) << 32);
+        vu.write_code(1, u64::from(iaddiu(2, 2)) | u64::from(NOP) << 32);
+        vu.write_code(2, u64::from(iaddiu(3, 3)) | u64::from(NOP | E_BIT) << 32);
+        vu.write_code(3, u64::from(LNOP) | u64::from(NOP) << 32);
         run(&mut vu, 0);
         assert_eq!(vu.vi[1..4], [1, 2, 0]);
         vu.run(None, 0, 0, &mut Gif::default(), &mut Gs::default());
@@ -268,14 +330,25 @@ mod tests {
     }
 
     #[test]
+    fn code_written_over_runs_as_written() {
+        let mut vu = Vu1::default();
+        let iaddiu = |imm: u32| u64::from(0x1001_0000 | imm) | u64::from(NOP | E_BIT) << 32;
+        vu.write_code(0, iaddiu(1));
+        run(&mut vu, 0);
+        vu.write_code(0, iaddiu(7));
+        run(&mut vu, 0);
+        assert_eq!(vu.vi[1], 7);
+    }
+
+    #[test]
     fn upper_sees_i_from_before_its_own_loi() {
         let mut vu = Vu1::default();
         // ADDi.x vf1, vf0, I with LOI 2.0, twice.
         let addi = 0x0100_0022 | 1 << 6 | I_BIT;
-        vu.code[0] = u64::from(f(5.0)) | u64::from(NOP | I_BIT) << 32;
-        vu.code[1] = u64::from(f(2.0)) | u64::from(addi) << 32;
-        vu.code[2] = u64::from(f(3.0)) | u64::from(addi | E_BIT) << 32;
-        vu.code[3] = u64::from(LNOP) | u64::from(NOP) << 32;
+        vu.write_code(0, u64::from(f(5.0)) | u64::from(NOP | I_BIT) << 32);
+        vu.write_code(1, u64::from(f(2.0)) | u64::from(addi) << 32);
+        vu.write_code(2, u64::from(f(3.0)) | u64::from(addi | E_BIT) << 32);
+        vu.write_code(3, u64::from(LNOP) | u64::from(NOP) << 32);
         run(&mut vu, 0);
         assert_eq!(vu.vf[1][0], f(2.0));
         assert_eq!(vu.i, f(3.0));
