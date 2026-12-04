@@ -38,7 +38,7 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 | `kernel` | EE kernel syscalls | Reimplemented in Rust (threads, semaphores, interrupt handlers) |
 | `intc` | Interrupt controller | Interrupts taken when translated code enters the runtime; handlers run like the kernel's |
 | `video` | Vertical blank timing, GS CSR | Host clock at the TV standard's field rate |
-| `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started; VIF1 only passes DIRECT data on for now |
+| `dmac`, `vif`, `gif` | Data paths to the vector units and GS | Run instantly when started; VIF1 passes DIRECT data on, and reads GS memory back when FDR turns it around |
 | `vu` | VU1 microprograms (4 of them) | Hand translation, checked against an interpreter |
 | `gs` | Graphics | Local memory, transfers and a software rasterizer in Rust. The window (wgpu) is in `crates/game` |
 | `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card. Keyboard and gamepad (gilrs) input is read in `crates/game` |

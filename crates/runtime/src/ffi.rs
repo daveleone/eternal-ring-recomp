@@ -69,10 +69,13 @@ write_fn!(rt_write64, u64, write64);
 /// Called only from generated code with a valid context and `out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_read128(ctx: *mut Ctx, addr: u32, out: *mut U128) {
-    if Memory::is_hardware(addr) {
+    let register = if Memory::is_hardware(addr) {
         unsafe { take_interrupts(ctx) };
-    }
-    let v = unsafe { rt(ctx) }.mem.read128(addr);
+        unsafe { rt(ctx) }.read_register128(addr)
+    } else {
+        None
+    };
+    let v = register.unwrap_or_else(|| unsafe { rt(ctx) }.mem.read128(addr));
     unsafe { *out = U128 { lo: v as u64, hi: (v >> 64) as u64 } };
 }
 

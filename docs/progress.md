@@ -193,8 +193,15 @@
   streams in as eight 640x32 strips, the menu is drawn subtractively.
   Drawing costs about 6 ms a frame there, and the title keeps its 60 frames
   a second
-- [ ] GS to EE transfers (local to host, read through VIF1), for the
-  screen transitions
+- [x] GS to EE transfers: TRXDIR 1 packs the rectangle as uploads arrive
+  (24-bit pixels in 3 bytes, 4-bit ones two to a byte) into quadwords
+  that wait in the GS. libgraph's `sceGsExecStoreImage` (0x001CF440) sets
+  FDR in VIF1_STAT and BUSDIR, reads whole multiples of 8 quadwords with a
+  normal VIF1 DMA toward memory, then the rest with `lq` from the VIF1
+  FIFO while VIF1_STAT's FQC says some are waiting. Both ways out of the
+  title screen capture it (640x224 PSMCT32) and fade the capture to white,
+  then to black, where they used to cut to grey. The opening scene also
+  reads back a PSMT8 area
 - [ ] VU1 microprograms. The opening scene draws its boats and characters
   without them, but starts VU1 programs (MSCAL, MSCNT) for something
   else, likely the sea, which is missing

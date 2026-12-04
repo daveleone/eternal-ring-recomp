@@ -9,7 +9,10 @@ use std::collections::BTreeSet;
 const REGISTERS: u32 = 0x1000_3800;
 const REGISTERS_END: u32 = 0x1000_4000;
 const STAT: u32 = 0x00;
+pub const VIF1_STAT: u32 = 0x1000_3C00;
 pub const VIF1_FIFO: u32 = 0x1000_5000;
+/// VIF1_STAT: the FIFO runs from the GS to the EE.
+const FDR: u32 = 1 << 23;
 
 #[derive(Debug)]
 pub struct Vif {
@@ -41,6 +44,13 @@ impl Vif {
     pub fn read(&self, addr: u32) -> u32 {
         let offset = addr - REGISTERS;
         if offset & 0x3F0 == STAT { 0 } else { self.regs[(offset / 16) as usize] }
+    }
+
+    /// While FDR is set, FQC counts the quadwords of a download waiting in
+    /// the FIFO, which holds 16.
+    pub fn vif1_stat(&self, waiting: usize) -> u32 {
+        let fdr = self.regs[((VIF1_STAT - REGISTERS) / 16) as usize] & FDR;
+        if fdr == 0 { 0 } else { fdr | (waiting.min(16) as u32) << 24 }
     }
 
     pub fn write_register(&mut self, addr: u32, value: u32) {
@@ -147,12 +157,16 @@ mod tests {
     }
 
     #[test]
-    fn stat_reads_idle() {
+    fn stat_counts_a_download_only_with_fdr() {
         let mut vif = Vif::default();
         vif.write_register(0x1000_3C00, 0xFF);
         vif.write_register(0x1000_3C10, 1);
         assert_eq!(vif.read(0x1000_3C00), 0);
+        assert_eq!(vif.vif1_stat(3), 0);
         assert_eq!(vif.read(0x1000_3C10), 1);
+        vif.write_register(VIF1_STAT, FDR);
+        assert_eq!(vif.vif1_stat(3), FDR | 3 << 24);
+        assert_eq!(vif.vif1_stat(40), FDR | 16 << 24);
         assert!(Vif::owns(0x1000_3800) && !Vif::owns(0x1000_4000) && !Vif::owns(0x1000_3C04));
     }
 }
