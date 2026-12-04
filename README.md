@@ -21,6 +21,7 @@ and compile it into a native executable on your machine.
 
 - Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it automatically)
 - **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
+- **Linux:** libudev's development files (`libudev-dev` on Debian and Ubuntu), for gamepads
 - **clang** (LLVM), used to compile the generated C code
 - A disc image of *Eternal Ring* (USA) dumped from your own disc
 
