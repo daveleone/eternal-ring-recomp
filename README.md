@@ -8,9 +8,9 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
 > the memory card and skips the movies (they are not played yet). A window shows what
 > the GS displays, drawn in software: the logos, the title screen and, after New Game,
-> the opening scene on the boat (the sea is still missing). The keyboard or a gamepad
-> plays the controller. Next: the VU1 microprograms for the rest of the 3D scenes,
-> then sound. See [docs/progress.md](docs/progress.md).
+> the opening scene, whose sea and coast VU1 draws. That scene runs at about a third
+> of its speed for now. The keyboard or a gamepad plays the controller. Next: drawing
+> speed, then sound. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,

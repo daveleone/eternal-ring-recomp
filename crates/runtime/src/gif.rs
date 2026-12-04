@@ -15,6 +15,8 @@ const MODE_BITS: u32 = 0b101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
+    /// VU1's XGKICK.
+    One = 0,
     /// VIF1's DIRECT and DIRECTHL codes.
     Two = 1,
     /// DMA channel 2, and the FIFO.

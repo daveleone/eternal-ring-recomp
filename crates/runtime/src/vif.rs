@@ -1,5 +1,5 @@
-//! VIF1 codes: MPG and UNPACK fill VU1's memories, and DIRECT data goes on to
-//! the GIF. VU1's programs do not run yet.
+//! VIF1 codes: MPG and UNPACK fill VU1's memories, MSCAL runs VU1's programs,
+//! and DIRECT data goes on to the GIF.
 
 use crate::gif::{Gif, Path};
 use crate::gs::Gs;
@@ -49,8 +49,6 @@ struct Stream {
     dbf: bool,
     mark: u32,
     code: u32,
-    /// Quadwords UNPACK has written since a program last started.
-    unpacked: u32,
     logged: BTreeSet<u32>,
     /// MPG loads and program starts, already logged.
     programs: BTreeSet<(u32, u32)>,
@@ -150,7 +148,7 @@ impl Vif {
 impl Stream {
     fn word(&mut self, w: u32, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) {
         self.next = match std::mem::take(&mut self.next) {
-            Next::Code => self.code(w, vu1),
+            Next::Code => self.code(w, gif, gs, vu1),
             Next::Mask => {
                 self.mask = w;
                 Next::Code
@@ -186,7 +184,7 @@ impl Stream {
         };
     }
 
-    fn code(&mut self, code: u32, vu1: &mut Vu1) -> Next {
+    fn code(&mut self, code: u32, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) -> Next {
         let cmd = (code >> 24) & 0x7F;
         let num = (code >> 16) & 0xFF;
         let imm = code & 0xFFFF;
@@ -207,7 +205,7 @@ impl Stream {
             0x04 => self.itops = imm & 0x3FF,
             0x05 => self.mode = imm & 3,
             0x07 => self.mark = imm,
-            0x14 | 0x15 | MSCNT => self.start(cmd, imm),
+            0x14 | 0x15 | MSCNT => self.start(cmd, imm, gif, gs, vu1),
             0x20 => return Next::Mask,
             0x30 => return Next::Row(0),
             0x31 => return Next::Col(0),
@@ -291,26 +289,23 @@ impl Stream {
                 _ => continue,
             };
         }
-        self.unpacked += 1;
     }
 
-    /// MSCAL, MSCALF and MSCNT. The program would read its data at TOP; the
-    /// next batch is unpacked at TOPS, in the other half of the buffer.
-    fn start(&mut self, cmd: u32, imm: u32) {
+    /// MSCAL, MSCALF and MSCNT. The program reads its data at TOP; the next
+    /// batch is unpacked at TOPS, in the other half of the buffer. It runs to
+    /// its end at once, so VIF1 never waits for it.
+    fn start(&mut self, cmd: u32, imm: u32, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) {
         self.top = self.tops;
         self.itop = self.itops;
         self.dbf = !self.dbf;
         self.tops = if self.dbf { self.base + self.ofst } else { self.base } & 0x3FF;
-        let key = if cmd == MSCNT { (MSCNT, 0) } else { (0x14, imm & 0x7FF) };
-        if self.programs.insert(key) {
-            let program =
-                if cmd == MSCNT { "MSCNT".to_string() } else { format!("program 0x{:04X}", (imm & 0x7FF) * 8) };
-            eprintln!(
-                "[vif] VU1 {program} is not run; it gets {} quadwords, TOP 0x{:03X}, ITOP {}",
-                self.unpacked, self.top, self.itop
-            );
+        let start = (cmd != MSCNT).then_some(imm & 0x7FF);
+        if let Some(addr) = start
+            && self.programs.insert((0x14, addr))
+        {
+            eprintln!("[vif] VU1 runs the program at 0x{:04X}", addr * 8);
         }
-        self.unpacked = 0;
+        vu1.run(start, self.top, self.itop, gif, gs);
     }
 
     fn log_once(&mut self, key: u32, message: &str) {
@@ -448,6 +443,8 @@ mod tests {
     fn program_starts_swap_the_double_buffer() {
         let (top, tops, itop) = (0x1000_3CE0, 0x1000_3CC0, 0x1000_3CD0);
         let mut r = Rig::default();
+        // Programs that end at once.
+        r.vu1.code.fill(0x4000_02FF_8000_033C);
         // BASE 0x20, OFFSET 0x40, ITOP 7; then unpacks at TOPS + 1 around MSCAL and MSCNT.
         r.send(&[0x0100_0404, 0x0300_0020, 0x0200_0040, 0x0400_0007]);
         r.send(&[0x6C01_8001, 1, 1, 1, 1, 0x1400_0200]);
@@ -462,6 +459,18 @@ mod tests {
         r.vif.write_register(VIF1_FBRST, 1);
         assert_eq!([top, tops].map(|a| r.vif.read(a)), [0, 0]);
         assert_eq!(r.vif.vif1_stat(0), 0);
+    }
+
+    #[test]
+    fn mscal_runs_a_program_that_kicks_a_packet_to_the_gs() {
+        let mut r = Rig::default();
+        // XTOP vi1; XGKICK vi1, ending; and the instruction after the end.
+        r.send(&[0x4A03_0000, 0x8001_06BC, 0x2FF, 0x8000_0EFC, 0x4000_02FF, 0x8000_033C, 0x2FF]);
+        // BASE 0x10, OFFSET 0x20, then a packet unpacked at TOPS that sets FOG.
+        r.send(&[0x0100_0404, 0x0300_0010, 0x0200_0020, 0x6C02_8000]);
+        r.send(&[1 | 1 << 15, 1 << 28, 0xE, 0, 0, 3 << 24, u32::from(reg::FOG), 0]);
+        r.send(&[0x1400_0000]);
+        assert_eq!(r.gs.reg(reg::FOG), 3 << 56);
     }
 
     #[test]

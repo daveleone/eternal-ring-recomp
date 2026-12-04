@@ -212,10 +212,23 @@
   read back. At startup the game loads its 4 programs, which match the
   ELF's copies. The opening scene only unpacks V4-32, unmasked: it starts
   the program at 0x1000 on 62 quadwords, then continues it with MSCNT
-- [ ] VU1 microprograms: an interpreter, with XGKICK sending to GIF path
-  1. The opening scene draws its boats and characters without them, but
-  runs the program at 0x1000 for something else, likely the sea, which
-  is missing
+- [x] VU1 microprograms, interpreted. MSCAL, MSCALF and MSCNT run a
+  program to its end at once (the instruction after the E bit included);
+  MSCNT continues after the last end. Every upper and lower instruction:
+  FMAC with ACC, Q and I, MAC, status and clip flags, the PS2's floats (no
+  infinities, NaNs or denormals), integer registers, loads and stores,
+  branches with their delay slot, DIV/SQRT/RSQRT, the EFU into P, the
+  random register, XTOP/XITOP, and XGKICK, which sends the packet at its
+  address down GIF path 1. The two halves of a pair read the registers
+  from before it, and an upper instruction beside LOI sees the old I.
+  There is no pipeline: the game's programs read Q, P and the clip flag
+  no sooner than the hardware latency after writing them (7, 18 and 4
+  instructions at least), so this gives the same results. The opening
+  scene now shows its sea, coast and surf, drawn by the program at 0x1000
+- [ ] Speed. The opening scene draws about 30,000 vertices a frame through
+  VU1 and runs at about 11 frames a second where the game wants 30: per
+  frame, drawing them costs about 37 ms and interpreting the program about
+  20 ms (some 22 ns an instruction)
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook
