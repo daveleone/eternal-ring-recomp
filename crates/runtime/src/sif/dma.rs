@@ -1,10 +1,10 @@
 //! `SifSetDma`: copies from EE memory to IOP memory (SIF1).
 //!
-//! Commands from the SDK's command library land in the IOP's command buffer;
-//! the replaced IOP acts on them at once. Anything else would go to IOP
-//! memory, which nothing emulates yet, so it is dropped.
+//! Commands from the SDK's command library land in the IOP's command buffer,
+//! and are acted on at once. Anything else goes to IOP memory.
 
 use super::{IOP_CMD_BUFFER, Sif};
+use crate::iop::Iop;
 use crate::mem::Memory;
 use std::collections::BTreeSet;
 
@@ -12,12 +12,14 @@ use std::collections::BTreeSet;
 const ENTRY_SIZE: u32 = 16;
 /// Offset of the command number in a command's header (`sceSifCmdHdr`).
 const HEADER_COMMAND: u32 = 8;
+/// `sceSifResetIop`'s command: the IOP starts again with no modules.
+const RESET: u32 = 0x8000_0003;
 
 #[derive(Debug, Default)]
 pub struct Dma {
     last_id: u32,
-    /// Commands and drops already logged.
-    logged: BTreeSet<Option<u32>>,
+    /// Commands already logged.
+    logged: BTreeSet<u32>,
 }
 
 impl Sif {
@@ -27,14 +29,17 @@ impl Sif {
         for i in 0..count {
             let entry = list + i * ENTRY_SIZE;
             let (src, dest, size) = (mem.read32(entry), mem.read32(entry + 4), mem.read32(entry + 8));
-            let command = (dest == IOP_CMD_BUFFER).then(|| mem.read32(src + HEADER_COMMAND));
+            if dest != IOP_CMD_BUFFER {
+                self.iop.write(dest, &mem.read_bytes(src, size as usize));
+                continue;
+            }
+            let command = mem.read32(src + HEADER_COMMAND);
+            if command == RESET {
+                self.iop = Iop::default();
+                self.iop.insert_disc(self.cdvd.disc().clone());
+            }
             if self.dma.logged.insert(command) {
-                match command {
-                    Some(c) => eprintln!("[sif] IOP command 0x{c:08X} ({}): done", command_name(c)),
-                    None => eprintln!(
-                        "[sif] DMA of {size} bytes to IOP memory 0x{dest:08X} dropped (IOP memory is not emulated)"
-                    ),
-                }
+                eprintln!("[sif] IOP command 0x{command:08X} ({}): done", command_name(command));
             }
         }
         self.dma.last_id = self.dma.last_id.wrapping_add(1).max(1);

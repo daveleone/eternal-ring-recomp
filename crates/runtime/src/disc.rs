@@ -67,6 +67,14 @@ impl Disc {
         self.entries.iter().find(|e| e.path.eq_ignore_ascii_case(&name))
     }
 
+    /// The whole of a file, by its name as for [`Disc::find`].
+    pub fn file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(e) = self.find(name) else { return Ok(None) };
+        let mut data = vec![0; e.size as usize];
+        self.read(e.lsn, &mut data)?;
+        Ok(Some(data))
+    }
+
     /// Fills `out` from sector `lsn` on. Bytes outside every file (between
     /// files, past a file's end, past the disc) read as 0, as the real
     /// disc's padding does. Returns false if any sector lies outside every file.

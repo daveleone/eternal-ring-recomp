@@ -15,3 +15,6 @@ r5900.workspace = true
 # wgpu           -> gs/ (renderer; the window is in crates/game)
 # cpal          -> audio/
 # ffmpeg-next   -> fmv (cutscenes)
+
+[dev-dependencies]
+formats = { workspace = true, features = ["testing"] }
