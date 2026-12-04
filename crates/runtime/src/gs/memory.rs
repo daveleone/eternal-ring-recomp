@@ -3,6 +3,7 @@
 //! width in 64-pixel units.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub mod psm {
     pub const CT32: u32 = 0x00;
@@ -52,6 +53,7 @@ pub mod psm {
 }
 
 pub const BYTES: usize = 4 << 20;
+pub const PAGES: u32 = (BYTES / 8192) as u32;
 const WORDS: usize = BYTES / 4;
 const BLOCKS: u32 = (BYTES / 256) as u32;
 const Z_BLOCK_XOR: u32 = 0x18;
@@ -147,6 +149,22 @@ fn place(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Place {
     Place { word: (u >> bits) as usize, shift: (u & ((1 << bits) - 1)) * (32 >> bits) + fixed_shift(psm) }
 }
 
+/// The pages a `width` by `height` buffer at block `bp` can touch: the first
+/// and how many, rounded out.
+pub fn pages(psm: u32, bp: u32, bw: u32, width: u32, height: u32) -> (u32, u32) {
+    let (pw, ph) = match unit_bits(psm) {
+        1 => (64, 64),
+        2 => (128, 64),
+        3 => (128, 128),
+        _ => (64, 32),
+    };
+    let stride = (bw.max(1) * 64).div_ceil(pw);
+    // Columns past the buffer's width run on into the next row of pages.
+    let past = if width > bw * 64 { width.div_ceil(pw) } else { 0 };
+    let unaligned = u32::from(!bp.is_multiple_of(32));
+    (bp / 32, height.div_ceil(ph) * stride + past + unaligned)
+}
+
 fn stored_bits(psm: u32) -> u32 {
     match psm::bits(psm) {
         32 => u32::MAX,
@@ -157,13 +175,15 @@ fn stored_bits(psm: u32) -> u32 {
     }
 }
 
+/// Atomic words, so that drawing threads can share it: each thread keeps to
+/// its own rows, and no two rows share a word, so plain loads and stores do.
 pub struct LocalMemory {
-    words: Box<[u32]>,
+    words: Box<[AtomicU32]>,
 }
 
 impl Default for LocalMemory {
     fn default() -> Self {
-        LocalMemory { words: vec![0; WORDS].into_boxed_slice() }
+        LocalMemory { words: (0..WORDS).map(|_| AtomicU32::new(0)).collect() }
     }
 }
 
@@ -226,7 +246,7 @@ impl Swizzle {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn place(&self, x: u32, y: u32) -> Place {
         let (x, y) = (x as usize & (COORDS - 1), y as usize & (COORDS - 1));
         let set = if self.swaps { ((y >> 2) ^ (y >> 1)) & 1 } else { 0 };
@@ -236,21 +256,21 @@ impl Swizzle {
         Place { word: (u >> bits) as usize, shift: (u & ((1 << bits) - 1)) * (32 >> bits) + self.shift }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read(&self, mem: &LocalMemory, x: u32, y: u32) -> u32 {
         let p = self.place(x, y);
-        (mem.words[p.word] >> p.shift) & self.mask
+        (mem.words[p.word].load(Relaxed) >> p.shift) & self.mask
     }
 
-    #[inline]
-    pub fn write(&self, mem: &mut LocalMemory, x: u32, y: u32, value: u32) {
+    #[inline(always)]
+    pub fn write(&self, mem: &LocalMemory, x: u32, y: u32, value: u32) {
         let p = self.place(x, y);
-        let word = &mut mem.words[p.word];
+        let word = &mem.words[p.word];
         if self.mask == u32::MAX {
-            *word = value;
+            word.store(value, Relaxed);
         } else {
             let mask = self.mask << p.shift;
-            *word = (*word & !mask) | ((value << p.shift) & mask);
+            word.store((word.load(Relaxed) & !mask) | ((value << p.shift) & mask), Relaxed);
         }
     }
 }
@@ -258,14 +278,14 @@ impl Swizzle {
 impl LocalMemory {
     pub fn read(&self, psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
         let p = place(psm, bp, bw, x, y);
-        (self.words[p.word] >> p.shift) & stored_bits(psm)
+        (self.words[p.word].load(Relaxed) >> p.shift) & stored_bits(psm)
     }
 
-    pub fn write(&mut self, psm: u32, bp: u32, bw: u32, x: u32, y: u32, value: u32) {
+    pub fn write(&self, psm: u32, bp: u32, bw: u32, x: u32, y: u32, value: u32) {
         let p = place(psm, bp, bw, x, y);
         let mask = stored_bits(psm) << p.shift;
-        let word = &mut self.words[p.word];
-        *word = (*word & !mask) | ((value << p.shift) & mask);
+        let word = &self.words[p.word];
+        word.store((word.load(Relaxed) & !mask) | ((value << p.shift) & mask), Relaxed);
     }
 }
 
@@ -309,8 +329,16 @@ mod tests {
     }
 
     #[test]
+    fn buffers_cover_whole_pages() {
+        assert_eq!(pages(psm::CT32, 0, 10, 640, 448), (0, 140));
+        assert_eq!(pages(psm::T8, 64, 2, 128, 128), (2, 2), "PSMT8 pages are 128x64");
+        assert_eq!(pages(psm::CT32, 33, 1, 64, 32), (1, 2), "starting part way into a page");
+        assert_eq!(pages(psm::T8, 0, 2, 256, 64), (0, 3), "wider than the buffer");
+    }
+
+    #[test]
     fn formats_share_words() {
-        let mut m = LocalMemory::default();
+        let m = LocalMemory::default();
         m.write(psm::CT32, 0, 1, 0, 0, 0x1122_3344);
         m.write(psm::T8H, 0, 1, 0, 0, 0xAB);
         assert_eq!(m.read(psm::CT32, 0, 1, 0, 0), 0xAB22_3344);
@@ -324,7 +352,7 @@ mod tests {
 
     #[test]
     fn small_formats_pack_into_words() {
-        let mut m = LocalMemory::default();
+        let m = LocalMemory::default();
         m.write(psm::CT16, 0, 1, 0, 0, 0x1234);
         m.write(psm::CT16, 0, 1, 8, 0, 0xABCD);
         assert_eq!(m.read(psm::CT32, 0, 1, 0, 0), 0xABCD_1234);

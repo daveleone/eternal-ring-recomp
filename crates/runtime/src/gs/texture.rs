@@ -7,11 +7,13 @@ use super::memory::{LocalMemory, Swizzle, psm};
 pub struct Clut {
     halves: [u16; 512],
     cbp: [u32; 2],
+    /// The halves put together as 32-bit entries.
+    colours: [u32; 256],
 }
 
 impl Default for Clut {
     fn default() -> Self {
-        Clut { halves: [0; 512], cbp: [u32::MAX; 2] }
+        Clut { halves: [0; 512], cbp: [u32::MAX; 2], colours: [0; 256] }
     }
 }
 
@@ -20,6 +22,17 @@ fn indexed(psm: u32) -> bool {
 }
 
 impl Clut {
+    /// Whether a TEX0 or TEX2 write with this value loads entries.
+    pub fn loads(&self, tex0: u64) -> bool {
+        let cbp = (tex0 >> 37) as u32 & 0x3FFF;
+        indexed((tex0 >> 20) as u32 & 0x3F)
+            && match tex0 >> 61 {
+                1..=3 => true,
+                n @ (4 | 5) => self.cbp[n as usize - 4] != cbp,
+                _ => false,
+            }
+    }
+
     /// Loads what a TEX0 or TEX2 write asks for. A non-indexed format loads
     /// nothing and leaves CBP0/CBP1 alone.
     pub fn load(&mut self, mem: &LocalMemory, tex0: u64, texclut: u64) {
@@ -27,20 +40,11 @@ impl Clut {
         if !indexed(format) {
             return;
         }
+        let load = self.loads(tex0);
         let cbp = (tex0 >> 37) as u32 & 0x3FFF;
-        let load = match tex0 >> 61 {
-            1 => true,
-            n @ (2 | 3) => {
-                self.cbp[n as usize - 2] = cbp;
-                true
-            }
-            n @ (4 | 5) => {
-                let changed = self.cbp[n as usize - 4] != cbp;
-                self.cbp[n as usize - 4] = cbp;
-                changed
-            }
-            _ => false,
-        };
+        if let n @ 2..=5 = tex0 >> 61 {
+            self.cbp[(n as usize - 2) % 2] = cbp;
+        }
         if !load {
             return;
         }
@@ -68,15 +72,15 @@ impl Clut {
                 self.halves[(csa * 16 + i) as usize & 0x1FF] = value as u16;
             }
         }
+        for (k, c) in self.colours.iter_mut().enumerate() {
+            *c = u32::from(self.halves[k]) | u32::from(self.halves[k + 256]) << 16;
+        }
     }
 
+    #[cfg(test)]
     fn entry(&self, cpsm: u32, csa: u32, index: u32, texa: Texa) -> u32 {
         let k = (csa * 16 + index) as usize;
-        if cpsm == psm::CT32 {
-            u32::from(self.halves[k & 0xFF]) | u32::from(self.halves[(k & 0xFF) + 256]) << 16
-        } else {
-            texa.rgb16(u32::from(self.halves[k & 0x1FF]))
-        }
+        if cpsm == psm::CT32 { self.colours[k & 0xFF] } else { texa.rgb16(u32::from(self.halves[k & 0x1FF])) }
     }
 }
 
@@ -121,6 +125,7 @@ struct Wrap {
 }
 
 impl Wrap {
+    #[inline(always)]
     fn apply(self, i: i32) -> u32 {
         (match self.mode {
             0 => i & (self.size - 1),
@@ -131,9 +136,19 @@ impl Wrap {
     }
 }
 
-pub struct Texture<'a> {
+/// How a texel's stored value becomes RGBA8.
+#[derive(Clone, Copy)]
+enum Format {
+    Clut32,
+    Clut16,
+    Rgba32,
+    Rgb24,
+    Rgb16,
+}
+
+pub struct Texture {
     at: Swizzle,
-    psm: u32,
+    format: Format,
     pub width: f32,
     pub height: f32,
     wrap: [Wrap; 2],
@@ -141,14 +156,13 @@ pub struct Texture<'a> {
     function: u32,
     rgb_only: bool,
     texa: Texa,
-    clut: &'a Clut,
-    cpsm: u32,
+    /// The CLUT offset, in entries.
     csa: u32,
 }
 
-impl<'a> Texture<'a> {
+impl Texture {
     /// `q` picks the filter: magnification or minification.
-    pub fn new(tex0: u64, tex1: u64, clamp: u64, texa: u64, clut: &'a Clut, q: f32) -> Self {
+    pub fn new(tex0: u64, tex1: u64, clamp: u64, texa: u64, q: f32) -> Self {
         let (tw, th) = ((tex0 >> 26) as u32 & 0xF, (tex0 >> 30) as u32 & 0xF);
         let (width, height) = (1i32 << tw.min(10), 1i32 << th.min(10));
         let wrap = |mode: u64, min: u64, max: u64, size: i32| Wrap {
@@ -160,9 +174,17 @@ impl<'a> Texture<'a> {
         let k = f32::from(((tex1 >> 32) as i16) << 4 >> 4) / 16.0;
         let lod = if tex1 & 1 != 0 { k } else { (1.0 / q.abs()).log2() * (1 << ((tex1 >> 19) & 3)) as f32 + k };
         let bilinear = if lod > 0.0 { matches!((tex1 >> 6) & 7, 1 | 3 | 5) } else { tex1 & (1 << 5) != 0 };
+        let psm = (tex0 >> 20) as u32 & 0x3F;
+        let format = match psm::bits(psm) {
+            _ if indexed(psm) && (tex0 >> 51) as u32 & 0xF == psm::CT32 => Format::Clut32,
+            _ if indexed(psm) => Format::Clut16,
+            24 => Format::Rgb24,
+            16 => Format::Rgb16,
+            _ => Format::Rgba32,
+        };
         Texture {
             at: Swizzle::new((tex0 >> 20) as u32 & 0x3F, tex0 as u32 & 0x3FFF, (tex0 >> 14) as u32 & 0x3F),
-            psm: (tex0 >> 20) as u32 & 0x3F,
+            format,
             width: width as f32,
             height: height as f32,
             wrap: [wrap(clamp, clamp >> 4, clamp >> 14, width), wrap(clamp >> 2, clamp >> 24, clamp >> 34, height)],
@@ -170,27 +192,30 @@ impl<'a> Texture<'a> {
             function: (tex0 >> 35) as u32 & 3,
             rgb_only: tex0 & (1 << 34) == 0,
             texa: Texa::new(texa),
-            clut,
-            cpsm: (tex0 >> 51) as u32 & 0xF,
-            csa: (tex0 >> 56) as u32 & 0x1F,
+            csa: ((tex0 >> 56) as u32 & 0x1F) * 16,
         }
     }
 
     /// The colour at `(u, v)` in texels, through the texture function.
-    pub fn shade(&self, mem: &LocalMemory, u: f32, v: f32, colour: u32) -> u32 {
+    #[inline(always)]
+    pub fn shade(&self, mem: &LocalMemory, clut: &Clut, u: f32, v: f32, colour: u32) -> u32 {
         let texel = if self.bilinear {
-            self.bilinear(mem, u - 0.5, v - 0.5)
+            self.bilinear(mem, clut, u - 0.5, v - 0.5)
         } else {
-            self.texel(mem, u.floor() as i32, v.floor() as i32)
+            self.texel(mem, clut, floor(u) as i32, floor(v) as i32)
         };
         self.function(texel, colour)
     }
 
-    fn bilinear(&self, mem: &LocalMemory, u: f32, v: f32) -> u32 {
-        let (u0, v0) = (u.floor(), v.floor());
+    #[inline(always)]
+    fn bilinear(&self, mem: &LocalMemory, clut: &Clut, u: f32, v: f32) -> u32 {
+        let (u0, v0) = (floor(u), floor(v));
         let (fu, fv) = (((u - u0) * 16.0) as u32, ((v - v0) * 16.0) as u32);
         let (x, y) = (u0 as i32, v0 as i32);
-        let [a, b, c, d] = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| lanes(self.texel(mem, x, y)));
+        let (x0, x1) = (self.wrap[0].apply(x), self.wrap[0].apply(x + 1));
+        let (y0, y1) = (self.wrap[1].apply(y), self.wrap[1].apply(y + 1));
+        let [a, b, c, d] =
+            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| lanes(self.colour(clut, self.at.read(mem, x, y))));
         let (fu, fv) = (u64::from(fu), u64::from(fv));
         let top = a * (16 - fu) + b * fu;
         let bottom = c * (16 - fu) + d * fu;
@@ -198,19 +223,23 @@ impl<'a> Texture<'a> {
         (m & 0xFF | (m >> 8) & 0xFF00 | (m >> 16) & 0xFF_0000 | (m >> 24) & 0xFF00_0000) as u32
     }
 
+    fn texel(&self, mem: &LocalMemory, clut: &Clut, u: i32, v: i32) -> u32 {
+        self.colour(clut, self.at.read(mem, self.wrap[0].apply(u), self.wrap[1].apply(v)))
+    }
+
     #[inline(always)]
-    fn texel(&self, mem: &LocalMemory, u: i32, v: i32) -> u32 {
-        let value = self.at.read(mem, self.wrap[0].apply(u), self.wrap[1].apply(v));
-        if indexed(self.psm) {
-            return self.clut.entry(self.cpsm, self.csa, value, self.texa);
-        }
-        match psm::bits(self.psm) {
-            24 => self.texa.rgb24(value),
-            16 => self.texa.rgb16(value),
-            _ => value,
+    fn colour(&self, clut: &Clut, value: u32) -> u32 {
+        let k = (self.csa + value) as usize;
+        match self.format {
+            Format::Clut32 => clut.colours[k & 0xFF],
+            Format::Clut16 => self.texa.rgb16(u32::from(clut.halves[k & 0x1FF])),
+            Format::Rgba32 => value,
+            Format::Rgb24 => self.texa.rgb24(value),
+            Format::Rgb16 => self.texa.rgb16(value),
         }
     }
 
+    #[inline(always)]
     fn function(&self, texel: u32, colour: u32) -> u32 {
         let ch = |c: u32, i: u32| (c >> (8 * i)) & 0xFF;
         let af = ch(colour, 3);
@@ -231,6 +260,17 @@ impl<'a> Texture<'a> {
     }
 }
 
+/// `f32::floor`, which is a library call without SSE4.1.
+#[inline(always)]
+fn floor(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32 as f32;
+        if t > x { t - 1.0 } else { t }
+    } else {
+        x
+    }
+}
+
 /// RGBA8 spread into 16-bit lanes, to filter all four channels at once.
 fn lanes(c: u32) -> u64 {
     let c = u64::from(c);
@@ -247,7 +287,7 @@ mod tests {
 
     #[test]
     fn eight_bit_clut_swaps_entries_8_to_23() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         for i in 0..256 {
             mem.write(psm::CT32, 0x100, 1, i % 16, i / 16, i);
         }
@@ -262,7 +302,7 @@ mod tests {
 
     #[test]
     fn cld_4_loads_only_for_a_new_cbp() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         mem.write(psm::CT32, 0x100, 1, 0, 0, 0x11);
         let mut clut = Clut::default();
         let tex0 = u64::from(psm::T4) << 20 | 0x100 << 37 | 4 << 61;
@@ -276,7 +316,7 @@ mod tests {
 
     #[test]
     fn four_bit_clut_with_offset() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         mem.write(psm::CT16, 0x100, 1, 1, 1, 0x801F);
         let mut clut = Clut::default();
         clut.load(&mem, u64::from(psm::T4) << 20 | 0x100 << 37 | u64::from(psm::CT16) << 51 | 3 << 56 | 1 << 61, 0);
@@ -294,32 +334,32 @@ mod tests {
 
     #[test]
     fn repeat_wraps_and_clamp_stops_at_the_edge() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         mem.write(psm::CT32, 0, 1, 0, 0, 0xFF00_00FF);
         mem.write(psm::CT32, 0, 1, 3, 0, 0xFF00_FF00);
         let clut = Clut::default();
-        let repeat = Texture::new(tex0(psm::CT32, 2, 2) | 1 << 35, 0, 0, 0, &clut, 1.0);
-        assert_eq!(repeat.shade(&mem, 4.5, 0.5, 0), 0xFF00_00FF);
-        let clamp = Texture::new(tex0(psm::CT32, 2, 2) | 1 << 35, 0, 1, 0, &clut, 1.0);
-        assert_eq!(clamp.shade(&mem, 9.0, 0.5, 0), 0xFF00_FF00);
+        let repeat = Texture::new(tex0(psm::CT32, 2, 2) | 1 << 35, 0, 0, 0, 1.0);
+        assert_eq!(repeat.shade(&mem, &clut, 4.5, 0.5, 0), 0xFF00_00FF);
+        let clamp = Texture::new(tex0(psm::CT32, 2, 2) | 1 << 35, 0, 1, 0, 1.0);
+        assert_eq!(clamp.shade(&mem, &clut, 9.0, 0.5, 0), 0xFF00_FF00);
     }
 
     #[test]
     fn modulate_scales_by_the_vertex_colour() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         mem.write(psm::CT32, 0, 1, 0, 0, 0x80FF_8040);
         let clut = Clut::default();
-        let t = Texture::new(tex0(psm::CT32, 0, 0), 0, 0, 0, &clut, 1.0);
-        assert_eq!(t.shade(&mem, 0.0, 0.0, 0x8040_2080), 0x807F_2040);
+        let t = Texture::new(tex0(psm::CT32, 0, 0), 0, 0, 0, 1.0);
+        assert_eq!(t.shade(&mem, &clut, 0.0, 0.0, 0x8040_2080), 0x807F_2040);
     }
 
     #[test]
     fn bilinear_blends_neighbours() {
-        let mut mem = LocalMemory::default();
+        let mem = LocalMemory::default();
         mem.write(psm::CT32, 0, 1, 0, 0, 0);
         mem.write(psm::CT32, 0, 1, 1, 0, 0xFF);
         let clut = Clut::default();
-        let t = Texture::new(tex0(psm::CT32, 1, 0) | 1 << 35, 1 << 5, 1, 0, &clut, 1.0);
-        assert_eq!(t.shade(&mem, 1.0, 0.5, 0) & 0xFF, 0x7F);
+        let t = Texture::new(tex0(psm::CT32, 1, 0) | 1 << 35, 1 << 5, 1, 0, 1.0);
+        assert_eq!(t.shade(&mem, &clut, 1.0, 0.5, 0) & 0xFF, 0x7F);
     }
 }
