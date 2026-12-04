@@ -29,6 +29,15 @@ Four, linked in as `.DVP.overlay..*` sections:
 All four fit in VU1 micro memory at once. The game uploads them with VIF1 MPG
 at startup, from copies in `.vudata` (0x003527A0 to 0x00353D90).
 
+They look compiler-scheduled and software-pipelined, the way VCL writes them.
+The one the opening scene uses, at 0x1000, transforms a batch at TOP by a
+matrix, divides by w, clips against a ±2047 guard band and 24-bit Z, sets
+the ADC bit of clipped vertices, and kicks two packets: GS settings unpacked
+at TOP + 256, then the vertices behind a tag copied from the batch header. It
+ends with `B 0x1140` after the E bit, so MSCNT starts the next batch. Across
+all four, Q is read at least 7 instructions after DIV, P at least 18 after
+ELENG, and the clip flag at least 4 after CLIP: the latencies, never less.
+
 ## IOP modules (`IOP/`)
 
 | Module | Origin | Plan |
