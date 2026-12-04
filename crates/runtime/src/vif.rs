@@ -84,8 +84,13 @@ struct Unpack {
     vl: u32,
     unsigned: bool,
     masked: bool,
-    /// Data received but not unpacked yet.
-    bytes: Vec<u8>,
+    /// Words of data still to come, the last one padded. The unpack ends
+    /// when there are none.
+    left: u32,
+    /// Where the next vector starts: a byte of `carry`'s first word.
+    phase: usize,
+    /// Words received that hold a vector not complete yet.
+    carry: Vec<u32>,
 }
 
 impl Vif {
@@ -138,50 +143,70 @@ impl Vif {
         self.regs[((addr - REGISTERS) / 16) as usize] = value;
     }
 
-    pub fn vif1(&mut self, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1, words: &[u32]) {
-        for &w in words {
-            self.vif1.word(w, gif, gs, vu1);
+    pub fn vif1(&mut self, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1, mut words: &[u32]) {
+        while !words.is_empty() {
+            let used = self.vif1.take(words, gif, gs, vu1);
+            words = &words[used..];
         }
     }
 }
 
 impl Stream {
-    fn word(&mut self, w: u32, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) {
-        self.next = match std::mem::take(&mut self.next) {
-            Next::Code => self.code(w, gif, gs, vu1),
+    /// Reads a code, or as much of the current code's data as `words` holds.
+    /// Returns how many words it read: at least one.
+    fn take(&mut self, words: &[u32], gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) -> usize {
+        let w = words[0];
+        let (next, used) = match std::mem::take(&mut self.next) {
+            Next::Code => (self.code(w, gif, gs, vu1), 1),
             Next::Mask => {
                 self.mask = w;
-                Next::Code
+                (Next::Code, 1)
             }
             Next::Row(i) => {
                 self.row[i] = w;
-                if i < 3 { Next::Row(i + 1) } else { Next::Code }
+                (if i < 3 { Next::Row(i + 1) } else { Next::Code }, 1)
             }
             Next::Col(i) => {
                 self.col[i] = w;
-                if i < 3 { Next::Col(i + 1) } else { Next::Code }
+                (if i < 3 { Next::Col(i + 1) } else { Next::Code }, 1)
             }
-            Next::Mpg { addr, left, low: None } => Next::Mpg { addr, left, low: Some(w) },
-            Next::Mpg { addr, left, low: Some(low) } => {
-                vu1.write_code(addr as usize, u64::from(low) | u64::from(w) << 32);
-                if left > 1 { Next::Mpg { addr: addr + 1, left: left - 1, low: None } } else { Next::Code }
-            }
-            Next::Direct { left, mut quad, have } => {
-                quad[have] = w;
-                if have < 3 {
-                    Next::Direct { left, quad, have: have + 1 }
-                } else {
-                    let q = quad.iter().rev().fold(0, |q, &w| q << 32 | u128::from(w));
-                    gif.write(Path::Two, gs, &[q]);
-                    if left > 1 { Next::Direct { left: left - 1, quad, have: 0 } } else { Next::Code }
+            Next::Mpg { mut addr, mut left, mut low } => {
+                let mut used = 0;
+                for &w in words {
+                    used += 1;
+                    match low.take() {
+                        None => low = Some(w),
+                        Some(l) => {
+                            vu1.write_code(addr as usize, u64::from(l) | u64::from(w) << 32);
+                            (addr, left) = (addr + 1, left - 1);
+                            if left == 0 {
+                                break;
+                            }
+                        }
+                    }
                 }
+                (if left == 0 { Next::Code } else { Next::Mpg { addr, left, low } }, used)
+            }
+            Next::Direct { mut left, mut quad, mut have } => {
+                let used = words.len().min(left as usize * 4 - have);
+                for &w in &words[..used] {
+                    quad[have] = w;
+                    have += 1;
+                    if have == 4 {
+                        let q = quad.iter().rev().fold(0, |q, &w| q << 32 | u128::from(w));
+                        gif.write(Path::Two, gs, &[q]);
+                        (left, have) = (left - 1, 0);
+                    }
+                }
+                (if left == 0 { Next::Code } else { Next::Direct { left, quad, have } }, used)
             }
             Next::Unpack(mut u) => {
-                u.bytes.extend(w.to_le_bytes());
-                self.unpack(&mut u, vu1);
-                if u.written < u.num { Next::Unpack(u) } else { Next::Code }
+                let used = self.unpack(&mut u, words, vu1);
+                (if u.left > 0 { Next::Unpack(u) } else { Next::Code }, used)
             }
         };
+        self.next = next;
+        used
     }
 
     fn code(&mut self, code: u32, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1) -> Next {
@@ -230,10 +255,14 @@ impl Stream {
                     vl,
                     unsigned: imm & 0x4000 != 0,
                     masked: cmd & 0x10 != 0,
-                    bytes: Vec::new(),
+                    left: 0,
+                    phase: 0,
+                    carry: Vec::new(),
                 };
-                self.unpack(&mut u, vu1);
-                if u.written < u.num {
+                let (cl, wl) = self.cycle();
+                u.left = u.data_words(cl, wl);
+                self.unpack(&mut u, &[], vu1);
+                if u.left > 0 {
                     return Next::Unpack(u);
                 }
             }
@@ -242,31 +271,74 @@ impl Stream {
         Next::Code
     }
 
-    /// Writes the vectors the data received so far allows. CL < WL fills
-    /// the last WL - CL vectors of each cycle without reading data: there the
-    /// elements MASK leaves to data keep their value.
-    fn unpack(&mut self, u: &mut Unpack, vu1: &mut Vu1) {
-        let cl = self.cycle & 0xFF;
-        let wl = match (self.cycle >> 8) & 0xFF {
-            0 => 256,
-            wl => wl,
+    /// CYCLE's CL and WL, where a WL of 0 means 256.
+    fn cycle(&self) -> (u32, u32) {
+        let wl = (self.cycle >> 8) & 0xFF;
+        (self.cycle & 0xFF, if wl == 0 { 256 } else { wl })
+    }
+
+    /// Writes the vectors that `words` completes, after what is left from
+    /// earlier words. Returns how many of `words` are the unpack's data.
+    fn unpack(&mut self, u: &mut Unpack, words: &[u32], vu1: &mut Vu1) -> usize {
+        let used = words.len().min(u.left as usize);
+        u.left -= used as u32;
+        let words = &words[..used];
+        let end = if u.carry.is_empty() {
+            let end = self.vectors(u, words, vu1);
+            if u.left > 0 {
+                u.carry.extend_from_slice(&words[end / 4..]);
+            }
+            end
+        } else {
+            let mut carry = std::mem::take(&mut u.carry);
+            carry.extend_from_slice(words);
+            let end = self.vectors(u, &carry, vu1);
+            carry.drain(..end / 4);
+            u.carry = carry;
+            end
         };
+        u.phase = end % 4;
+        used
+    }
+
+    /// Writes the vectors `words` holds from byte `u.phase` on, and returns
+    /// the byte after the last one read. CL < WL fills the last WL - CL
+    /// vectors of each cycle without reading data: there the elements MASK
+    /// leaves to data keep their value.
+    fn vectors(&mut self, u: &mut Unpack, words: &[u32], vu1: &mut Vu1) -> usize {
+        let (cl, wl) = self.cycle();
+        let mut pos = u.written % wl;
+        let mut addr = if cl >= wl { u.addr + u.written / wl * cl + pos } else { u.addr + u.written };
+        if u.vn == 3 && u.vl == 0 && !u.masked && self.mode == 0 && cl == wl {
+            // Whole quadwords as they are: nearly all the data a game sends.
+            let quads = &words.as_chunks::<4>().0[..(words.len() / 4).min((u.num - u.written) as usize)];
+            for (i, &q) in quads.iter().enumerate() {
+                vu1.data[(addr as usize + i) % vu::DATA_SIZE] = q;
+            }
+            u.written += quads.len() as u32;
+            return quads.len() * 16;
+        }
         let size = u.size();
-        let mut used = 0;
+        let mut at = u.phase;
         while u.written < u.num {
-            let pos = u.written % wl;
             let data = if pos < cl {
-                let Some(bytes) = u.bytes.get(used..used + size) else { break };
-                used += size;
-                Some(u.vector(bytes))
+                if at + size > words.len() * 4 {
+                    break;
+                }
+                at += size;
+                Some(u.vector(words, at - size))
             } else {
                 None
             };
-            let addr = if cl >= wl { u.addr + u.written / wl * cl + pos } else { u.addr + u.written };
             self.write(vu1, addr, pos, data, u.masked);
             u.written += 1;
+            (pos, addr) = (pos + 1, addr + 1);
+            if pos == wl {
+                pos = 0;
+                addr += cl.saturating_sub(wl);
+            }
         }
-        u.bytes.drain(..used);
+        at
     }
 
     fn write(&mut self, vu1: &mut Vu1, addr: u32, pos: u32, data: Option<[u32; 4]>, masked: bool) {
@@ -321,21 +393,30 @@ impl Unpack {
         if self.vl == 3 { 2 } else { (4 >> self.vl) * (self.vn as usize + 1) }
     }
 
-    /// V2 repeats as x, y, x, y. V3's w is undefined on the PS2; here it is 0.
-    fn vector(&self, bytes: &[u8]) -> [u32; 4] {
+    /// The words of data it reads: its vectors' bytes, padded to a word.
+    fn data_words(&self, cl: u32, wl: u32) -> u32 {
+        let vectors = if cl >= wl { self.num } else { self.num / wl * cl + (self.num % wl).min(cl) };
+        (vectors * self.size() as u32).div_ceil(4)
+    }
+
+    /// The vector at byte `at` of `words`. No element crosses a word, as
+    /// each starts at a multiple of its width. V2 repeats as x, y, x, y.
+    /// V3's w is undefined on the PS2; here it is 0.
+    fn vector(&self, words: &[u32], at: usize) -> [u32; 4] {
+        let bits = |b: usize| words[b / 4] >> (b % 4 * 8);
         if self.vl == 3 {
-            let d = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+            let d = bits(at) & 0xFFFF;
             return [(d & 0x1F) << 3, (d >> 5 & 0x1F) << 3, (d >> 10 & 0x1F) << 3, d >> 8 & 0x80];
         }
         let width = 4 >> self.vl;
         let e = |i: usize| {
-            let b = &bytes[i * width..];
+            let b = bits(at + i * width);
             match (self.vl, self.unsigned) {
-                (0, _) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                (1, true) => u32::from(u16::from_le_bytes([b[0], b[1]])),
-                (1, false) => i16::from_le_bytes([b[0], b[1]]) as u32,
-                (_, true) => u32::from(b[0]),
-                (_, false) => b[0] as i8 as u32,
+                (0, _) => b,
+                (1, true) => b & 0xFFFF,
+                (1, false) => b as i16 as u32,
+                (_, true) => b & 0xFF,
+                (_, false) => b as i8 as u32,
             }
         };
         match self.vn {
@@ -471,6 +552,45 @@ mod tests {
         r.send(&[1 | 1 << 15, 1 << 28, 0xE, 0, 0, 3 << 24, u32::from(reg::FOG), 0]);
         r.send(&[0x1400_0000]);
         assert_eq!(r.gs.reg(reg::FOG), 3 << 56);
+    }
+
+    /// DMA may cut the stream anywhere, even inside a vector.
+    #[test]
+    fn data_may_arrive_cut_anywhere() {
+        // V3-8, V3-16 unsigned and V4-32; V2-16 masked, filling with CL 1 and
+        // WL 3; V4-5; then MPG 2; each with its words of data.
+        let codes = [
+            (0x0100_0404, 0),
+            (0x6A05_0000, 4),
+            (0x6903_4010, 5),
+            (0x6C06_0020, 24),
+            (0x0100_0301, 0),
+            (0x2000_0000, 1),
+            (0x7507_0040, 3),
+            (0x0100_0404, 0),
+            (0x6F03_0050, 2),
+            (0x4A02_0010, 4),
+        ];
+        let mut s = Vec::new();
+        for (code, data) in codes {
+            s.push(code);
+            (0..data).for_each(|_| s.push((s.len() as u32).wrapping_mul(0x9E37_79B9)));
+        }
+        // DIRECT 2 sets FOG; a last code shows the stream is in step.
+        s.extend([0x5000_0002, 1 | 1 << 15, 1 << 28, 0xE, 0, 0, 7 << 24, u32::from(reg::FOG), 0, 0x0100_0202]);
+        let run = |pieces: &[&[u32]]| {
+            let mut r = Rig::default();
+            pieces.iter().for_each(|p| r.send(p));
+            (r.vu1.data[..0x60].to_vec(), r.vu1.code()[0x10..0x12].to_vec(), r.vif.read(CYCLE), r.gs.reg(reg::FOG))
+        };
+        let whole = run(&[&s]);
+        let v4 = s.iter().position(|&w| w == 0x6C06_0020).unwrap() + 1;
+        assert_eq!(whole.0[0x25], s[v4 + 20..v4 + 24], "the last V4-32 vector");
+        assert_eq!((whole.2, whole.3), (0x0202, 7 << 56));
+        for k in 1..s.len() {
+            assert_eq!(run(&[&s[..k], &s[k..]]), whole, "cut after word {k}");
+        }
+        assert_eq!(run(&s.chunks(1).collect::<Vec<_>>()), whole, "one word at a time");
     }
 
     #[test]
