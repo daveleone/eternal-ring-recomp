@@ -5,7 +5,7 @@ use super::memory::{self, LocalMemory, Swizzle, psm};
 const COORD_MASK: u32 = 0x7FF;
 
 /// An upload from the EE. 4-bit pixels arrive low nibble first.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Transfer {
     active: bool,
     psm: u32,
@@ -45,10 +45,25 @@ impl Transfer {
         self.psm
     }
 
-    /// Returns false if no upload is going on.
-    pub fn push(&mut self, mem: &LocalMemory, data: &[u8]) -> bool {
+    /// Whether pixels are still to come.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Writes the pixels in `data` into local memory.
+    pub fn push(&mut self, mem: &LocalMemory, data: &[u8]) {
+        self.take(Some(mem), data);
+    }
+
+    /// Goes past the pixels in `data` without writing them: a copy of the
+    /// transfer from before writes them later.
+    pub fn skip(&mut self, data: &[u8]) {
+        self.take(None, data);
+    }
+
+    fn take(&mut self, mem: Option<&LocalMemory>, data: &[u8]) {
         if !self.active {
-            return false;
+            return;
         }
         let bits = psm::bits(self.psm);
         if bits == 4 {
@@ -56,13 +71,13 @@ impl Transfer {
                 self.put(mem, u32::from(b & 0xF));
                 self.put(mem, u32::from(b >> 4));
             }
-            return true;
+            return;
         }
         let size = bits as usize / 8;
         let mut data = data;
         // The rest of a pixel the last push split.
         while self.partial_len > 0 {
-            let Some((&b, rest)) = data.split_first() else { return true };
+            let Some((&b, rest)) = data.split_first() else { return };
             self.partial[self.partial_len] = b;
             self.partial_len += 1;
             data = rest;
@@ -81,12 +96,14 @@ impl Transfer {
         let rest = pixels.remainder();
         self.partial[..rest.len()].copy_from_slice(rest);
         self.partial_len = rest.len();
-        true
     }
 
-    fn put(&mut self, mem: &LocalMemory, value: u32) {
+    #[inline(always)]
+    fn put(&mut self, mem: Option<&LocalMemory>, value: u32) {
         let (true, Some(at)) = (self.active, &self.at) else { return };
-        at.write(mem, (self.x0 + self.x) & COORD_MASK, (self.y0 + self.y) & COORD_MASK, value);
+        if let Some(mem) = mem {
+            at.write(mem, (self.x0 + self.x) & COORD_MASK, (self.y0 + self.y) & COORD_MASK, value);
+        }
         self.x += 1;
         if self.x == self.width {
             self.x = 0;
@@ -158,11 +175,26 @@ mod tests {
     fn pixels_fill_rows_from_the_start_position() {
         let mem = LocalMemory::default();
         let mut t = upload(psm::CT16, 1, 10, 20, 2, 2);
-        assert!(t.push(&mem, &[0x01, 0x00, 0x02, 0x00, 0x03]));
-        assert!(t.push(&mem, &[0x00, 0x04, 0x00, 0xFF, 0xFF]));
+        t.push(&mem, &[0x01, 0x00, 0x02, 0x00, 0x03]);
+        assert!(t.active());
+        t.push(&mem, &[0x00, 0x04, 0x00, 0xFF, 0xFF]);
         let at = |x, y| mem.read(psm::CT16, 0, 1, x, y);
         assert_eq!([at(10, 20), at(11, 20), at(10, 21), at(11, 21)], [1, 2, 3, 4]);
-        assert!(!t.push(&mem, &[0]), "done");
+        assert!(!t.active(), "done");
+    }
+
+    #[test]
+    fn a_copy_writes_later_what_the_transfer_skips() {
+        let mem = LocalMemory::default();
+        let mut t = upload(psm::CT24, 1, 0, 0, 3, 1);
+        t.push(&mem, &[1, 2, 3, 4]);
+        let mut later = t.clone();
+        t.skip(&[5, 6, 7, 8, 9]);
+        assert!(!t.active());
+        assert_eq!(mem.read(psm::CT24, 0, 1, 2, 0), 0, "not written yet");
+        later.push(&mem, &[5, 6, 7, 8, 9]);
+        assert_eq!(mem.read(psm::CT24, 0, 1, 1, 0), 0x06_0504);
+        assert_eq!(mem.read(psm::CT24, 0, 1, 2, 0), 0x09_0807);
     }
 
     #[test]

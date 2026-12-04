@@ -66,6 +66,10 @@ impl Gs {
         self.before_reading(s.pages());
         self.shown = Some(s);
         self.changed = PageSet::default();
+        // An upload going on writes more.
+        if self.transfer.active() {
+            self.changed.add(self.transfer.pages);
+        }
         let from = Swizzle::new(s.format, s.bp, s.bw);
         let ((x0, y0), (width, height)) = (s.at, s.size);
         Frame::read(width, height, |x, y| rgba(s.format, from.read(&self.mem, x0 + x, y0 + y)))
