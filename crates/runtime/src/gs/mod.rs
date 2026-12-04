@@ -3,14 +3,17 @@
 mod display;
 mod draw;
 pub mod memory;
+mod pool;
 mod texture;
 mod transfer;
 
 pub use display::Frame;
 
-use draw::{Draw, Vertex};
+use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
+use pool::Pool;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use texture::Clut;
 use transfer::Transfer;
 
@@ -75,6 +78,7 @@ pub struct Gs {
     queue: [Vertex; 3],
     queued: usize,
     clut: Clut,
+    batch: Batch,
     transfer: Transfer,
     /// What a local-to-host transfer has left for the EE to read.
     download: VecDeque<u128>,
@@ -94,6 +98,7 @@ impl Default for Gs {
             queue: [Vertex::default(); 3],
             queued: 0,
             clut: Clut::default(),
+            batch: Batch::default(),
             transfer: Transfer::default(),
             download: VecDeque::new(),
             events: 0,
@@ -142,14 +147,14 @@ impl Gs {
         match r {
             reg::PRIM => self.queued = 0,
             reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => self.vertex(r, value),
-            reg::TEX0_1 | reg::TEX0_2 => self.clut.load(&self.mem, value, self.reg(reg::TEXCLUT)),
+            reg::TEX0_1 | reg::TEX0_2 => self.load_clut(value),
             reg::TEX2_1 | reg::TEX2_2 => {
                 // TEX2 sets TEX0's format and CLUT fields.
                 const FIELDS: u64 = 0x3F << 20 | !0 << 37;
                 let tex0 = &mut self.regs[usize::from(r - reg::TEX2_1 + reg::TEX0_1)];
                 *tex0 = *tex0 & !FIELDS | value & FIELDS;
                 let tex0 = *tex0;
-                self.clut.load(&self.mem, tex0, self.reg(reg::TEXCLUT));
+                self.load_clut(tex0);
             }
             reg::TRXDIR => self.start_transfer(),
             reg::HWREG => self.image(&value.to_le_bytes()),
@@ -160,7 +165,8 @@ impl Gs {
     }
 
     pub fn image(&mut self, data: &[u8]) {
-        if !self.transfer.push(&mut self.mem, data) {
+        self.flush();
+        if !self.transfer.push(&self.mem, data) {
             self.log_once("image data with no transfer to take it".into());
         }
     }
@@ -179,6 +185,7 @@ impl Gs {
     }
 
     fn start_transfer(&mut self) {
+        self.flush();
         let (buf, pos, size) = (self.reg(reg::BITBLTBUF), self.reg(reg::TRXPOS), self.reg(reg::TRXREG));
         self.download.clear();
         match self.reg(reg::TRXDIR) & 3 {
@@ -205,7 +212,7 @@ impl Gs {
                 if spsm != dpsm {
                     self.log_once(format!("copy from {} to {}", psm::name(spsm), psm::name(dpsm)));
                 }
-                transfer::local_to_local(&mut self.mem, buf, pos, size);
+                transfer::local_to_local(&self.mem, buf, pos, size);
             }
             _ => self.transfer = Transfer::default(),
         }
@@ -247,7 +254,8 @@ impl Gs {
             let attributes = if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { self.reg(reg::PRMODE) };
             self.log_primitive(kind, attributes);
             let q = self.queue[needed - 1].q;
-            Draw::new(&self.regs, &self.clut, attributes, q).primitive(&mut self.mem, kind, &self.queue[..needed]);
+            let vertices = [self.queue[0], self.queue[1], self.queue[2]];
+            self.draw(Queued { draw: Draw::new(&self.regs, attributes, q), kind, vertices });
         }
         match kind {
             2 => (self.queue[0], self.queued) = (self.queue[1], 1),
@@ -255,6 +263,88 @@ impl Gs {
             5 => (self.queue[1], self.queued) = (self.queue[2], 2),
             _ => self.queued = 0,
         }
+    }
+
+    fn load_clut(&mut self, tex0: u64) {
+        if self.clut.loads(tex0) {
+            self.flush();
+        }
+        self.clut.load(&self.mem, tex0, self.reg(reg::TEXCLUT));
+    }
+
+    /// Queues a primitive, drawing the batch first if the two would touch
+    /// each other's texture.
+    fn draw(&mut self, primitive: Queued) {
+        let Some(rows) = primitive.draw.rows(primitive.kind, &primitive.vertices) else { return };
+        let f = primitive.draw.footprint;
+        let written = [Some(f.frame), f.depth];
+        let written = written.iter().flatten();
+        if f.texture.is_some_and(|t| written.clone().any(|&w| overlaps(t, w))) {
+            // It samples what it draws: on one thread, in order.
+            self.flush();
+            let to = Target { mem: &self.mem, clut: &self.clut, rows: Rows::ALL };
+            return primitive.draw.primitive(to, primitive.kind, &primitive.vertices);
+        }
+        let b = &self.batch;
+        if f.texture.is_some_and(|t| b.written.iter().any(|&w| overlaps(t, w)))
+            || written.clone().any(|&w| b.read.iter().any(|&r| overlaps(r, w)))
+        {
+            self.flush();
+        }
+        let b = &mut self.batch;
+        if let Some(t) = f.texture
+            && !b.read.contains(&t)
+        {
+            b.read.push(t);
+        }
+        for pages in written {
+            if !b.written.contains(pages) {
+                b.written.push(*pages);
+            }
+        }
+        for bin in &mut b.bins[rows.first as usize / BIN_ROWS..=rows.last as usize / BIN_ROWS] {
+            bin.push(b.queued.len() as u32);
+        }
+        b.queued.push(primitive);
+        if b.queued.len() >= BATCH || b.read.len() + b.written.len() > 64 {
+            self.flush();
+        }
+    }
+
+    /// Draws the primitives that are waiting. Whatever reads local memory
+    /// from outside, such as the display, needs this first.
+    pub fn flush(&mut self) {
+        if self.batch.queued.is_empty() {
+            return;
+        }
+        let b = &mut self.batch;
+        // The fullest bins first, so that no thread is left with a big one at the end.
+        let mut order: Vec<usize> = (0..BINS).filter(|&i| !b.bins[i].is_empty()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(b.bins[i].len()));
+        let (mem, clut, queued, bins) = (&self.mem, &self.clut, &b.queued, &b.bins);
+        let next = AtomicUsize::new(0);
+        let work = |_| {
+            while let Some(&i) = order.get(next.fetch_add(1, Relaxed)) {
+                let first = (i * BIN_ROWS) as i32;
+                let to = Target { mem, clut, rows: Rows { first, last: first + BIN_ROWS as i32 - 1 } };
+                for &k in &bins[i] {
+                    let q = &queued[k as usize];
+                    q.draw.primitive(to, q.kind, &q.vertices);
+                }
+            }
+        };
+        if order.len() > 1 {
+            Pool::get().run(&work);
+        } else {
+            work(0);
+        }
+        let b = &mut self.batch;
+        for i in order {
+            b.bins[i].clear();
+        }
+        b.queued.clear();
+        b.read.clear();
+        b.written.clear();
     }
 
     fn log_primitive(&mut self, kind: u64, attributes: u64) {
@@ -276,6 +366,45 @@ impl Gs {
             eprintln!("[gs] {message}");
             self.logged.insert(message);
         }
+    }
+}
+
+/// The most primitives a batch holds.
+const BATCH: usize = 2048;
+/// A batch sorts its primitives into bins of rows, which the drawing threads
+/// take one at a time.
+const BIN_ROWS: usize = 4;
+const BINS: usize = 2048 / BIN_ROWS;
+
+struct Queued {
+    draw: Draw,
+    kind: u64,
+    vertices: [Vertex; 3],
+}
+
+/// Primitives waiting to be drawn together by several threads, each taking
+/// its own rows. That gives the picture drawing them one by one would, as
+/// long as none samples pages another draws into: such a primitive waits
+/// for the batch to be drawn first.
+struct Batch {
+    queued: Vec<Queued>,
+    /// Indices into `queued`, in order, by the rows they can draw on.
+    bins: Vec<Vec<u32>>,
+    /// Pages the queued primitives sample, and pages they draw into.
+    read: Vec<(u32, u32)>,
+    written: Vec<(u32, u32)>,
+}
+
+/// Whether two runs of pages, each a first page and a count, share one.
+/// Local memory wraps around.
+fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
+    let p = memory::PAGES;
+    n >= p || m >= p || (b + p - a % p) % p < n || (a + p - b % p) % p < m
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Batch { queued: Vec::new(), bins: vec![Vec::new(); BINS], read: Vec::new(), written: Vec::new() }
     }
 }
 
@@ -355,6 +484,139 @@ mod tests {
         gs.write(reg::HWREG, 0x2222_2222_1111_1111);
         assert_eq!(gs.mem.read(psm::CT32, 0, 1, 4, 0), 0x1111_1111);
         assert_eq!(gs.mem.read(psm::CT32, 0, 1, 5, 0), 0x2222_2222);
+    }
+
+    #[test]
+    fn page_runs_overlap_across_the_end_of_memory() {
+        assert!(overlaps((0, 4), (3, 1)));
+        assert!(!overlaps((0, 4), (4, 2)));
+        assert!(overlaps((510, 4), (1, 1)), "wraps to page 1");
+        assert!(!overlaps((510, 2), (0, 5)));
+        assert!(overlaps((5, 1), (0, 512)), "all of memory");
+    }
+
+    /// Two GSs fed the same writes: one draws in batches, the other one
+    /// primitive at a time.
+    struct Twins(Gs, Gs);
+
+    impl Twins {
+        fn write(&mut self, r: u8, value: u64) {
+            self.0.write(r, value);
+            self.1.write(r, value);
+            self.1.flush();
+        }
+
+        fn sprite(&mut self, prim: u64, from: (u64, u64), to: (u64, u64), uv: (u64, u64)) {
+            let xy = |x: u64, y: u64| (x * 16) | (y * 16) << 16;
+            self.write(reg::PRIM, 6 | prim);
+            self.write(reg::UV, xy(uv.0, uv.1));
+            self.write(reg::XYZ2, xy(from.0, from.1));
+            self.write(reg::UV, xy(uv.0 + to.0 - from.0, uv.1 + to.1 - from.1));
+            self.write(reg::XYZ2, xy(to.0, to.1));
+        }
+    }
+
+    #[test]
+    fn batches_draw_what_single_primitives_do() {
+        // 128x128 PSMCT32 frames A and B at pages 0 and 32, Z32 at page 16,
+        // a 16x16 PSMT8 texture at page 128 and two CLUTs after it.
+        const A: u64 = 2 << 16;
+        const B: u64 = 32 | 2 << 16;
+        const ZBUF: u64 = 16;
+        const DEPTH_GREATER: u64 = 1 << 16 | 3 << 17;
+        const NO_DEPTH: u64 = 1 << 16 | 1 << 17;
+        const T8: u64 = 0x1000 | 2 << 14 | (psm::T8 as u64) << 20 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 61;
+        // Frame A as a texture, decal.
+        const FRAME_A: u64 = 2 << 14 | 7 << 26 | 7 << 30 | 1 << 34 | 1 << 35;
+        const TME: u64 = 1 << 4;
+        const ABE: u64 = 1 << 6;
+        const FST: u64 = 1 << 8;
+
+        let mut gs = Twins(Gs::default(), Gs::default());
+        for gs in [&gs.0, &gs.1] {
+            for i in 0..256 {
+                gs.mem.write(psm::T8, 128 * 32, 2, i % 16, i / 16, i * 7 % 256);
+                gs.mem.write(psm::CT32, 136 * 32, 1, i % 16, i / 16, i.wrapping_mul(0x0102_0305));
+                gs.mem.write(psm::CT32, 137 * 32, 1, i % 16, i / 16, i.wrapping_mul(0x0503_0201));
+            }
+        }
+        gs.write(reg::FRAME_1, A);
+        gs.write(reg::ZBUF_1, ZBUF);
+        gs.write(reg::SCISSOR_1, 127 << 16 | 127 << 48);
+        gs.write(reg::TEST_1, DEPTH_GREATER);
+        // (Cs - Cd) * As + Cd, which depends on the order pixels are drawn in.
+        gs.write(reg::ALPHA_1, 1 << 2 | 1 << 6);
+        gs.write(reg::TEX1_1, 1 << 5 | 1 << 6);
+        gs.write(reg::PRMODECONT, 1);
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..3000 {
+            let (x, y, w, h) = (rand(100), rand(100), 4 + rand(24), 4 + rand(24));
+            match rand(100) {
+                // Sprites sampling frame A: into frame B, or into A three rows down.
+                n @ 0..=3 => {
+                    let (frame, to, from) = match n {
+                        3 => (A, (x, y + 3), (x, y)),
+                        _ => (B, (x, y), (rand(100), rand(100))),
+                    };
+                    gs.write(reg::FRAME_1, frame);
+                    gs.write(reg::TEST_1, NO_DEPTH);
+                    gs.write(reg::ZBUF_1, ZBUF | 1 << 32);
+                    gs.write(reg::TEX0_1, FRAME_A);
+                    gs.sprite(TME | FST, to, (to.0 + w, to.1 + h), from);
+                    gs.write(reg::FRAME_1, A);
+                    gs.write(reg::TEST_1, DEPTH_GREATER);
+                    gs.write(reg::ZBUF_1, ZBUF);
+                }
+                // An upload into frame A.
+                4..=6 => {
+                    gs.write(reg::BITBLTBUF, 2 << 48);
+                    gs.write(reg::TRXPOS, x << 32 | y << 48);
+                    gs.write(reg::TRXREG, 2 | 2 << 32);
+                    gs.write(reg::TRXDIR, 0);
+                    gs.write(reg::HWREG, rand(u64::MAX));
+                    gs.write(reg::HWREG, rand(u64::MAX));
+                }
+                n => {
+                    let prim = match n % 3 {
+                        0 => {
+                            // A CLUT load each time.
+                            gs.write(reg::TEX0_1, T8 | ((136 + rand(2)) * 32) << 37);
+                            TME | FST
+                        }
+                        1 => 1 << 3 | ABE,
+                        _ => 1 << 3,
+                    };
+                    gs.write(reg::PRIM, 3 | prim);
+                    for _ in 0..3 {
+                        gs.write(reg::RGBAQ, rand(1 << 32));
+                        gs.write(reg::UV, rand(256) | rand(256) << 16);
+                        let (vx, vy) = ((x + w / 2) * 16 + rand(512), (y + h / 2) * 16 + rand(512));
+                        gs.write(
+                            reg::XYZ2,
+                            vx.saturating_sub(256) | vy.saturating_sub(256) << 16 | rand(1 << 32) << 32,
+                        );
+                    }
+                }
+            }
+        }
+
+        let read = |gs: &mut Gs, format, page: u32| {
+            gs.flush();
+            (0..128 * 128).map(|i| gs.mem.read(format, page * 32, 2, i % 128, i / 128)).collect::<Vec<_>>()
+        };
+        for (name, format, page) in [("frame A", psm::CT32, 0), ("frame B", psm::CT32, 32), ("Z", psm::Z32, 16)] {
+            let (batched, single) = (read(&mut gs.0, format, page), read(&mut gs.1, format, page));
+            assert!(single.iter().filter(|&&p| p != 0).count() > 4000, "{name} mostly drawn");
+            let differ = batched.iter().zip(&single).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "pixels that differ in {name}");
+        }
     }
 
     #[test]
