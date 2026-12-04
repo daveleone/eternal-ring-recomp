@@ -87,6 +87,11 @@ pub struct Gs {
     /// An empty batch, drawn before, to use again.
     spare: Option<Batch>,
     transfer: Transfer,
+    /// Where the upload's next data goes.
+    upload: Upload,
+    /// Uploads into pages the batch being drawn samples or draws into, in
+    /// order. They are written once it is drawn.
+    held: Vec<Held>,
     /// Pages written since the display was last read, and where it read.
     changed: PageSet,
     shown: Option<display::Shown>,
@@ -112,6 +117,8 @@ impl Default for Gs {
             drawing: None,
             spare: None,
             transfer: Transfer::default(),
+            upload: Upload::Check,
+            held: Vec::new(),
             changed: PageSet::default(),
             shown: None,
             download: VecDeque::new(),
@@ -179,11 +186,39 @@ impl Gs {
     }
 
     pub fn image(&mut self, data: &[u8]) {
-        self.before_writing(self.transfer.pages);
-        self.changed.add(self.transfer.pages);
-        if !self.transfer.push(&self.mem, data) {
-            self.log_once("image data with no transfer to take it".into());
+        if !self.transfer.active() {
+            return self.log_once("image data with no transfer to take it".into());
         }
+        if self.upload == Upload::Check {
+            self.check_upload();
+        }
+        match self.held.last_mut() {
+            Some(held) if self.upload == Upload::Hold => {
+                held.data.extend_from_slice(data);
+                self.transfer.skip(data);
+            }
+            _ => self.transfer.push(&self.mem, data),
+        }
+    }
+
+    /// Hands the queued batch to the threads first if it samples or draws
+    /// into the upload's pages. If the batch they draw does, the data waits
+    /// until it is drawn, and so does data for pages held data goes to.
+    fn check_upload(&mut self) {
+        let pages = self.transfer.pages;
+        let touches = |b: &Batch| b.read.iter().chain(&b.written).any(|&p| overlaps(p, pages));
+        if touches(&self.batch) {
+            self.submit();
+        }
+        let wait = self.drawing.as_ref().is_some_and(|(_, w)| touches(&w.batch))
+            || self.held.iter().any(|h| overlaps(h.to.pages, pages));
+        self.changed.add(pages);
+        self.upload = if wait {
+            self.held.push(Held { to: self.transfer.clone(), data: Vec::new() });
+            Upload::Hold
+        } else {
+            Upload::Direct
+        };
     }
 
     /// The next quadword of a download, as the VIF1 FIFO hands it out.
@@ -211,6 +246,7 @@ impl Gs {
                 }
                 self.log_once(format!("first upload in {}", psm::name(t.psm())));
                 self.transfer = t;
+                self.upload = Upload::Check;
             }
             1 => {
                 self.flush();
@@ -293,23 +329,15 @@ impl Gs {
         Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
     }
 
-    /// Draws first whatever draws into `pages`, before they are read here.
+    /// Draws first whatever draws into `pages`, and writes the uploads held
+    /// for them, before they are read here.
     fn before_reading(&mut self, pages: (u32, u32)) {
         let hit = |b: &Batch| b.written.iter().any(|&w| overlaps(w, pages));
         if hit(&self.batch) {
             self.flush();
-        } else if self.drawing.as_ref().is_some_and(|(_, w)| hit(&w.batch)) {
-            self.finish_drawing();
-        }
-    }
-
-    /// Draws first whatever samples or draws into `pages`, before they are
-    /// written here.
-    fn before_writing(&mut self, pages: (u32, u32)) {
-        let hit = |b: &Batch| b.read.iter().chain(&b.written).any(|&p| overlaps(p, pages));
-        if hit(&self.batch) {
-            self.flush();
-        } else if self.drawing.as_ref().is_some_and(|(_, w)| hit(&w.batch)) {
+        } else if self.drawing.as_ref().is_some_and(|(_, w)| hit(&w.batch))
+            || self.held.iter().any(|h| overlaps(h.to.pages, pages))
+        {
             self.finish_drawing();
         }
     }
@@ -335,15 +363,18 @@ impl Gs {
             self.submit();
         }
         let b = &mut self.batch;
+        // Either can make an upload going on wait.
         if let Some(t) = f.texture
             && !b.read.contains(&t)
         {
             b.read.push(t);
+            self.upload = Upload::Check;
         }
         for pages in written {
             if !b.written.contains(pages) {
                 b.written.push(*pages);
                 self.changed.add(*pages);
+                self.upload = Upload::Check;
             }
         }
         for bin in &mut b.bins[rows.first as usize / BIN_ROWS..=rows.last as usize / BIN_ROWS] {
@@ -383,20 +414,28 @@ impl Gs {
         self.drawing = Some((Pool::get().start(Box::new(move |_| job.draw())), work));
     }
 
-    /// Helps the drawing threads with their batch and waits for them.
+    /// Helps the drawing threads with their batch and waits for them, then
+    /// writes the uploads held for after it.
     fn finish_drawing(&mut self) {
-        let Some((running, work)) = self.drawing.take() else { return };
-        Pool::get().wait(running);
-        // The threads have let go of it: its buffers serve again.
-        if let Ok(Work { mut batch, order, .. }) = Arc::try_unwrap(work) {
-            for i in order {
-                batch.bins[i].clear();
+        if let Some((running, work)) = self.drawing.take() {
+            Pool::get().wait(running);
+            // The threads have let go of it: its buffers serve again.
+            if let Ok(Work { mut batch, order, .. }) = Arc::try_unwrap(work) {
+                for i in order {
+                    batch.bins[i].clear();
+                }
+                batch.queued.clear();
+                batch.read.clear();
+                batch.written.clear();
+                batch.cluts.clear();
+                self.spare = Some(batch);
             }
-            batch.queued.clear();
-            batch.read.clear();
-            batch.written.clear();
-            batch.cluts.clear();
-            self.spare = Some(batch);
+        }
+        for Held { mut to, data } in self.held.drain(..) {
+            to.push(&self.mem, &data);
+        }
+        if self.upload == Upload::Hold {
+            self.upload = Upload::Check;
         }
     }
 
@@ -482,6 +521,20 @@ impl Work {
 fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
     let p = memory::PAGES;
     n >= p || m >= p || (b + p - a % p) % p < n || (a + p - b % p) % p < m
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload {
+    /// Something changed: see whether it has to wait.
+    Check,
+    Direct,
+    Hold,
+}
+
+/// Upload data that `to` writes later.
+struct Held {
+    to: Transfer,
+    data: Vec<u8>,
 }
 
 /// One bit for each page of local memory.
@@ -607,6 +660,37 @@ mod tests {
     }
 
     #[test]
+    fn uploads_into_what_is_drawn_wait_without_stopping_the_game() {
+        let mut gs = Gs::default();
+        let texture: u64 = 64 * 32;
+        // A sprite into a 128-wide frame at page 0, sampling a PSMCT32
+        // texture at page 64, handed to the drawing threads.
+        gs.write(reg::FRAME_1, 2 << 16);
+        gs.write(reg::ZBUF_1, 1 << 32);
+        gs.write(reg::SCISSOR_1, 127 << 16 | 127 << 48);
+        gs.write(reg::TEX0_1, texture | 2 << 14 | 7 << 26 | 7 << 30 | 1 << 34 | 1 << 35);
+        gs.write(reg::PRMODECONT, 1);
+        gs.write(reg::PRIM, 6 | 1 << 4 | 1 << 8);
+        gs.write(reg::UV, 0);
+        gs.write(reg::XYZ2, 0);
+        gs.write(reg::UV, 256 | 256 << 16);
+        gs.write(reg::XYZ2, 256 | 256 << 16);
+        gs.submit();
+        // A 2x1 upload into the texture.
+        gs.write(reg::BITBLTBUF, (texture | 2 << 16) << 32);
+        gs.write(reg::TRXPOS, 0);
+        gs.write(reg::TRXREG, 2 | 1 << 32);
+        gs.write(reg::TRXDIR, 0);
+        gs.write(reg::HWREG, 0x2222_2222_1111_1111);
+        assert!(gs.drawing.is_some(), "the game goes on");
+        assert_eq!(gs.held.len(), 1);
+        gs.flush();
+        assert!(gs.held.is_empty());
+        assert_eq!(gs.mem.read(psm::CT32, 64 * 32, 2, 1, 0), 0x2222_2222);
+        assert_eq!(gs.mem.read(psm::CT32, 0, 2, 0, 0), 0, "drawn with the texture from before");
+    }
+
+    #[test]
     fn page_sets_wrap_around_the_end_of_memory() {
         let mut set = PageSet::default();
         set.add((510, 4));
@@ -700,6 +784,18 @@ mod tests {
                     gs.write(reg::TRXREG, 2 | 2 << 32);
                     gs.write(reg::TRXDIR, 0);
                     gs.write(reg::HWREG, rand(u64::MAX));
+                    gs.write(reg::HWREG, rand(u64::MAX));
+                }
+                // 4x2 pixels into the PSMT8 texture, or 2x1 into a CLUT.
+                n @ 7..=10 => {
+                    let (buf, size) = match n {
+                        7 | 8 => (0x1000 | 2 << 16 | (psm::T8 as u64) << 24, 4 | 2 << 32),
+                        _ => (((136 + rand(2)) * 32) | 1 << 16, 2 | 1 << 32),
+                    };
+                    gs.write(reg::BITBLTBUF, buf << 32);
+                    gs.write(reg::TRXPOS, rand(12) << 32 | rand(14) << 48);
+                    gs.write(reg::TRXREG, size);
+                    gs.write(reg::TRXDIR, 0);
                     gs.write(reg::HWREG, rand(u64::MAX));
                 }
                 n => {

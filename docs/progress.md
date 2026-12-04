@@ -227,7 +227,7 @@
   scene now shows its sea, coast and surf, drawn by the program at 0x1000
 - [ ] Speed. The opening scene draws about 30,000 vertices a frame through
   VU1 and runs at about 29 frames a second where the game wants 30 (it was
-  11, then 15, 20 and 25), and at 27 to 28 in the window. The window
+  11, then 15, 20 and 25), and at about 28 in the window. The window
   reads the picture only when it changed: the GS notes the pages drawing,
   uploads and copies write into, so a vblank between two frames reads
   nothing. A read takes about 0.9 ms where it took 2, in all 24 ms a
@@ -240,9 +240,12 @@
   a single thread draws. A batch goes to the threads when it is full, or
   when a primitive samples pages it draws into or draws into pages it
   samples, and starts once the batch before is drawn; each keeps the CLUT
-  entries its primitives were queued with. Uploads, CLUT loads and the
-  display wait only for batches that touch their pages, and help draw them;
-  a primitive that samples what it draws is drawn alone. Interpreting the
+  entries its primitives were queued with. An upload into pages the batch
+  being drawn samples or draws into does not wait for it: its data is held
+  and written once that batch is drawn, before the next one starts. CLUT
+  loads and the display wait only for batches that touch their pages, or
+  for held data, and help draw them; a primitive that samples what it
+  draws is drawn alone. Interpreting the
   VU1 program takes about 12 ms a frame where it took 23 (some 12.5 ns an
   instruction, from 24): each instruction pair is decoded once, when VIF1
   loads it, with its branch target worked out, and FMAC operations work on
