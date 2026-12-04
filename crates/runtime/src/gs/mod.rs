@@ -16,6 +16,8 @@ use transfer::Transfer;
 
 pub const PRIVILEGED: u32 = 0x1200_0000;
 const PRIVILEGED_COUNT: usize = 15;
+/// Which way the GIF FIFO runs: 1 while the EE reads GS memory back.
+const BUSDIR: u32 = 0x1200_1040;
 
 pub mod reg {
     pub const PRIM: u8 = 0x00;
@@ -66,6 +68,7 @@ pub mod event {
 pub struct Gs {
     pub mem: LocalMemory,
     privileged: [u64; PRIVILEGED_COUNT],
+    busdir: u64,
     regs: [u64; reg::COUNT],
     /// Set by ST in a PACKED GIF packet, used by the next RGBAQ.
     pub q: u32,
@@ -83,6 +86,7 @@ impl Default for Gs {
         Gs {
             mem: LocalMemory::default(),
             privileged: [0; PRIVILEGED_COUNT],
+            busdir: 0,
             regs: [0; reg::COUNT],
             q: 1.0f32.to_bits(),
             queue: [Vertex::default(); 3],
@@ -98,6 +102,10 @@ impl Default for Gs {
 
 impl Gs {
     pub fn write_privileged(&mut self, addr: u32, value: u64) -> bool {
+        if addr & 0x1FFF_FFFF == BUSDIR {
+            self.busdir = value;
+            return true;
+        }
         match privileged_index(addr) {
             Some(i) => {
                 self.privileged[i] = value;
@@ -108,6 +116,9 @@ impl Gs {
     }
 
     pub fn read_privileged(&self, addr: u32) -> Option<u64> {
+        if addr & 0x1FFF_FFFF == BUSDIR {
+            return Some(self.busdir);
+        }
         privileged_index(addr).map(|i| self.privileged[i])
     }
 
@@ -299,6 +310,8 @@ mod tests {
         assert!(!gs.write_privileged(0x1200_0098, 1));
         assert_eq!(gs.read_privileged(0x1200_0090), Some(0x1400));
         assert_eq!(gs.privileged(0x1200_00E0), 7);
+        assert!(gs.write_privileged(0x1200_1040, 1), "BUSDIR");
+        assert_eq!(gs.read_privileged(0x1200_1040), Some(1));
     }
 
     #[test]

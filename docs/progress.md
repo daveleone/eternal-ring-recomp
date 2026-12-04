@@ -141,7 +141,22 @@
   logo and the demo (`ERDEMO.PSS`), then the logo and the intro. It draws
   all along (GIF and VIF1 DMA, GS registers), which nothing shows yet.
   Sound setup sends SDRDRV and FSIOPSND calls that nothing answers
-- [ ] SIF services: LOADFILE, FILEIO, PADMAN
+- [x] PADMAN: a DualShock 2 in port 0, slot 0; the other ports are empty.
+  libpad's calls are answered (module version 0x204, init and end, port
+  open and close, main mode, actuators, button info for pressure mode, port
+  and slot counts). At every vblank the older of each open port's two
+  frames is rewritten as the newer: the buttons, the sticks in analog mode
+  (0x73), the pressures in 0x79 mode, the mode table and actuator info,
+  state Stable, requests complete. Input comes from the keyboard in the
+  window and from gamepads through gilrs. libpad's init no longer fails.
+  The game's pad driver (0x001CAB10) finds a digital controller and reads
+  it; nothing on the title screen asks for analog mode. Start on the title
+  screen picks CONTINUE, which opens the Load Data screen (memory card
+  slots 1 and 2); Up, then Start picks NEWGAME, which plays the opening
+  scene on the boat. Both transitions read the screen back from the GS,
+  which is not supported yet (GS to EE transfer, VIF1 to memory). BUSDIR
+  (0x12001040) is stored, which silences 1,664 log lines in 30 s
+- [ ] SIF services: LOADFILE, FILEIO
 ## Step 3: graphics ← current
 - [x] DMA to the GS, GS memory and a window. DMAC registers: D_CTRL, D_STAT
   (its mask bits are the kernel's enabled DMAC handlers) and every
@@ -178,7 +193,11 @@
   streams in as eight 640x32 strips, the menu is drawn subtractively.
   Drawing costs about 6 ms a frame there, and the title keeps its 60 frames
   a second
-- [ ] VU1 microprograms, for what the game draws past the title screen
+- [ ] GS to EE transfers (local to host, read through VIF1), for the
+  screen transitions
+- [ ] VU1 microprograms. The opening scene draws its boats and characters
+  without them, but starts VU1 programs (MSCAL, MSCNT) for something
+  else, likely the sea, which is missing
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

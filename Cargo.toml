@@ -29,6 +29,7 @@ cc = "1"
 pollster = "1"
 wgpu = "30"
 winit = "0.30"
+gilrs = "0.11"
 
 [profile.dev]
 # The generated game code is huge; some optimisation keeps debug builds playable.
