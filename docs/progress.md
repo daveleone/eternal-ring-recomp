@@ -227,8 +227,11 @@
   scene now shows its sea, coast and surf, drawn by the program at 0x1000
 - [ ] Speed. The opening scene draws about 30,000 vertices a frame through
   VU1 and runs at about 29 frames a second where the game wants 30 (it was
-  11, then 15, 20 and 25), and at 27 to 28 in the window, which reads the
-  whole picture at each vblank. The GS work for one of its frames takes
+  11, then 15, 20 and 25), and at 27 to 28 in the window. The window
+  reads the picture only when it changed: the GS notes the pages drawing,
+  uploads and copies write into, so a vblank between two frames reads
+  nothing. A read takes about 0.9 ms where it took 2, in all 24 ms a
+  second where it took 119. The GS work for one of its frames takes
   about 15 ms where it took 50: drawing runs on threads of its own, one per
   core but two, up to 8, while the game goes on. Primitives wait in a batch,
   sorted into bins of 4 rows; the threads take the bins, fullest first, and
