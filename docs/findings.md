@@ -26,7 +26,8 @@ Four, linked in as `.DVP.overlay..*` sections:
 | 0x2000 | 0x6E0 | 220 |
 | 0x3000 | 0x490 | 146 |
 
-All four fit in VU1 micro memory at once, so they are probably uploaded once.
+All four fit in VU1 micro memory at once. The game uploads them with VIF1 MPG
+at startup, from copies in `.vudata` (0x003527A0 to 0x00353D90).
 
 ## IOP modules (`IOP/`)
 

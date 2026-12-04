@@ -202,9 +202,20 @@
   title screen capture it (640x224 PSMCT32) and fade the capture to white,
   then to black, where they used to cut to grey. The opening scene also
   reads back a PSMT8 area
-- [ ] VU1 microprograms. The opening scene draws its boats and characters
-  without them, but starts VU1 programs (MSCAL, MSCNT) for something
-  else, likely the sea, which is missing
+- [x] VIF1 into VU1 memory. MPG loads VU1's 16 KB of code and UNPACK its
+  16 KB of data, in every format (S, V2, V3 and V4 in 32, 16 or 8 bits,
+  signed or not, and V4-5), with the write mask (ROW, COL, write-protect),
+  the offset and difference modes, and skipping or filling write cycles.
+  BASE, OFFSET and ITOP set up the double buffer: each MSCAL, MSCALF or
+  MSCNT moves TOPS to TOP and ITOPS to ITOP and points TOPS at the other
+  half (DBF in VIF1_STAT), and UNPACK's FLG adds TOPS. VIF1's registers
+  read back. At startup the game loads its 4 programs, which match the
+  ELF's copies. The opening scene only unpacks V4-32, unmasked: it starts
+  the program at 0x1000 on 62 quadwords, then continues it with MSCNT
+- [ ] VU1 microprograms: an interpreter, with XGKICK sending to GIF path
+  1. The opening scene draws its boats and characters without them, but
+  runs the program at 0x1000 for something else, likely the sea, which
+  is missing
 ## Step 4: audio
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

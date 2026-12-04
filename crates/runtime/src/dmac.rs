@@ -260,12 +260,12 @@ fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
 
 impl Runtime {
     pub(crate) fn run_dma(&mut self, ch: usize) {
-        let Runtime { dmac, mem, gif, vif, gs, .. } = self;
+        let Runtime { dmac, mem, gif, vif, vu1, gs, .. } = self;
         match ch {
             // FDR has turned VIF1's FIFO around: a download from the GS.
             VIF1 if dmac.channels[VIF1].chcr & CHCR_DIR == 0 => dmac.receive(ch, mem, &mut || gs.read_fifo()),
             GIF => dmac.transfer(ch, mem, &mut |words| gif.write(Path::Three, gs, &quadwords(words))),
-            VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, words)),
+            VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, vu1, words)),
             _ => dmac.skip(ch),
         }
         self.gs_events();
