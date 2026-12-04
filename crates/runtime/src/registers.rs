@@ -56,7 +56,7 @@ impl Runtime {
             gif::FIFO => self.gif.write(Path::Three, &mut self.gs, &[value]),
             vif::VIF1_FIFO => {
                 let words: [u32; 4] = std::array::from_fn(|i| (value >> (32 * i)) as u32);
-                self.vif.vif1(&mut self.gif, &mut self.gs, &words);
+                self.vif.vif1(&mut self.gif, &mut self.gs, &mut self.vu1, &words);
             }
             _ => return false,
         }
