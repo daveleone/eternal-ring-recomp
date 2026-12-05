@@ -145,7 +145,6 @@ struct CachedTexture {
 }
 
 struct RenderTarget {
-    id: u64,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     tex_bind_group: wgpu::BindGroup,
@@ -196,6 +195,14 @@ struct FastDrawCache {
     q_dependent: bool,
 }
 
+struct PresentSlot {
+    id: u64,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
 pub struct GpuGs {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -228,6 +235,10 @@ pub struct GpuGs {
     last_rt: Option<(RtKey, u32, u64)>,
     last_tex: Option<(TexCacheKey, u64)>,
     fast_draw: Option<FastDrawCache>,
+    /// Ring of frozen display snapshots so the window thread never samples an
+    /// active render target while the game thread clears or redraws it.
+    present_ring: [Option<PresentSlot>; 3],
+    present_idx: usize,
 }
 
 impl GpuGs {
@@ -407,6 +418,8 @@ impl GpuGs {
             last_rt: None,
             last_tex: None,
             fast_draw: None,
+            present_ring: [None, None, None],
+            present_idx: 0,
         }
     }
 
@@ -483,7 +496,7 @@ impl GpuGs {
                 && w > 0
                 && h > 0
             {
-                self.ensure_rt_height(key, y0 + h);
+                self.ensure_rt_height(mem, key, y0 + h);
                 self.blit_mem_rect_to_rt(mem, key, x0, y0, w, h);
                 let rt_pages = self.rts[&key].pages;
                 let g = self.max_page_gen(rt_pages);
@@ -1070,7 +1083,9 @@ impl GpuGs {
         self.fast_draw = None;
     }
 
-    /// Flushes queued GPU work and returns the displayed framebuffer texture.
+    /// Flushes queued GPU work and returns a frozen GPU copy of the displayed
+    /// framebuffer region so the window thread never races with the next
+    /// frame's clear/draw commands on the live render target.
     pub fn display(&mut self, mem: &LocalMemory, shown: Shown) -> DisplayTexture {
         self.frame_clock += 1;
         self.flush();
@@ -1080,17 +1095,54 @@ impl GpuGs {
         let need_h = (shown.at.1 + shown.size.1).max(1);
         self.ensure_rt(mem, rt_key, need_h);
         let rt = &self.rts[&rt_key];
-        let u0 = shown.at.0 as f32 / rt.width as f32;
-        let v0 = shown.at.1 as f32 / rt.height as f32;
-        let u1 = (shown.at.0 + shown.size.0) as f32 / rt.width as f32;
-        let v1 = (shown.at.1 + shown.size.1) as f32 / rt.height as f32;
+        let src_x = shown.at.0.min(rt.width.saturating_sub(1));
+        let src_y = shown.at.1.min(rt.height.saturating_sub(1));
+        let copy_w = shown.size.0.min(rt.width.saturating_sub(src_x)).max(1) * self.scale;
+        let copy_h = shown.size.1.min(rt.height.saturating_sub(src_y)).max(1) * self.scale;
+
+        let idx = self.present_idx;
+        self.present_idx = (self.present_idx + 1) % self.present_ring.len();
+        let need_alloc = self.present_ring[idx].as_ref().is_none_or(|s| s.width != copy_w || s.height != copy_h);
+        if need_alloc {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gs_present"),
+                size: wgpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.present_ring[idx] = Some(PresentSlot {
+                id: NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed),
+                texture,
+                view,
+                width: copy_w,
+                height: copy_h,
+            });
+        }
+        let slot = self.present_ring[idx].as_ref().unwrap();
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_present_copy") });
+        let mut src = rt.texture.as_image_copy();
+        src.origin = wgpu::Origin3d { x: src_x * self.scale, y: src_y * self.scale, z: 0 };
+        encoder.copy_texture_to_texture(
+            src,
+            slot.texture.as_image_copy(),
+            wgpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
         DisplayTexture {
-            id: rt.id,
-            texture: rt.texture.clone(),
-            view: rt.view.clone(),
-            width: shown.size.0 * self.scale,
-            height: shown.size.1 * self.scale,
-            uv: [u0, v0, u1, v1],
+            id: slot.id,
+            texture: slot.texture.clone(),
+            view: slot.view.clone(),
+            width: copy_w,
+            height: copy_h,
+            uv: [0.0, 0.0, 1.0, 1.0],
         }
     }
 
@@ -1107,7 +1159,7 @@ impl GpuGs {
             self.rts.get_mut(&key).unwrap().cpu_gen = g;
             return;
         }
-        self.ensure_rt_height(key, need_h);
+        self.ensure_rt_height(mem, key, need_h);
         // If LocalMemory pages were updated after our last sync (e.g. direct upload), refresh.
         let (pages, cpu_gen, width, height) = {
             let rt = &self.rts[&key];
@@ -1122,7 +1174,7 @@ impl GpuGs {
         }
     }
 
-    fn ensure_rt_height(&mut self, key: RtKey, need_h: u32) {
+    fn ensure_rt_height(&mut self, mem: &LocalMemory, key: RtKey, need_h: u32) {
         let Some(old) = self.rts.get(&key) else { return };
         if old.height >= need_h {
             return;
@@ -1133,7 +1185,7 @@ impl GpuGs {
         let pages = memory::pages(key.psm, key.fbp * 32, key.fbw, old.width, new_h);
         let mut new_rt = self.create_rt(old.width, new_h, pages);
         new_rt.gpu_dirty = old.gpu_dirty;
-        new_rt.cpu_gen = old.cpu_gen;
+        new_rt.cpu_gen = self.max_page_gen(pages);
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_rt_grow") });
         encoder.copy_texture_to_texture(
@@ -1143,6 +1195,8 @@ impl GpuGs {
         );
         self.queue.submit([encoder.finish()]);
         self.rts.insert(key, new_rt);
+        // Initialise only the newly grown bottom rows from LocalMemory.
+        self.blit_mem_rect_to_rt(mem, key, 0, old.height, old.width, new_h - old.height);
         self.last_rt = None;
     }
 
@@ -1166,17 +1220,7 @@ impl GpuGs {
             layout: &self.tex_bgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
         });
-        RenderTarget {
-            id: NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed),
-            texture,
-            view,
-            tex_bind_group,
-            width,
-            height,
-            pages,
-            gpu_dirty: false,
-            cpu_gen: 0,
-        }
+        RenderTarget { texture, view, tex_bind_group, width, height, pages, gpu_dirty: false, cpu_gen: 0 }
     }
 
     fn ensure_depth(&mut self, key: DepthKey, width: u32, height: u32) {
@@ -2283,5 +2327,59 @@ mod tests {
         let frame = hw.display().unwrap();
         assert_eq!(frame.pixels[4 * 64 + 4] & 0xFF_FFFF, 0xAA_BBCC);
         assert_eq!(frame.pixels[4 * 64 + 5] & 0xFF_FFFF, 0x11_2233);
+    }
+
+    #[test]
+    fn display_texture_stays_frozen_when_rt_is_cleared_next_frame() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device.clone(), queue.clone(), 1);
+        setup_64x64(&mut hw);
+
+        // Draw a solid red sprite covering the framebuffer.
+        hw.write(reg::PRIM, 6);
+        hw.write(reg::RGBAQ, 0x8000_00FF | (u64::from(1.0f32.to_bits()) << 32));
+        hw.write(reg::XYZ2, 0);
+        hw.write(reg::XYZ2, (64 << 4) | ((64 << 4) << 16));
+
+        // Snapshot at vblank (as the window thread receives it).
+        let shown = hw.display_texture().unwrap();
+
+        // Immediately clear the live render target to black on the next frame
+        // before the window thread renders `shown`.
+        hw.write(reg::RGBAQ, 0x8000_0000 | (u64::from(1.0f32.to_bits()) << 32));
+        hw.write(reg::XYZ2, 0);
+        hw.write(reg::XYZ2, (64 << 4) | ((64 << 4) << 16));
+        hw.flush();
+
+        // Read back the first pixel of `shown.texture`: it must still be red.
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_present_readback"),
+            size: 256 * 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            shown.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) },
+            },
+            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = u32::from_le_bytes(data[..4].try_into().unwrap());
+        assert_eq!(px & 0xFF_FFFF, 0x00_00FF, "presented texture was overwritten by next frame's black clear");
     }
 }
