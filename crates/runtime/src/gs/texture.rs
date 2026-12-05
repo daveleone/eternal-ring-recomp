@@ -74,7 +74,9 @@ impl Clut {
             let (cbw, cou, cov) = (texclut as u32 & 0x3F, (texclut >> 6) as u32 & 0x3F, (texclut >> 12) as u32 & 0x3FF);
             memory::pages(psm::CT16, cbp, cbw, cou * 16 + 256, cov + 1)
         } else {
-            memory::pages((tex0 >> 51) as u32 & 0xF, cbp, 1, 16, 16)
+            let format = (tex0 >> 20) as u32 & 0x3F;
+            let (w, h) = if format & 7 == 3 { (16, 16) } else { (8, 2) };
+            memory::pages((tex0 >> 51) as u32 & 0xF, cbp, 1, w, h)
         }
     }
 
@@ -464,6 +466,14 @@ mod tests {
         let clut = Clut::default();
         let t = Texture::new(tex0(psm::CT32, 0, 0), 0, 0, 0, 1.0);
         assert_eq!(t.shade(&mem, &clut, 0.0, 0.0, 0x8040_2080), 0x807F_2040);
+    }
+
+    #[test]
+    fn clut_pages_stay_within_last_vram_page() {
+        let t8_clut = u64::from(psm::T8) << 20 | 16380 << 37 | u64::from(psm::CT32) << 51 | 1 << 61;
+        assert_eq!(Clut::pages(t8_clut, 0), (511, 1));
+        let t4_clut = u64::from(psm::T4) << 20 | 16383 << 37 | u64::from(psm::CT32) << 51 | 1 << 61;
+        assert_eq!(Clut::pages(t4_clut, 0), (511, 1));
     }
 
     #[test]

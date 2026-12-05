@@ -159,15 +159,42 @@ fn page_size(psm: u32) -> (u32, u32) {
     }
 }
 
+/// Minimum and maximum in-page block indices (`0..32`) touched by the inclusive
+/// pixel rectangle `(x0..=x1, y0..=y1)` within a single page of `psm`.
+fn block_range_in_page(psm: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> (u32, u32) {
+    match psm {
+        psm::CT16 | psm::Z16 => (block16((x0 >> 4) & 3, (y0 >> 3) & 7), block16((x1 >> 4) & 3, (y1 >> 3) & 7)),
+        psm::CT16S | psm::Z16S => {
+            let (bx0, bx1) = ((x0 >> 4) & 3, (x1 >> 4) & 3);
+            let (by0, by1) = ((y0 >> 3) & 7, (y1 >> 3) & 7);
+            let (mut lo, mut hi) = (31, 0);
+            for by in by0..=by1 {
+                lo = lo.min(block16s(bx0, by));
+                hi = hi.max(block16s(bx1, by));
+            }
+            (lo, hi)
+        }
+        psm::T8 => (block32((x0 >> 4) & 7, (y0 >> 4) & 3), block32((x1 >> 4) & 7, (y1 >> 4) & 3)),
+        psm::T4 => (block16((x0 >> 5) & 3, (y0 >> 4) & 7), block16((x1 >> 5) & 3, (y1 >> 4) & 7)),
+        _ => (block32((x0 >> 3) & 7, (y0 >> 3) & 3), block32((x1 >> 3) & 7, (y1 >> 3) & 3)),
+    }
+}
+
 /// The pages a `width` by `height` buffer at block `bp` can touch: the first
 /// and how many, rounded out.
 pub fn pages(psm: u32, bp: u32, bw: u32, width: u32, height: u32) -> (u32, u32) {
     let (pw, ph) = page_size(psm);
+    if width > 0 && height > 0 && width <= pw && height <= ph {
+        let (_, max_b) = block_range_in_page(psm, 0, 0, width - 1, height - 1);
+        let first_page = bp / 32;
+        let last_page = (bp + max_b) / 32;
+        return (first_page % PAGES, last_page - first_page + 1);
+    }
     let stride = (bw.max(1) * 64).div_ceil(pw);
     // Columns past the buffer's width run on into the next row of pages.
     let past = if width > bw * 64 { width.div_ceil(pw) } else { 0 };
     let unaligned = u32::from(!bp.is_multiple_of(32));
-    (bp / 32, height.div_ceil(ph) * stride + past + unaligned)
+    (bp / 32 % PAGES, height.div_ceil(ph) * stride + past + unaligned)
 }
 
 /// The pages a `width` by `height` area at (`x`, `y`) of a buffer can
@@ -179,9 +206,25 @@ pub fn area_pages(psm: u32, bp: u32, bw: u32, (x, y): (u32, u32), (width, height
     let (pw, ph) = page_size(psm);
     // As `unit` steps through rows of pages.
     let stride = if pw == 128 { bw >> 1 } else { bw };
+    let (x1, y1) = (x + width - 1, y + height - 1);
     let page = |x: u32, y: u32| y / ph * stride + x / pw;
-    let (first, last) = (page(x, y), page(x + width - 1, y + height - 1));
-    (bp / 32 + first, last - first + 1 + u32::from(!bp.is_multiple_of(32)))
+    let (first, last) = (page(x, y), page(x1, y1));
+    let (first_min_b, last_max_b) = if x / pw == x1 / pw && y / ph == y1 / ph {
+        block_range_in_page(psm, x % pw, y % ph, x1 % pw, y1 % ph)
+    } else {
+        let fx1 = if x / pw < x1 / pw { pw - 1 } else { x1 % pw };
+        let fy1 = if y / ph < y1 / ph { ph - 1 } else { y1 % ph };
+        let first_min =
+            if stride == 0 && y / ph < y1 / ph { 0 } else { block_range_in_page(psm, x % pw, y % ph, fx1, fy1).0 };
+        let lx0 = if x / pw < x1 / pw { 0 } else { x % pw };
+        let ly0 = if y / ph < y1 / ph { 0 } else { y % ph };
+        let ly1 = if stride == 0 && y / ph < y1 / ph { ph - 1 } else { y1 % ph };
+        let last_max = block_range_in_page(psm, lx0, ly0, x1 % pw, ly1).1;
+        (first_min, last_max)
+    };
+    let first_page = (bp + first * 32 + first_min_b) / 32;
+    let last_page = (bp + last * 32 + last_max_b) / 32;
+    (first_page % PAGES, (last_page - first_page + 1).min(PAGES))
 }
 
 fn stored_bits(psm: u32) -> u32 {
@@ -466,6 +509,12 @@ mod tests {
         assert_eq!(pages(psm::CT32, 33, 1, 64, 32), (1, 2), "starting part way into a page");
         assert_eq!(pages(psm::T8, 0, 2, 256, 64), (0, 3), "wider than the buffer");
         assert_eq!(area_pages(psm::CT32, 0, 10, (64, 64), (64, 32)), (21, 1), "one page of a 640-wide buffer");
+        // Sub-page buffers near the end of 4 MB VRAM must not spuriously wrap into page 0.
+        assert_eq!(pages(psm::CT32, 16380, 1, 16, 16), (511, 1), "16x16 CLUT in blocks 28..31 of page 511");
+        assert_eq!(area_pages(psm::CT32, 16380, 1, (0, 0), (16, 16)), (511, 1));
+        assert_eq!(pages(psm::CT32, 16383, 1, 8, 2), (511, 1), "single block 31 of page 511");
+        assert_eq!(pages(psm::CT32, 16380, 1, 16, 32), (511, 2), "32-tall CT32 at block 28 genuinely wraps");
+        assert_eq!(area_pages(psm::CT32, 16380, 1, (0, 0), (16, 32)), (511, 2));
     }
 
     #[test]

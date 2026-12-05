@@ -2382,4 +2382,64 @@ mod tests {
         let px = u32::from_le_bytes(data[..4].try_into().unwrap());
         assert_eq!(px & 0xFF_FFFF, 0x00_00FF, "presented texture was overwritten by next frame's black clear");
     }
+
+    #[test]
+    fn end_of_vram_clut_upload_preserves_scaled_fb0() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device.clone(), queue.clone(), 2);
+        setup_64x64(&mut hw);
+
+        // Draw a 0.5-logical-pixel (1-physical-pixel at 2x) red stripe at x = 0..0.5
+        // next to blue at x = 0.5..1.0 so any 2x->1x->2x downsample/reupload destroys it.
+        hw.write(reg::PRIM, 6);
+        hw.write(reg::RGBAQ, 0x8000_00FF | (u64::from(1.0f32.to_bits()) << 32));
+        hw.write(reg::XYZ2, 0);
+        hw.write(reg::XYZ2, 8 | ((64 << 4) << 16));
+        hw.write(reg::RGBAQ, 0x80FF_0000 | (u64::from(1.0f32.to_bits()) << 32));
+        hw.write(reg::XYZ2, 8);
+        hw.write(reg::XYZ2, (64 << 4) | ((64 << 4) << 16));
+
+        // Upload a 16x16 PSMCT32 CLUT to block 16380 (blocks 28..31 of page 511).
+        hw.write(reg::BITBLTBUF, (16380u64 << 32) | (1u64 << 48));
+        hw.write(reg::TRXPOS, 0);
+        hw.write(reg::TRXREG, 16 | (16u64 << 32));
+        hw.write(reg::TRXDIR, 0);
+        for _ in 0..128 {
+            hw.write(reg::HWREG, 0x80FF_FFFF_80FF_FFFF);
+        }
+
+        let shown = hw.display_texture().unwrap();
+        assert_eq!((shown.width, shown.height), (128, 128));
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_clut_fb0_readback"),
+            size: 512 * 128,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            shown.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(512), rows_per_image: Some(128) },
+            },
+            wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px0 = u32::from_le_bytes(data[0..4].try_into().unwrap()) & 0xFF_FFFF;
+        let px1 = u32::from_le_bytes(data[4..8].try_into().unwrap()) & 0xFF_FFFF;
+        assert_eq!(px0, 0x00_00FF, "left half-pixel should stay pure red at 2x");
+        assert_eq!(px1, 0xFF_0000, "right half-pixel should stay pure blue at 2x");
+    }
 }
