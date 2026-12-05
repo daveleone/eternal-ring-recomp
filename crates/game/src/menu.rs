@@ -1072,18 +1072,24 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
     canvas.draw_text(596, ty, &format!("[TAB / L1 R1]  {other}"), 1, [186, 178, 154, 255]);
 }
 
-pub const FPS_BADGE_W: u32 = 88;
-pub const FPS_BADGE_H: u32 = 22;
+/// The FPS badge, in the menu's pixels: room for `999 FPS` in the game's font.
+pub const FPS_BADGE_W: u32 = 136;
+pub const FPS_BADGE_H: u32 = 44;
+/// The menu's colours for a value and its label.
+const FPS_VALUE: [u8; 4] = [252, 252, 252, 255];
+const FPS_LABEL: [u8; 4] = [152, 206, 216, 255];
 
-/// The frame rate plate drawn in the corner of the game, `FPS_BADGE_W × FPS_BADGE_H` RGBA8.
-pub fn render_fps_badge(pixels: &mut [u8], fps: Option<f32>) {
+/// The frame rate in a small box styled like the menu's, `FPS_BADGE_W × FPS_BADGE_H` RGBA8.
+pub fn render_fps_badge(pixels: &mut [u8], fps: Option<f32>, art: Option<&GameArt>) {
     let (w, h) = (FPS_BADGE_W as i32, FPS_BADGE_H as i32);
-    let mut canvas = Canvas { width: w, height: h, pixels, art: None, tick: 0 };
-    canvas.fill_vgrad(0, 0, w, h, [14, 14, 12, 232], [4, 4, 4, 236]);
-    canvas.draw_rect_outline(0, 0, w, h, [184, 158, 104, 255]);
-    canvas.draw_rect_outline(1, 1, w - 2, h - 2, [68, 56, 34, 255]);
-    let text = fps.map_or_else(|| "-- FPS".to_owned(), |fps| format!("{:.0} FPS", fps));
-    canvas.draw_text_centered(w / 2, (h - GLYPH_H as i32) / 2, &text, 1, [252, 226, 164, 255]);
+    let mut canvas = Canvas { width: w, height: h, pixels, art, tick: 0 };
+    canvas.clear();
+    canvas.draw_notched_box(1, 1, w - 2, h - 2, 238);
+    let value = fps.map_or_else(|| "--".to_owned(), |fps| format!("{fps:.0}"));
+    let value_w = canvas.text_width_er(&value, 1) + 1;
+    let x = (w - value_w - canvas.text_width_er(" FPS", 1)) / 2;
+    canvas.draw_text_er(x, 11, &value, 1, FPS_VALUE);
+    canvas.draw_text_er(x + value_w, 11, " FPS", 1, FPS_LABEL);
 }
 
 struct Canvas<'a> {
@@ -1830,11 +1836,35 @@ mod tests {
 
     #[test]
     fn fps_badge_has_a_frame_and_text() {
+        let art = GameArt::read(&game_art::fake::fake_game()).unwrap();
+        for art in [None, Some(&art)] {
+            let mut pixels = vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize];
+            render_fps_badge(&mut pixels, Some(59.6), art);
+            let centre = ((FPS_BADGE_H / 2 * FPS_BADGE_W + 8) * 4) as usize;
+            assert!(pixels[centre + 3] > 200, "opaque box");
+            assert_eq!(pixels[3], 0, "notched corners stay open");
+            let bronze = pixels.chunks(4).filter(|p| p[..3] == [194, 168, 114]).count();
+            assert!(bronze > 100, "menu border: {bronze}");
+            // The fake font has no digits to show.
+            if art.is_none() {
+                let near = |p: &[u8], c: [u8; 4]| p.iter().zip(c).take(3).all(|(&a, b)| a.abs_diff(b) < 24);
+                let value = pixels.chunks(4).filter(|p| near(p, FPS_VALUE)).count();
+                let label = pixels.chunks(4).filter(|p| near(p, FPS_LABEL)).count();
+                assert!(value > 20 && label > 20, "value and label drawn: {value} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn fps_badge_text_fits_inside_the_box() {
+        let art = GameArt::read(&game_art::fake::fake_game()).unwrap();
         let mut pixels = vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize];
-        render_fps_badge(&mut pixels, Some(59.6));
-        assert!(pixels.chunks(4).all(|p| p[3] > 200), "opaque plate");
-        let amber = pixels.chunks(4).filter(|p| p[..3] == [252, 226, 164]).count();
-        assert!(amber > 40, "text drawn: {amber}");
+        for art in [None, Some(&art)] {
+            let canvas =
+                Canvas { width: FPS_BADGE_W as i32, height: FPS_BADGE_H as i32, pixels: &mut pixels, art, tick: 0 };
+            let w = canvas.text_width_er("999", 1) + 1 + canvas.text_width_er(" FPS", 1);
+            assert!(w <= FPS_BADGE_W as i32 - 24, "{w} (art: {})", art.is_some());
+        }
     }
 
     #[test]
