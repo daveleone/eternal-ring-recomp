@@ -2,12 +2,14 @@
 
 mod display;
 mod draw;
+mod gpu;
 pub mod memory;
 mod pool;
 mod texture;
 mod transfer;
 
 pub use display::{Frame, set_half_offset};
+pub use gpu::DisplayTexture;
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
@@ -104,6 +106,9 @@ pub struct Gs {
     events: u64,
     logged: BTreeSet<String>,
     primitives: BTreeSet<(u64, u64, u64)>,
+    last_prim_key: Option<(u64, u64, u64)>,
+    gpu: Option<gpu::GpuGs>,
+    gpu_upload_pending: bool,
 }
 
 impl Default for Gs {
@@ -131,11 +136,36 @@ impl Default for Gs {
             events: 0,
             logged: BTreeSet::new(),
             primitives: BTreeSet::new(),
+            last_prim_key: None,
+            gpu: None,
+            gpu_upload_pending: false,
         }
     }
 }
 
 impl Gs {
+    /// Enables the `wgpu` hardware renderer on this GS instance.
+    pub fn attach_gpu(&mut self, device: wgpu::Device, queue: wgpu::Queue, scale: u32) {
+        self.flush();
+        self.gpu = Some(gpu::GpuGs::new(device, queue, scale));
+    }
+
+    pub fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub fn gpu_scale(&self) -> u32 {
+        self.gpu.as_ref().map_or(1, gpu::GpuGs::scale)
+    }
+
+    fn flush_gpu_upload(&mut self) {
+        if self.gpu_upload_pending {
+            self.gpu_upload_pending = false;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.notify_mem_write(&self.mem, self.transfer.pages, Some(self.transfer.rect()));
+            }
+        }
+    }
     pub fn write_privileged(&mut self, addr: u32, value: u64) -> bool {
         if addr & 0x1FFF_FFFF == BUSDIR {
             self.busdir = value;
@@ -188,6 +218,9 @@ impl Gs {
         ) {
             self.draw_cache = None;
             self.draw_pushed = false;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.invalidate_state();
+            }
         }
         match r {
             reg::PRIM => self.queued = 0,
@@ -209,9 +242,27 @@ impl Gs {
         }
     }
 
+    /// Fast path for a packed `ST` + `RGBAQ` + `XYZF2/XYZF3` vertex triplet.
+    #[inline(always)]
+    pub fn write_st_rgbaq_xyzf(&mut self, st: u64, rgbaq: u64, no_kick: bool, xyzf: u64) {
+        self.regs[usize::from(reg::ST)] = st;
+        self.regs[usize::from(reg::RGBAQ)] = rgbaq;
+        let r = if no_kick { reg::XYZF3 } else { reg::XYZF2 };
+        self.regs[usize::from(r)] = xyzf;
+        self.vertex(r, xyzf);
+    }
+
     pub fn image(&mut self, data: &[u8]) {
         if !self.transfer.active() {
             return self.log_once("image data with no transfer to take it".into());
+        }
+        if self.gpu.is_some() {
+            self.transfer.push(&self.mem, data);
+            self.gpu_upload_pending = true;
+            if !self.transfer.active() {
+                self.flush_gpu_upload();
+            }
+            return;
         }
         if self.upload == Upload::Check {
             self.check_upload();
@@ -259,6 +310,7 @@ impl Gs {
     }
 
     fn start_transfer(&mut self) {
+        self.flush_gpu_upload();
         let (buf, pos, size) = (self.reg(reg::BITBLTBUF), self.reg(reg::TRXPOS), self.reg(reg::TRXREG));
         self.download.clear();
         match self.reg(reg::TRXDIR) & 3 {
@@ -269,6 +321,10 @@ impl Gs {
                     return;
                 }
                 self.log_once(format!("first upload in {}", psm::name(t.psm())));
+                if let Some(gpu) = &mut self.gpu {
+                    // Preserve GPU-drawn pixels if a partial/mismatched upload touches a dirty RT.
+                    gpu.sync_mismatched_rt_before_upload(&self.mem, t.pages, t.rect());
+                }
                 self.transfer = t;
                 self.upload = Upload::Check;
             }
@@ -280,6 +336,13 @@ impl Gs {
                     return;
                 }
                 self.log_once(format!("first download in {}", psm::name(spsm)));
+                if let Some(gpu) = &mut self.gpu {
+                    let (sbp, sbw) = (buf as u32 & 0x3FFF, (buf >> 16) as u32 & 0x3F);
+                    let (sx, sy) = (pos as u32 & 0x7FF, (pos >> 16) as u32 & 0x7FF);
+                    let (w, h) = (size as u32 & 0xFFF, (size >> 32) as u32 & 0xFFF);
+                    let pages = memory::area_pages(spsm, sbp, sbw, (sx, sy), (w, h));
+                    gpu.sync_to_mem(&self.mem, pages);
+                }
                 self.download = transfer::local_to_host(&self.mem, buf, pos, size).into();
             }
             2 => {
@@ -288,7 +351,20 @@ impl Gs {
                 if spsm != dpsm {
                     self.log_once(format!("copy from {} to {}", psm::name(spsm), psm::name(dpsm)));
                 }
+                let (w, h) = (size as u32 & 0xFFF, (size >> 32) as u32 & 0xFFF);
+                if let Some(gpu) = &mut self.gpu {
+                    let (sbp, sbw) = (buf as u32 & 0x3FFF, (buf >> 16) as u32 & 0x3F);
+                    let (sx, sy) = (pos as u32 & 0x7FF, (pos >> 16) as u32 & 0x7FF);
+                    let src_pages = memory::area_pages(spsm, sbp, sbw, (sx, sy), (w, h));
+                    gpu.sync_to_mem(&self.mem, src_pages);
+                }
                 transfer::local_to_local(&self.mem, buf, pos, size);
+                if let Some(gpu) = &mut self.gpu {
+                    let (dbp, dbw) = ((buf >> 32) as u32 & 0x3FFF, (buf >> 48) as u32 & 0x3F);
+                    let (dx, dy) = ((pos >> 32) as u32 & 0x7FF, (pos >> 48) as u32 & 0x7FF);
+                    let dst_pages = memory::area_pages(dpsm, dbp, dbw, (dx, dy), (w, h));
+                    gpu.notify_mem_write(&self.mem, dst_pages, Some((dpsm, dbp, dbw, dx, dy, w, h)));
+                }
                 self.changed = PageSet::ALL;
             }
             _ => self.transfer = Transfer::default(),
@@ -331,22 +407,29 @@ impl Gs {
             let attributes = if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { self.reg(reg::PRMODE) };
             self.log_primitive(kind, attributes);
             let q = self.queue[needed - 1].q;
-            let q_key = if attributes & (1 << 4) != 0 {
-                let context = ((attributes >> 9) & 1) as u8;
-                let tex1 = self.reg(reg::TEX1_1 + context);
-                let mag = tex1 & (1 << 5) != 0;
-                let min = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
-                if mag == min || tex1 & 1 != 0 { 0 } else { q.to_bits() }
-            } else {
-                0
-            };
-            let reused = self.draw_cache.as_ref().is_some_and(|&(a, qk, _)| a == attributes && qk == q_key);
-            if !reused {
-                self.draw_cache = Some((attributes, q_key, Draw::new(&self.regs, attributes, q)));
-                self.draw_pushed = false;
-            }
             let vertices = [self.queue[0], self.queue[1], self.queue[2]];
-            self.draw(kind, vertices);
+            if self.gpu.is_some() {
+                self.flush_gpu_upload();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.push_primitive(&self.regs, &self.mem, &self.clut, attributes, kind, vertices, q);
+                }
+            } else {
+                let q_key = if attributes & (1 << 4) != 0 {
+                    let context = ((attributes >> 9) & 1) as u8;
+                    let tex1 = self.reg(reg::TEX1_1 + context);
+                    let mag = tex1 & (1 << 5) != 0;
+                    let min = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
+                    if mag == min || tex1 & 1 != 0 { 0 } else { q.to_bits() }
+                } else {
+                    0
+                };
+                let reused = self.draw_cache.as_ref().is_some_and(|&(a, qk, _)| a == attributes && qk == q_key);
+                if !reused {
+                    self.draw_cache = Some((attributes, q_key, Draw::new(&self.regs, attributes, q)));
+                    self.draw_pushed = false;
+                }
+                self.draw(kind, vertices);
+            }
         }
         match kind {
             2 => (self.queue[0], self.queued) = (self.queue[1], 1),
@@ -362,8 +445,15 @@ impl Gs {
         if !self.clut.loads(tex0) {
             return;
         }
+        self.flush_gpu_upload();
         let texclut = self.reg(reg::TEXCLUT);
-        self.before_reading(Clut::pages(tex0, texclut));
+        let pages = Clut::pages(tex0, texclut);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.invalidate_state();
+            gpu.sync_to_mem(&self.mem, pages);
+        } else {
+            self.before_reading(pages);
+        }
         Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
     }
 
@@ -439,6 +529,11 @@ impl Gs {
     /// reads or writes local memory from outside, such as the display or a
     /// transfer, needs this first.
     pub fn flush(&mut self) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.flush();
+            return;
+        }
         self.submit();
         self.finish_drawing();
     }
@@ -495,6 +590,10 @@ impl Gs {
             if textured { self.reg(reg::TEX0_1 + context) >> 20 } else { 0 },
             if blended { self.reg(reg::ALPHA_1 + context) } else { 0 },
         );
+        if self.last_prim_key == Some(key) {
+            return;
+        }
+        self.last_prim_key = Some(key);
         if self.primitives.insert(key) {
             eprintln!("[gs] first {}", describe_primitive(kind, attributes, self));
         }

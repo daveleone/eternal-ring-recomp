@@ -281,6 +281,29 @@ impl Swizzle {
         (mem.words[p.word].load(Relaxed) >> p.shift) & self.mask
     }
 
+    /// Reads `width` pixels along scanline `y` starting at `x = 0`, passing
+    /// each raw stored pixel value to `f`, with the row swizzle hoisted.
+    #[inline(always)]
+    pub fn read_row(&self, mem: &LocalMemory, y: u32, width: u32, mut f: impl FnMut(u32)) {
+        let y = y as usize & (COORDS - 1);
+        let set = if self.swaps { ((y >> 2) ^ (y >> 1)) & 1 } else { 0 };
+        let row_base = self.base.wrapping_add(self.tables.rows[y]);
+        let cols = &self.tables.columns[set * COORDS..];
+        let bits = self.unit_bits;
+        let u_mask = ((WORDS as u32) << bits) - 1;
+        let sub_mask = (1u32 << bits) - 1;
+        let shift_mul = 32 >> bits;
+        let fixed_shift = self.shift;
+        let mask = self.mask;
+        let xor = self.xor;
+        let words = &mem.words;
+        for x in 0..width as usize {
+            let u = (row_base.wrapping_add(cols[x & (COORDS - 1)]) ^ xor) & u_mask;
+            let sh = (u & sub_mask) * shift_mul + fixed_shift;
+            f((words[(u >> bits) as usize].load(Relaxed) >> sh) & mask);
+        }
+    }
+
     #[inline(always)]
     pub fn write(&self, mem: &LocalMemory, x: u32, y: u32, value: u32) {
         let p = self.place(x, y);
@@ -290,6 +313,95 @@ impl Swizzle {
         } else {
             let mask = self.mask << p.shift;
             word.store((word.load(Relaxed) & !mask) | ((value << p.shift) & mask), Relaxed);
+        }
+    }
+
+    /// Writes `pixels` starting at `(x0, y)` on a single scanline, hoisting the
+    /// row swizzle lookup out of the inner loop.
+    pub fn write_row_32(&self, mem: &LocalMemory, x0: u32, y: u32, pixels: &[[u8; 4]]) {
+        let y = y as usize & (COORDS - 1);
+        let row_base = self.base.wrapping_add(self.tables.rows[y]);
+        let cols = &self.tables.columns;
+        let u_mask = ((WORDS as u32) << self.unit_bits) - 1;
+        let words = &mem.words;
+        let x0 = x0 as usize;
+        for (i, chunk) in pixels.iter().enumerate() {
+            let u = (row_base.wrapping_add(cols[(x0 + i) & (COORDS - 1)]) ^ self.xor) & u_mask;
+            words[u as usize].store(u32::from_le_bytes(*chunk), Relaxed);
+        }
+    }
+
+    pub fn write_row_16(&self, mem: &LocalMemory, x0: u32, y: u32, pixels: &[[u8; 2]]) {
+        if self.unit_bits != 1 || self.shift != 0 {
+            for (i, chunk) in pixels.iter().enumerate() {
+                self.write(mem, x0 + i as u32, y, u32::from(u16::from_le_bytes(*chunk)));
+            }
+            return;
+        }
+        let y = y as usize & (COORDS - 1);
+        let row_base = self.base.wrapping_add(self.tables.rows[y]);
+        let cols = &self.tables.columns;
+        let u_mask = ((WORDS as u32) << 1) - 1;
+        let words = &mem.words;
+        let x0 = x0 as usize;
+        for (i, chunk) in pixels.iter().enumerate() {
+            let u = (row_base.wrapping_add(cols[(x0 + i) & (COORDS - 1)]) ^ self.xor) & u_mask;
+            let word = &words[(u >> 1) as usize];
+            let sh = (u & 1) << 4;
+            let m = 0xFFFFu32 << sh;
+            word.store((word.load(Relaxed) & !m) | (u32::from(u16::from_le_bytes(*chunk)) << sh), Relaxed);
+        }
+    }
+
+    pub fn write_row_8(&self, mem: &LocalMemory, x0: u32, y: u32, pixels: &[u8]) {
+        if self.unit_bits != 2 || self.shift != 0 {
+            for (i, &val) in pixels.iter().enumerate() {
+                self.write(mem, x0 + i as u32, y, u32::from(val));
+            }
+            return;
+        }
+        let y = y as usize & (COORDS - 1);
+        let set = ((y >> 2) ^ (y >> 1)) & 1;
+        let row_base = self.base.wrapping_add(self.tables.rows[y]);
+        let cols = &self.tables.columns[set * COORDS..];
+        let u_mask = ((WORDS as u32) << 2) - 1;
+        let words = &mem.words;
+        let x0 = x0 as usize;
+        for (i, &val) in pixels.iter().enumerate() {
+            let u = (row_base.wrapping_add(cols[(x0 + i) & (COORDS - 1)]) ^ self.xor) & u_mask;
+            let word = &words[(u >> 2) as usize];
+            let sh = (u & 3) << 3;
+            let m = 0xFFu32 << sh;
+            word.store((word.load(Relaxed) & !m) | (u32::from(val) << sh), Relaxed);
+        }
+    }
+
+    pub fn write_row_4(&self, mem: &LocalMemory, x0: u32, y: u32, packed: &[u8]) {
+        if self.unit_bits != 3 || self.shift != 0 {
+            for (i, &b) in packed.iter().enumerate() {
+                self.write(mem, x0 + (i as u32) * 2, y, u32::from(b & 0xF));
+                self.write(mem, x0 + (i as u32) * 2 + 1, y, u32::from(b >> 4));
+            }
+            return;
+        }
+        let y = y as usize & (COORDS - 1);
+        let set = ((y >> 2) ^ (y >> 1)) & 1;
+        let row_base = self.base.wrapping_add(self.tables.rows[y]);
+        let cols = &self.tables.columns[set * COORDS..];
+        let u_mask = ((WORDS as u32) << 3) - 1;
+        let words = &mem.words;
+        let mut x = x0 as usize;
+        for &b in packed {
+            let u0 = (row_base.wrapping_add(cols[x & (COORDS - 1)]) ^ self.xor) & u_mask;
+            let w0 = &words[(u0 >> 3) as usize];
+            let sh0 = (u0 & 7) << 2;
+            w0.store((w0.load(Relaxed) & !(0xFu32 << sh0)) | (u32::from(b & 0xF) << sh0), Relaxed);
+            x += 1;
+            let u1 = (row_base.wrapping_add(cols[x & (COORDS - 1)]) ^ self.xor) & u_mask;
+            let w1 = &words[(u1 >> 3) as usize];
+            let sh1 = (u1 & 7) << 2;
+            w1.store((w1.load(Relaxed) & !(0xFu32 << sh1)) | (u32::from(b >> 4) << sh1), Relaxed);
+            x += 1;
         }
     }
 }

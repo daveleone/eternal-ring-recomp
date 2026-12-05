@@ -64,6 +64,7 @@ pub struct Vu1 {
     /// Code was written since `entries` was worked out.
     stale: bool,
     logged: BTreeSet<u32>,
+    kick_buf: Vec<u128>,
 }
 
 /// A VU1 program the recompiler compiled.
@@ -109,6 +110,7 @@ impl Default for Vu1 {
             entries: Box::new([0; CODE_SIZE]),
             stale: false,
             logged: BTreeSet::new(),
+            kick_buf: Vec::new(),
         }
     }
 }
@@ -299,9 +301,11 @@ impl Vu1 {
 
     /// Sends the packet at `addr`, tag after tag, up to the one with EOP.
     fn xgkick(&mut self, addr: u16, gif: &mut Gif, gs: &mut Gs) {
-        let quad = |q: [u32; 4]| q.iter().rev().fold(0, |acc, &w| acc << 32 | u128::from(w));
+        let quad =
+            |q: [u32; 4]| u128::from(q[0]) | u128::from(q[1]) << 32 | u128::from(q[2]) << 64 | u128::from(q[3]) << 96;
         let mut at = addr as usize;
-        let mut packet = Vec::new();
+        let mut packet = std::mem::take(&mut self.kick_buf);
+        packet.clear();
         loop {
             let tag = quad(self.data[at % DATA_SIZE]) as u64;
             let nloop = (tag & 0x7FFF) as usize;
@@ -325,6 +329,7 @@ impl Vu1 {
             }
         }
         gif.write(Path::One, gs, &packet);
+        self.kick_buf = packet;
     }
 }
 

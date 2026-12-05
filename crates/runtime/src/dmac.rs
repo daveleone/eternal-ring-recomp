@@ -79,6 +79,7 @@ pub struct Dmac {
     others: [u32; 5],
     enable: u32,
     logged: BTreeSet<String>,
+    scratch: Vec<u32>,
 }
 
 impl Default for Dmac {
@@ -91,6 +92,7 @@ impl Default for Dmac {
             // What the kernel leaves in D_ENABLER: DMA not held.
             enable: 0x1201,
             logged: BTreeSet::new(),
+            scratch: Vec::new(),
         }
     }
 }
@@ -142,12 +144,32 @@ impl Dmac {
     /// With CHCR's TTE set, VIF1's tags send their upper half along.
     pub fn transfer(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(&[u32])) {
         let c = &mut self.channels[ch];
+        let scratch = &mut self.scratch;
         let problem = if c.chcr & CHCR_DIR == 0 {
             Some("transfer to memory: not supported".to_string())
         } else if c.chcr & CHCR_MODE == MODE_CHAIN {
-            chain(c, mem, sink, ch == VIF1).err().map(|e| format!("chain: {e}"))
+            chain(c, mem, scratch, sink, ch == VIF1).err().map(|e| format!("chain: {e}"))
         } else {
-            sink(&read(mem, c.madr, c.qwc));
+            read_into(mem, c.madr, c.qwc, scratch);
+            sink(scratch);
+            c.madr = c.madr.wrapping_add(c.qwc * 16);
+            (c.chcr & CHCR_MODE != 0).then(|| "interleaved transfer: done as a normal one".to_string())
+        };
+        if let Some(problem) = problem {
+            self.log_once(format!("{} {problem}", CHANNELS[ch]));
+        }
+        self.finish(ch);
+    }
+
+    /// Zero-copy byte-slice transfer for channels that consume raw quadwords (GIF).
+    pub fn transfer_bytes(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(&[u8])) {
+        let c = &mut self.channels[ch];
+        let problem = if c.chcr & CHCR_DIR == 0 {
+            Some("transfer to memory: not supported".to_string())
+        } else if c.chcr & CHCR_MODE == MODE_CHAIN {
+            chain_bytes(c, mem, sink).err().map(|e| format!("chain: {e}"))
+        } else {
+            feed_bytes(mem, c.madr, c.qwc, sink);
             c.madr = c.madr.wrapping_add(c.qwc * 16);
             (c.chcr & CHCR_MODE != 0).then(|| "interleaved transfer: done as a normal one".to_string())
         };
@@ -196,13 +218,20 @@ impl Dmac {
     }
 }
 
-fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool) -> Result<(), String> {
+fn chain(
+    c: &mut Channel,
+    mem: &Memory,
+    scratch: &mut Vec<u32>,
+    sink: &mut dyn FnMut(&[u32]),
+    vif: bool,
+) -> Result<(), String> {
     let tie = c.chcr & CHCR_TIE != 0;
     // Data left from an earlier start goes first. CHCR's TAG is the last
     // tag's upper half: written as 0 (refe) when the game starts a chain
     // with QWC set, which this game does to send one packet.
     if c.qwc > 0 {
-        sink(&read(mem, c.madr, c.qwc));
+        read_into(mem, c.madr, c.qwc, scratch);
+        sink(scratch);
         c.madr = c.madr.wrapping_add(c.qwc * 16);
         let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
         if id == 0 || id == 7 || (irq && tie) {
@@ -210,7 +239,7 @@ fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool)
         }
     }
     for _ in 0..MAX_TAGS {
-        let tag = read(mem, c.tadr, 1);
+        let tag = read_tag(mem, c.tadr);
         let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
         c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
         if vif && c.chcr & CHCR_TTE != 0 {
@@ -238,7 +267,58 @@ fn chain(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u32]), vif: bool)
             }
             _ => (data, after, true),
         };
-        sink(&read(mem, madr, qwc));
+        if qwc > 0 {
+            read_into(mem, madr, qwc, scratch);
+            sink(scratch);
+        }
+        c.madr = madr.wrapping_add(qwc * 16);
+        c.tadr = next;
+        if end || (irq && tie) {
+            return Ok(());
+        }
+    }
+    Err(format!("no end after {MAX_TAGS} tags"))
+}
+
+fn chain_bytes(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+    let tie = c.chcr & CHCR_TIE != 0;
+    if c.qwc > 0 {
+        feed_bytes(mem, c.madr, c.qwc, sink);
+        c.madr = c.madr.wrapping_add(c.qwc * 16);
+        let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
+        if id == 0 || id == 7 || (irq && tie) {
+            return Ok(());
+        }
+    }
+    for _ in 0..MAX_TAGS {
+        let tag = read_tag(mem, c.tadr);
+        let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
+        c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
+        let data = c.tadr.wrapping_add(16);
+        let after = data.wrapping_add(qwc * 16);
+        let asp = (c.chcr & CHCR_ASP) >> 4;
+        let (madr, next, end) = match id {
+            0 => (addr, data, true),
+            1 => (data, after, false),
+            2 => (data, addr, false),
+            3 | 4 => (addr, data, false),
+            5 => {
+                if asp == 2 {
+                    return Err("call with both return addresses in use".into());
+                }
+                c.asr[asp as usize] = after;
+                c.chcr = (c.chcr & !CHCR_ASP) | (asp + 1) << 4;
+                (data, addr, false)
+            }
+            6 if asp > 0 => {
+                c.chcr = (c.chcr & !CHCR_ASP) | (asp - 1) << 4;
+                (data, c.asr[asp as usize - 1], false)
+            }
+            _ => (data, after, true),
+        };
+        if qwc > 0 {
+            feed_bytes(mem, madr, qwc, sink);
+        }
         c.madr = madr.wrapping_add(qwc * 16);
         c.tadr = next;
         if end || (irq && tie) {
@@ -253,9 +333,43 @@ fn address(addr: u32) -> u32 {
     if addr & (1 << 31) != 0 { 0x7000_0000 | (addr & 0x3FF0) } else { addr & 0x01FF_FFF0 }
 }
 
-fn read(mem: &Memory, addr: u32, qwc: u32) -> Vec<u32> {
-    let bytes = mem.read_bytes(address(addr), qwc as usize * 16);
-    bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect()
+fn read_tag(mem: &Memory, addr: u32) -> [u32; 4] {
+    let a = address(addr);
+    if let Some(s) = mem.slice(a, 16) {
+        let chunks = s.as_chunks::<4>().0;
+        [
+            u32::from_le_bytes(chunks[0]),
+            u32::from_le_bytes(chunks[1]),
+            u32::from_le_bytes(chunks[2]),
+            u32::from_le_bytes(chunks[3]),
+        ]
+    } else {
+        [mem.read32(a), mem.read32(a + 4), mem.read32(a + 8), mem.read32(a + 12)]
+    }
+}
+
+fn read_into(mem: &Memory, addr: u32, qwc: u32, out: &mut Vec<u32>) {
+    let len = qwc as usize * 16;
+    out.clear();
+    if let Some(bytes) = mem.slice(address(addr), len) {
+        out.reserve(qwc as usize * 4);
+        for &w in bytes.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(w));
+        }
+    } else {
+        let bytes = mem.read_bytes(address(addr), len);
+        out.extend(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)));
+    }
+}
+
+fn feed_bytes(mem: &Memory, addr: u32, qwc: u32, sink: &mut dyn FnMut(&[u8])) {
+    let len = qwc as usize * 16;
+    if let Some(bytes) = mem.slice(address(addr), len) {
+        sink(bytes);
+    } else {
+        let bytes = mem.read_bytes(address(addr), len);
+        sink(&bytes);
+    }
 }
 
 impl Runtime {
@@ -264,21 +378,12 @@ impl Runtime {
         match ch {
             // FDR has turned VIF1's FIFO around: a download from the GS.
             VIF1 if dmac.channels[VIF1].chcr & CHCR_DIR == 0 => dmac.receive(ch, mem, &mut || gs.read_fifo()),
-            GIF => dmac.transfer(ch, mem, &mut |words| gif.write(Path::Three, gs, &quadwords(words))),
+            GIF => dmac.transfer_bytes(ch, mem, &mut |bytes| gif.write_bytes(Path::Three, gs, bytes)),
             VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, vu1, words)),
             _ => dmac.skip(ch),
         }
         self.gs_events();
     }
-}
-
-pub(crate) fn quadwords(words: &[u32]) -> Vec<u128> {
-    words
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|q| u128::from(q[0]) | u128::from(q[1]) << 32 | u128::from(q[2]) << 64 | u128::from(q[3]) << 96)
-        .collect()
 }
 
 #[cfg(test)]

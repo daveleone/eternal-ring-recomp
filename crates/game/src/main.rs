@@ -68,15 +68,18 @@ fn main() -> Result<()> {
     }
     let gamepad = gamepad::spawn();
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, None, vec![gamepad], false);
+        return run(None, None, None, vec![gamepad], false);
     }
     let keyboard = Arc::new(Input::default());
-    window::run(keyboard.clone(), move |hook, frames| run(Some(hook), Some(frames), vec![keyboard, gamepad], true))
+    window::run(keyboard.clone(), move |hook, frames, gpu| {
+        run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], true)
+    })
 }
 
 fn run(
     on_vblank: Option<VblankHook>,
     frames: Option<FrameSender>,
+    gpu: Option<window::GpuContext>,
     inputs: Vec<Arc<Input>>,
     with_audio: bool,
 ) -> Result<()> {
@@ -98,6 +101,13 @@ fn run(
     #[cfg(has_vu1_code)]
     if std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(vu1::PROGRAMS);
+    }
+    if let Some(gpu) = gpu
+        && std::env::var_os("ER_SW_GS").is_none()
+    {
+        let scale = std::env::var("ER_RES_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(2u32).clamp(1, 4);
+        rt.gs.attach_gpu(gpu.device, gpu.queue, scale);
+        eprintln!("[gs] hardware renderer (wgpu, {scale}x)");
     }
     rt.load_elf(&elf)?;
     rt.sif.insert_disc(runtime::disc::Disc::open(&game_dir)?);

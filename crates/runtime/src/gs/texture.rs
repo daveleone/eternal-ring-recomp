@@ -10,11 +10,44 @@ pub struct Clut {
     cbp: [u32; 2],
     /// The halves put together as 32-bit entries.
     colours: [u32; 256],
+    /// Per-16-entry content hashes for 32-bit `colours` and 16-bit `halves`.
+    colour_hashes: [u64; 16],
+    half_hashes: [u64; 32],
+}
+
+fn hash_u32_block(slice: &[u32]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &v in slice {
+        h ^= u64::from(v);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^ (h >> 33)
+}
+
+fn hash_u16_block(slice: &[u16]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &v in slice {
+        h ^= u64::from(v);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^ (h >> 33)
 }
 
 impl Default for Clut {
     fn default() -> Self {
-        Clut { halves: [0; 512], cbp: [u32::MAX; 2], colours: [0; 256] }
+        let zero32 = hash_u32_block(&[0u32; 16]);
+        let zero16 = hash_u16_block(&[0u16; 16]);
+        Clut {
+            halves: [0; 512],
+            cbp: [u32::MAX; 2],
+            colours: [0; 256],
+            colour_hashes: [zero32; 16],
+            half_hashes: [zero16; 32],
+        }
     }
 }
 
@@ -84,9 +117,70 @@ impl Clut {
                 self.halves[(csa * 16 + i) as usize & 0x1FF] = value as u16;
             }
         }
-        for (k, c) in self.colours.iter_mut().enumerate() {
-            *c = u32::from(self.halves[k]) | u32::from(self.halves[k + 256]) << 16;
+        let blocks = entries / 16;
+        for blk in 0..blocks {
+            if cpsm == psm::CT32 && !csm2 {
+                let b = ((csa + blk) & 15) as usize;
+                self.rehash_half_block(b);
+                self.rehash_half_block(b + 16);
+                self.rehash_colour_block(b);
+            } else {
+                let b = ((csa + blk) & 31) as usize;
+                self.rehash_half_block(b);
+                self.rehash_colour_block(b & 15);
+            }
         }
+    }
+
+    fn rehash_half_block(&mut self, block: usize) {
+        let start = block * 16;
+        self.half_hashes[block] = hash_u16_block(&self.halves[start..start + 16]);
+    }
+
+    fn rehash_colour_block(&mut self, block: usize) {
+        let start = block * 16;
+        for i in 0..16 {
+            let k = start + i;
+            self.colours[k] = u32::from(self.halves[k]) | u32::from(self.halves[k + 256]) << 16;
+        }
+        self.colour_hashes[block] = hash_u32_block(&self.colours[start..start + 16]);
+    }
+
+    /// Content hash of the 16 (`!is_8bit`) or 256 (`is_8bit`) CLUT entries at
+    /// `csa_blocks * 16`, so reloading identical palette bytes keeps texture
+    /// cache keys stable.
+    pub fn content_hash(&self, cpsm: u32, csa_blocks: u32, is_8bit: bool) -> u64 {
+        if cpsm == psm::CT32 {
+            if !is_8bit {
+                return self.colour_hashes[(csa_blocks & 15) as usize];
+            }
+            let mut h = 0x517C_C1B7_2722_0A95u64;
+            for i in 0..16 {
+                h = (h ^ self.colour_hashes[((csa_blocks + i) & 15) as usize])
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .rotate_left(17);
+            }
+            h
+        } else {
+            if !is_8bit {
+                return self.half_hashes[(csa_blocks & 31) as usize];
+            }
+            let mut h = 0x9E37_79B9_7F4A_7C15u64;
+            for i in 0..16 {
+                h = (h ^ self.half_hashes[((csa_blocks + i) & 31) as usize])
+                    .wrapping_mul(0x517C_C1B7_2722_0A95)
+                    .rotate_left(17);
+            }
+            h
+        }
+    }
+
+    pub fn colour32(&self, index: usize) -> u32 {
+        self.colours[index & 0xFF]
+    }
+
+    pub fn half16(&self, index: usize) -> u16 {
+        self.halves[index & 0x1FF]
     }
 
     #[cfg(test)]
@@ -109,7 +203,7 @@ impl Texa {
         Texa { ta0: texa as u32 & 0xFF, ta1: (texa >> 32) as u32 & 0xFF, aem: texa & (1 << 15) != 0 }
     }
 
-    fn rgb24(self, value: u32) -> u32 {
+    pub fn rgb24(self, value: u32) -> u32 {
         let rgb = value & 0xFF_FFFF;
         let alpha = if self.aem && rgb == 0 { 0 } else { self.ta0 };
         rgb | alpha << 24

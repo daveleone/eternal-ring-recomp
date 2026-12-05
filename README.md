@@ -6,13 +6,14 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > of the instructions in the game's functions, and the result compiles and runs
 > natively. Startup gets through the IOP and CD/DVD setup, reads `ERDATA.BIN`,
 > initialises VU0/VU1 and the graphics library, finds the memory card (`saves/mc0/`),
-> and plays the `.PSS` cutscenes with `ffmpeg`. A `wgpu` window shows the GS
-> output, drawn in software across multiple threads with compiled VU1 programs
-> and progressive output (interlace half-offset disabled), running at a steady
-> 30 fps in heavy 3D scenes and 60 fps on menus. Keyboard and gamepad input work,
-> and music, sound effects, voice streaming, and hardware reverb are synthesised
-> by an emulated IOP + SPU2 through `cpal`. Next: Step 5 PC features (widescreen,
-> modern controls, 60 fps, hardware renderer). See [docs/progress.md](docs/progress.md).
+> and plays the `.PSS` cutscenes with `ffmpeg`. A `wgpu` hardware GS renderer
+> draws at integer-scaled resolution (`ER_RES_SCALE=1..=4`, default `2`, with
+> `ER_SW_GS=1` software fallback) and progressive output (interlace half-offset
+> disabled), running at ~60 fps in 3D scenes and menus with compiled VU1
+> programs. Keyboard and gamepad input work, and music, sound effects, voice
+> streaming, and hardware reverb are synthesised by an emulated IOP + SPU2
+> through `cpal`. Next: Step 5 PC features (widescreen, modern controls). See
+> [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
@@ -40,7 +41,7 @@ cargo xtask recomp
 cargo xtask run
 ```
 
-`cargo xtask run --headless` runs without a window, logging only. Set `ER_SKIP_FMV=1` to skip `.PSS` cutscenes.
+`cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
 
 ## Controls
 

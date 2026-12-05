@@ -4,8 +4,9 @@
 
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
-use runtime::gs::{Frame, Gs};
+use runtime::gs::{DisplayTexture, Frame, Gs};
 use runtime::sif::pad::{Input, State, button};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
@@ -19,9 +20,21 @@ const TITLE: &str = "Eternal Ring";
 /// What a TV showed: the picture stretched to 4:3 whatever its size.
 const DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 
+/// Shared `wgpu` handles created with the window so the GS can render on the
+/// same GPU device and present without CPU readbacks.
+pub struct GpuContext {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+enum Presented {
+    Cpu(Frame, f32),
+    Gpu(DisplayTexture, f32),
+}
+
 #[derive(Default)]
 struct Screen {
-    frame: Mutex<Option<(Frame, f32)>>,
+    frame: Mutex<Option<Presented>>,
     memory_view: AtomicBool,
     /// Set when an external source (such as FMV playback) replaces the display,
     /// forcing the next vblank to refresh even if GS memory has not changed.
@@ -37,7 +50,7 @@ pub struct FrameSender {
 
 impl FrameSender {
     pub fn present(&self, frame: Frame) {
-        *self.screen.frame.lock().unwrap() = Some((frame, DISPLAY_ASPECT));
+        *self.screen.frame.lock().unwrap() = Some(Presented::Cpu(frame, DISPLAY_ASPECT));
         self.screen.dirty.store(true, Ordering::Relaxed);
         let _ = self.proxy.send_event(Wake::Frame);
     }
@@ -48,24 +61,17 @@ enum Wake {
     Exited(Result<(), String>),
 }
 
+type GameStart = Box<dyn FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static>;
+
 pub fn run(
     keyboard: Arc<Input>,
-    game: impl FnOnce(VblankHook, FrameSender) -> Result<()> + Send + 'static,
+    game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
-    let hook = vblank_hook(screen.clone(), proxy.clone());
-    let sender = FrameSender { screen: screen.clone(), proxy: proxy.clone() };
-    std::thread::Builder::new()
-        .name("game".into())
-        .spawn(move || {
-            let result = game(Box::new(hook), sender).map_err(|e| format!("{e:#}"));
-            let _ = proxy.send_event(Wake::Exited(result));
-        })
-        .context("starting the game thread")?;
-
-    let mut app = App { screen, keyboard, held: 0, window: None, gpu: None, outcome: Ok(()) };
+    let mut app =
+        App { screen, proxy, game: Some(Box::new(game)), keyboard, held: 0, window: None, gpu: None, outcome: Ok(()) };
     event_loop.run_app(&mut app)?;
     app.outcome
 }
@@ -76,11 +82,13 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
         let memory_view = screen.memory_view.load(Ordering::Relaxed);
         let forced = screen.dirty.swap(false, Ordering::Relaxed);
         let picture = if memory_view {
-            Some((gs.memory_view(), 1.0))
+            Some(Presented::Cpu(gs.memory_view(), 1.0))
+        } else if gs.has_gpu() {
+            gs.display_texture().map(|tex| Presented::Gpu(tex, DISPLAY_ASPECT))
         } else {
             // Coming back from the memory view or a cutscene, the picture is needed even unchanged.
             let frame = if was_memory_view || forced { gs.display() } else { gs.display_if_changed() };
-            frame.map(|f| (f, DISPLAY_ASPECT))
+            frame.map(|f| Presented::Cpu(f, DISPLAY_ASPECT))
         };
         was_memory_view = memory_view;
         if let Some(picture) = picture {
@@ -92,6 +100,8 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
 
 struct App {
     screen: Arc<Screen>,
+    proxy: EventLoopProxy<Wake>,
+    game: Option<GameStart>,
     keyboard: Arc<Input>,
     held: u16,
     window: Option<Arc<Window>>,
@@ -111,6 +121,20 @@ impl ApplicationHandler<Wake> for App {
         });
         match started {
             Ok((window, gpu)) => {
+                if let Some(game) = self.game.take() {
+                    let hook = vblank_hook(self.screen.clone(), self.proxy.clone());
+                    let sender = FrameSender { screen: self.screen.clone(), proxy: self.proxy.clone() };
+                    let ctx = GpuContext { device: gpu.device.clone(), queue: gpu.queue.clone() };
+                    let proxy = self.proxy.clone();
+                    if let Err(e) = std::thread::Builder::new().name("game".into()).spawn(move || {
+                        let result = game(Box::new(hook), sender, ctx).map_err(|e| format!("{e:#}"));
+                        let _ = proxy.send_event(Wake::Exited(result));
+                    }) {
+                        self.outcome = Err(anyhow!(e).context("starting the game thread"));
+                        event_loop.exit();
+                        return;
+                    }
+                }
                 self.window = Some(window);
                 self.gpu = Some(gpu);
                 eprintln!(
@@ -162,8 +186,11 @@ impl ApplicationHandler<Wake> for App {
                 self.keyboard.set(State::default());
             }
             WindowEvent::RedrawRequested => {
-                if let Some((frame, aspect)) = self.screen.frame.lock().unwrap().take() {
-                    gpu.upload(&frame, aspect);
+                if let Some(presented) = self.screen.frame.lock().unwrap().take() {
+                    match presented {
+                        Presented::Cpu(frame, aspect) => gpu.upload(&frame, aspect),
+                        Presented::Gpu(tex, aspect) => gpu.set_gpu_texture(tex, aspect),
+                    }
                 }
                 if let Err(e) = gpu.draw() {
                     self.outcome = Err(e);
@@ -199,6 +226,7 @@ fn key_button(code: KeyCode) -> Option<u16> {
 const SHADER: &str = r"
 @group(0) @binding(0) var picture: texture_2d<f32>;
 @group(0) @binding(1) var picture_sampler: sampler;
+@group(0) @binding(2) var<uniform> uv_rect: vec4<f32>;
 
 struct Varyings {
     @builtin(position) position: vec4f,
@@ -211,7 +239,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> Varyings {
     let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
     var out: Varyings;
     out.position = vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
-    out.uv = uv;
+    out.uv = mix(uv_rect.xy, uv_rect.zw, uv);
     return out;
 }
 
@@ -228,14 +256,21 @@ struct Gpu {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
-    picture: Option<Picture>,
+    uv_buf: wgpu::Buffer,
+    cpu_picture: Option<CpuPicture>,
+    gpu_bgs: HashMap<u64, wgpu::BindGroup>,
+    active: Option<ActivePicture>,
     upload_buf: Vec<u8>,
 }
 
-struct Picture {
+struct CpuPicture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
-    aspect: f32,
+}
+
+enum ActivePicture {
+    Cpu { aspect: f32 },
+    Gpu { id: u64, _texture: wgpu::Texture, aspect: f32 },
 }
 
 impl Gpu {
@@ -286,7 +321,26 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Ok(Gpu { surface, device, queue, config, pipeline, sampler, picture: None, upload_buf: Vec::new() })
+        let uv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("picture_uv"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        write_uv(&queue, &uv_buf, [0.0, 0.0, 1.0, 1.0]);
+        Ok(Gpu {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            sampler,
+            uv_buf,
+            cpu_picture: None,
+            gpu_bgs: HashMap::new(),
+            active: None,
+            upload_buf: Vec::new(),
+        })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -302,7 +356,7 @@ impl Gpu {
         if frame.width == 0 || frame.height == 0 {
             return;
         }
-        if self.picture.as_ref().is_none_or(|p| p.texture.size() != size) {
+        if self.cpu_picture.as_ref().is_none_or(|p| p.texture.size() != size) {
             let format = if self.config.format.is_srgb() {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
@@ -319,18 +373,10 @@ impl Gpu {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("picture"),
-                layout: &self.pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            self.picture = Some(Picture { texture, bind_group, aspect });
+            let bind_group = self.make_bind_group(&view);
+            self.cpu_picture = Some(CpuPicture { texture, bind_group });
         }
-        let picture = self.picture.as_mut().expect("created above");
-        picture.aspect = aspect;
+        let picture = self.cpu_picture.as_ref().expect("created above");
         self.upload_buf.clear();
         self.upload_buf.reserve(frame.pixels.len() * 4);
         for &p in &frame.pixels {
@@ -342,6 +388,33 @@ impl Gpu {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * frame.width), rows_per_image: None },
             size,
         );
+        write_uv(&self.queue, &self.uv_buf, [0.0, 0.0, 1.0, 1.0]);
+        self.active = Some(ActivePicture::Cpu { aspect });
+    }
+
+    fn set_gpu_texture(&mut self, tex: DisplayTexture, aspect: f32) {
+        if self.gpu_bgs.len() > 16 {
+            self.gpu_bgs.clear();
+        }
+        let id = tex.id;
+        if !self.gpu_bgs.contains_key(&id) {
+            let bg = self.make_bind_group(&tex.view);
+            self.gpu_bgs.insert(id, bg);
+        }
+        write_uv(&self.queue, &self.uv_buf, tex.uv);
+        self.active = Some(ActivePicture::Gpu { id, _texture: tex.texture, aspect });
+    }
+
+    fn make_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("picture"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.uv_buf.as_entire_binding() },
+            ],
+        })
     }
 
     fn draw(&mut self) -> Result<()> {
@@ -370,11 +443,16 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            if let Some(picture) = &self.picture {
-                let (x, y, w, h) = letterbox(self.config.width as f32, self.config.height as f32, picture.aspect);
+            let draw_pair = match &self.active {
+                Some(ActivePicture::Cpu { aspect }) => self.cpu_picture.as_ref().map(|p| (&p.bind_group, *aspect)),
+                Some(ActivePicture::Gpu { id, aspect, .. }) => self.gpu_bgs.get(id).map(|bg| (bg, *aspect)),
+                None => None,
+            };
+            if let Some((bind_group, aspect)) = draw_pair {
+                let (x, y, w, h) = letterbox(self.config.width as f32, self.config.height as f32, aspect);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &picture.bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -382,6 +460,14 @@ impl Gpu {
         self.queue.present(output);
         Ok(())
     }
+}
+
+fn write_uv(queue: &wgpu::Queue, buf: &wgpu::Buffer, uv: [f32; 4]) {
+    let mut bytes = [0u8; 16];
+    for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(uv) {
+        *dst = v.to_le_bytes();
+    }
+    queue.write_buffer(buf, 0, &bytes);
 }
 
 fn letterbox(width: f32, height: f32, aspect: f32) -> (f32, f32, f32, f32) {

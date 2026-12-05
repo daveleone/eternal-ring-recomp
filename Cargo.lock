@@ -1852,7 +1852,9 @@ dependencies = [
  "anyhow",
  "corosensei",
  "formats",
+ "pollster",
  "r5900",
+ "wgpu",
 ]
 
 [[package]]

@@ -313,7 +313,18 @@
 - [x] Progressive output without interlace shake: `sceGsSetHalfOffset`
   (0x001CFAD8) is hooked (`gs_set_half_offset`) so both fields use the
   unshifted integer `XYOFFSET` instead of adding `+8` subpixels on odd fields
+- [x] Hardware `wgpu` GS renderer and native 60 fps (`crates/runtime/src/gs/gpu.rs`):
+  per-framebuffer `Rgba8Unorm` render targets with integer resolution scaling
+  (`ER_RES_SCALE=1..=4`, default `2`) and `Depth32Float` reverse-Z depth buffers,
+  presented zero-copy straight from the GPU texture in `crates/game/src/window.rs`
+  (`ER_SW_GS=1` falls back to the multithreaded software renderer). Implements
+  screen-space linear interpolation with fragment STQ divide, exact PS2 wrap
+  modes (`REPEAT`, `CLAMP`, `REGION_CLAMP`, `REGION_REPEAT`), 4-bit PS2 bilinear
+  filtering, `TFX`/`TCC`, fog, `ATST`/`AREF`/`AFAIL`, `FBMSK`, `FBA`, hardware
+  blend states, content-hashed CLUT texture caching, direct sub-region RT
+  sampling, zero-copy DMA/GIF Path 3 uploads, row-batched swizzle read/write,
+  and a `ST+RGBAQ+XYZF2` packed vertex fast path. Raises the heavy opening boat
+  scene from 29–30 fps at 1× to 56–60 fps at 2× internal resolution (`1280×448`)
+  while keeping menus at a locked 60 fps
 - [ ] Widescreen (16:9) aspect ratio and projection fix
 - [ ] Modern controls (WASD + mouse look, dual-stick gamepad)
-- [ ] 60 fps mode
-- [ ] Hardware `wgpu` GS renderer and higher internal resolution

@@ -72,8 +72,81 @@ impl Gif {
     }
 
     pub fn write(&mut self, path: Path, gs: &mut Gs, data: &[u128]) {
-        for &q in data {
-            self.quadword(path, gs, q);
+        let mut i = 0;
+        while i < data.len() {
+            let p = &mut self.paths[path as usize];
+            if p.loops > 0 {
+                match p.format {
+                    Some(Format::Image) => {
+                        let take = (p.loops as usize).min(data.len() - i);
+                        let mut buf = Vec::with_capacity(take * 16);
+                        for &q in &data[i..i + take] {
+                            buf.extend_from_slice(&q.to_le_bytes());
+                        }
+                        gs.image(&buf);
+                        p.loops -= take as u32;
+                        i += take;
+                        continue;
+                    }
+                    // Fast path for the standard 3D vertex packet: ST (0x2), RGBAQ (0x1), XYZF2 (0x4).
+                    Some(Format::Packed) if p.nreg == 3 && p.reg == 0 && (p.regs & 0xFFF) == 0x412 => {
+                        let loops = (p.loops as usize).min((data.len() - i) / 3);
+                        if loops > 0 {
+                            for chunk in data[i..i + loops * 3].as_chunks::<3>().0 {
+                                let q_st = chunk[0];
+                                let q_rgba = chunk[1];
+                                let q_xyzf = chunk[2];
+                                let q_bits = (q_st >> 64) as u32;
+                                gs.q = q_bits;
+                                let rgba = ((q_rgba as u32) & 0xFF)
+                                    | (((q_rgba >> 32) as u32) & 0xFF) << 8
+                                    | (((q_rgba >> 64) as u32) & 0xFF) << 16
+                                    | (((q_rgba >> 96) as u32) & 0xFF) << 24;
+                                let w0 = q_xyzf as u32;
+                                let w1 = (q_xyzf >> 32) as u32;
+                                let w2 = (q_xyzf >> 64) as u32;
+                                let w3 = (q_xyzf >> 96) as u32;
+                                let no_kick = w3 & (1 << 15) != 0;
+                                let xyzf = u64::from(w0 & 0xFFFF)
+                                    | u64::from(w1 & 0xFFFF) << 16
+                                    | u64::from((w2 >> 4) & 0xFF_FFFF) << 32
+                                    | u64::from((w3 >> 4) & 0xFF) << 56;
+                                gs.write_st_rgbaq_xyzf(
+                                    q_st as u64,
+                                    u64::from(rgba) | u64::from(q_bits) << 32,
+                                    no_kick,
+                                    xyzf,
+                                );
+                            }
+                            p.loops -= loops as u32;
+                            i += loops * 3;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.quadword(path, gs, data[i]);
+            i += 1;
+        }
+    }
+
+    /// Feeds 16-byte-aligned quadwords directly from a byte slice, passing
+    /// `Format::Image` payloads straight to the GS without copying.
+    pub fn write_bytes(&mut self, path: Path, gs: &mut Gs, data: &[u8]) {
+        let quads = data.as_chunks::<16>().0;
+        let mut i = 0;
+        while i < quads.len() {
+            let p = &mut self.paths[path as usize];
+            if p.format == Some(Format::Image) && p.loops > 0 {
+                let take = (p.loops as usize).min(quads.len() - i);
+                gs.image(&data[i * 16..(i + take) * 16]);
+                p.loops -= take as u32;
+                i += take;
+                continue;
+            }
+            self.quadword(path, gs, u128::from_le_bytes(quads[i]));
+            i += 1;
         }
     }
 
