@@ -4,11 +4,9 @@
 //! SPU2 RAM between `ESA` and `EEA`, bracketed by a 39-tap symmetric FIR
 //! downsampler/upsampler to convert between 48 kHz and 24 kHz.
 
-/// Half of the symmetric 39-tap PSX/SPU2 FIR filter used for 48 kHz <-> 24 kHz
-/// resampling (indices 0..20, mirrored around tap 19 = 16384; sum = 32768).
-const FIR_HALF: [i32; 20] = [-1, 0, 2, 0, -10, 0, 35, 0, -103, 0, 266, 0, -616, 0, 1332, 0, -2960, 0, 10246, 16384];
-
-const FIR_TAPS: usize = 39;
+/// Power-of-two ring buffer holding the 39-tap symmetric PSX/SPU2 FIR history.
+const FIR_BUF: usize = 64;
+const FIR_MASK: usize = FIR_BUF - 1;
 
 /// Per-core SPU2 reverb registers and state.
 #[derive(Debug, Clone)]
@@ -25,8 +23,8 @@ pub struct Reverb {
     pos: u32,
     /// Toggles every 48 kHz sample so reverb runs at 24 kHz.
     odd_tick: bool,
-    in_buf: [[i16; FIR_TAPS]; 2],
-    out_buf: [[i16; FIR_TAPS]; 2],
+    in_buf: [[i16; FIR_BUF]; 2],
+    out_buf: [[i16; FIR_BUF]; 2],
     fir_idx: usize,
 }
 
@@ -39,8 +37,8 @@ impl Default for Reverb {
             coefs: [0; 10],
             pos: 0,
             odd_tick: false,
-            in_buf: [[0; FIR_TAPS]; 2],
-            out_buf: [[0; FIR_TAPS]; 2],
+            in_buf: [[0; FIR_BUF]; 2],
+            out_buf: [[0; FIR_BUF]; 2],
             fir_idx: 0,
         }
     }
@@ -161,7 +159,7 @@ impl Reverb {
         let up_l = clamp_i16(fir(&self.out_buf[0], self.fir_idx) >> 14);
         let up_r = clamp_i16(fir(&self.out_buf[1], self.fir_idx) >> 14);
 
-        self.fir_idx = (self.fir_idx + 1) % FIR_TAPS;
+        self.fir_idx = (self.fir_idx + 1) & FIR_MASK;
         self.odd_tick = !self.odd_tick;
         [i32::from(up_l), i32::from(up_r)]
     }
@@ -173,13 +171,13 @@ impl Reverb {
             return [0, 0];
         }
         let size = end - start + 1;
-        let pos = self.pos % size;
+        let pos = if self.pos < size { self.pos } else { self.pos % size };
 
-        let addr = |offset: u32| -> usize {
-            (start + ((u64::from(pos) + u64::from(offset)) % u64::from(size)) as u32) as usize
-        };
+        let wrap = |v: u32| -> u32 { if v < size { v } else { v % size } };
+        let addr = |offset: u32| -> usize { (start + wrap(pos + wrap(offset))) as usize };
         let sub_off = |a: u32, b: u32| -> u32 {
-            ((u64::from(a % size) + u64::from(size) - u64::from(b % size)) % u64::from(size)) as u32
+            let (a, b) = (wrap(a), wrap(b));
+            if a >= b { a - b } else { a + size - b }
         };
         let read = |ram: &[u16], offset: u32| -> i32 { i32::from(ram[addr(offset)] as i16) };
         let write = |ram: &mut [u16], offset: u32, val: i32| {
@@ -254,21 +252,25 @@ impl Reverb {
     }
 }
 
-fn fir(buf: &[i16; FIR_TAPS], newest: usize) -> i32 {
-    let mut acc = 0i32;
-    for (k, &coeff) in FIR_HALF.iter().enumerate() {
-        if coeff == 0 {
-            continue;
-        }
-        let i0 = (newest + 1 + k) % FIR_TAPS;
-        if k == FIR_HALF.len() - 1 {
-            acc += i32::from(buf[i0]) * coeff;
-        } else {
-            let i1 = (newest + FIR_TAPS - k) % FIR_TAPS;
-            acc += (i32::from(buf[i0]) + i32::from(buf[i1])) * coeff;
-        }
-    }
-    acc
+/// Symmetric 39-tap PSX/SPU2 FIR filter (only the 11 non-zero half-taps; sum = 32768).
+#[inline(always)]
+fn fir(buf: &[i16; FIR_BUF], newest: usize) -> i32 {
+    let pair = |dist: usize, coeff: i32| -> i32 {
+        let a = buf[newest.wrapping_sub(19 - dist) & FIR_MASK];
+        let b = buf[newest.wrapping_sub(19 + dist) & FIR_MASK];
+        (i32::from(a) + i32::from(b)) * coeff
+    };
+    i32::from(buf[newest.wrapping_sub(19) & FIR_MASK]) * 16384
+        + pair(1, 10246)
+        + pair(3, -2960)
+        + pair(5, 1332)
+        + pair(7, -616)
+        + pair(9, 266)
+        + pair(11, -103)
+        + pair(13, 35)
+        + pair(15, -10)
+        + pair(17, 2)
+        + pair(19, -1)
 }
 
 fn mul(a: i32, b: i32) -> i32 {

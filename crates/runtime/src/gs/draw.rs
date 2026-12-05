@@ -20,6 +20,7 @@ pub struct Vertex {
     pub fog: u8,
 }
 
+#[derive(Clone, Copy)]
 struct Buffer {
     at: Swizzle,
     bits: u32,
@@ -75,6 +76,7 @@ struct Attributes {
     fog: f32,
 }
 
+#[derive(Clone)]
 pub struct Draw {
     frame: Buffer,
     fbmsk: u32,
@@ -236,6 +238,29 @@ impl Draw {
         let inverse = 1.0 / area.abs() as f64;
         // Each edge function changes by a fixed step from one pixel to the next.
         let step = edges.map(|(a, b)| (a.1 - b.1) * 16);
+        let dw = step.map(|s| s as f64 * inverse);
+        let interp_rgba = self.gouraud && (v[0].rgba != v[1].rgba || v[1].rgba != v[2].rgba);
+        let interp_fog = self.fog.is_some() && (v[0].fog != v[1].fog || v[1].fog != v[2].fog);
+        let flat_rgba = if self.gouraud { v[0].rgba } else { v[2].rgba };
+        let flat_fog = u32::from(v[0].fog);
+        let textured = self.texture.is_some();
+
+        let dz = mix(&attributes, &dw, |a| a.z);
+        let dr = if interp_rgba { mix(&attributes, &dw, |a| f64::from(a.rgba[0])) as f32 } else { 0.0 };
+        let dg = if interp_rgba { mix(&attributes, &dw, |a| f64::from(a.rgba[1])) as f32 } else { 0.0 };
+        let db = if interp_rgba { mix(&attributes, &dw, |a| f64::from(a.rgba[2])) as f32 } else { 0.0 };
+        let da = if interp_rgba { mix(&attributes, &dw, |a| f64::from(a.rgba[3])) as f32 } else { 0.0 };
+        let (ds, dt, dq) = if textured {
+            (
+                mix(&attributes, &dw, |a| f64::from(a.tex[0])) as f32,
+                mix(&attributes, &dw, |a| f64::from(a.tex[1])) as f32,
+                mix(&attributes, &dw, |a| f64::from(a.tex[2])) as f32,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let dfog = if interp_fog { mix(&attributes, &dw, |a| f64::from(a.fog)) as f32 } else { 0.0 };
+
         for py in y0..=y1 {
             let mut e = edges.map(|(a, b)| edge(a, b, x0 * 16, py * 16));
             // The pixels of the row where every edge function reaches its bias.
@@ -255,10 +280,55 @@ impl Draw {
             for (i, e) in e.iter_mut().enumerate() {
                 *e += step[i] * (first - x0);
             }
+            let w0 = e.map(|e| e as f64 * inverse);
+            let mut z = mix(&attributes, &w0, |a| a.z);
+            let mut r = if interp_rgba { mix(&attributes, &w0, |a| f64::from(a.rgba[0])) as f32 } else { 0.0 };
+            let mut g = if interp_rgba { mix(&attributes, &w0, |a| f64::from(a.rgba[1])) as f32 } else { 0.0 };
+            let mut b = if interp_rgba { mix(&attributes, &w0, |a| f64::from(a.rgba[2])) as f32 } else { 0.0 };
+            let mut a_ch = if interp_rgba { mix(&attributes, &w0, |a| f64::from(a.rgba[3])) as f32 } else { 0.0 };
+            let (mut s, mut t, mut q) = if textured {
+                (
+                    mix(&attributes, &w0, |a| f64::from(a.tex[0])) as f32,
+                    mix(&attributes, &w0, |a| f64::from(a.tex[1])) as f32,
+                    mix(&attributes, &w0, |a| f64::from(a.tex[2])) as f32,
+                )
+            } else {
+                (0.0, 0.0, 1.0)
+            };
+            let mut fog_val = if interp_fog { mix(&attributes, &w0, |a| f64::from(a.fog)) as f32 } else { 0.0 };
+
+            let py_i32 = py as i32;
             for px in first..=last {
-                self.fill(to, px as i32, py as i32, &attributes, &e.map(|e| e as f64 * inverse), v[2].rgba);
-                for (i, e) in e.iter_mut().enumerate() {
-                    *e += step[i];
+                let px_i32 = px as i32;
+                let z_u32 = (z + 0.5).max(0.0) as u32;
+                if let Some(z_clamped) = self.early_z(to.mem, px_i32 as u32, py_i32 as u32, z_u32) {
+                    let rgba = if interp_rgba {
+                        ((r + 0.5).clamp(0.0, 255.0) as u32)
+                            | (((g + 0.5).clamp(0.0, 255.0) as u32) << 8)
+                            | (((b + 0.5).clamp(0.0, 255.0) as u32) << 16)
+                            | (((a_ch + 0.5).clamp(0.0, 255.0) as u32) << 24)
+                    } else {
+                        flat_rgba
+                    };
+                    let (u, v_coord) = if textured { (s / q, t / q) } else { (0.0, 0.0) };
+                    let fog = if interp_fog { (fog_val + 0.5).clamp(0.0, 255.0) as u32 } else { flat_fog };
+                    let colour = self.shade(to, rgba, u, v_coord, fog);
+                    self.write_pixel(to.mem, px_i32 as u32, py_i32 as u32, z_clamped, colour);
+                }
+                z += dz;
+                if interp_rgba {
+                    r += dr;
+                    g += dg;
+                    b += db;
+                    a_ch += da;
+                }
+                if textured {
+                    s += ds;
+                    t += dt;
+                    q += dq;
+                }
+                if interp_fog {
+                    fog_val += dfog;
                 }
             }
         }
@@ -284,9 +354,11 @@ impl Draw {
         for py in first..=last {
             let v = v0 + (py * 16 - y0) as f32 * dv;
             for px in ((x0 + 15) >> 4).max(self.scissor[0])..=((x1 + 15) >> 4).min(self.scissor[1] + 1) - 1 {
-                let u = u0 + (px * 16 - x0) as f32 * du;
-                let colour = self.shade(to, b.rgba, u, v, fog);
-                self.pixel(to.mem, px, py, b.z, colour);
+                if let Some(z_clamped) = self.early_z(to.mem, px as u32, py as u32, b.z) {
+                    let u = u0 + (px * 16 - x0) as f32 * du;
+                    let colour = self.shade(to, b.rgba, u, v, fog);
+                    self.write_pixel(to.mem, px as u32, py as u32, z_clamped, colour);
+                }
             }
         }
     }
@@ -297,8 +369,12 @@ impl Draw {
 
     #[inline(always)]
     fn fill(&self, to: Target, x: i32, y: i32, a: &[Attributes], weights: &[f64], flat: u32) {
+        let z_u32 = (mix(a, weights, |a| a.z) + 0.5).max(0.0) as u32;
+        let Some(z_clamped) = self.early_z(to.mem, x as u32, y as u32, z_u32) else { return };
         let rgba = if self.gouraud {
-            (0..4).fold(0, |acc, i| acc | (mix(a, weights, |a| f64::from(a.rgba[i])) as u32).min(255) << (8 * i))
+            (0..4).fold(0, |acc, i| {
+                acc | ((mix(a, weights, |a| f64::from(a.rgba[i])) + 0.5).clamp(0.0, 255.0) as u32) << (8 * i)
+            })
         } else {
             flat
         };
@@ -308,9 +384,28 @@ impl Draw {
             let (s, t) = (mix(a, weights, |a| f64::from(a.tex[0])), mix(a, weights, |a| f64::from(a.tex[1])));
             (u, v) = ((s / w) as f32, (t / w) as f32);
         }
-        let fog = if self.fog.is_some() { mix(a, weights, |a| f64::from(a.fog)) as u32 } else { 0 };
+        let fog =
+            if self.fog.is_some() { (mix(a, weights, |a| f64::from(a.fog)) + 0.5).clamp(0.0, 255.0) as u32 } else { 0 };
         let colour = self.shade(to, rgba, u, v, fog);
-        self.pixel(to.mem, x, y, mix(a, weights, |a| a.z) as u32, colour);
+        self.write_pixel(to.mem, x as u32, y as u32, z_clamped, colour);
+    }
+
+    /// Tests depth before shading; returns the clamped Z value if the pixel passes.
+    #[inline(always)]
+    fn early_z(&self, mem: &LocalMemory, x: u32, y: u32, z: u32) -> Option<u32> {
+        let Some(d) = &self.depth else { return Some(z) };
+        let z = z.min(match d.bits {
+            32 => u32::MAX,
+            24 => 0xFF_FFFF,
+            _ => 0xFFFF,
+        });
+        let pass = match self.ztest {
+            0 => false,
+            1 => true,
+            2 => z >= d.at.read(mem, x, y),
+            _ => z > d.at.read(mem, x, y),
+        };
+        pass.then_some(z)
     }
 
     #[inline(always)]
@@ -327,8 +422,7 @@ impl Draw {
     }
 
     #[inline(always)]
-    fn pixel(&self, mem: &LocalMemory, x: i32, y: i32, z: u32, colour: u32) {
-        let (x, y) = (x as u32, y as u32);
+    fn write_pixel(&self, mem: &LocalMemory, x: u32, y: u32, z: u32, colour: u32) {
         let (mut keep, mut zwrite, mut fbwrite) = (self.fbmsk, self.zwrite, true);
         if let Some((test, reference, fail)) = self.alpha_test {
             let a = colour >> 24;
@@ -358,24 +452,10 @@ impl Draw {
         if self.date.is_some_and(|datm| (old & alpha_bit != 0) != datm) {
             return;
         }
-        if let Some(d) = &self.depth {
-            let z = z.min(match d.bits {
-                32 => u32::MAX,
-                24 => 0xFF_FFFF,
-                _ => 0xFFFF,
-            });
-            let pass = match self.ztest {
-                0 => false,
-                1 => true,
-                2 => z >= d.at.read(mem, x, y),
-                _ => z > d.at.read(mem, x, y),
-            };
-            if !pass {
-                return;
-            }
-            if zwrite {
-                d.at.write(mem, x, y, z);
-            }
+        if let Some(d) = &self.depth
+            && zwrite
+        {
+            d.at.write(mem, x, y, z);
         }
         if !fbwrite {
             return;
@@ -491,6 +571,35 @@ mod tests {
         sprite(&mut gs, 0, 0xFF, (0, 0), (8, 8), 0);
         assert_eq!(pixel(&mut gs, 2, 1), 0xFF);
         assert_eq!([pixel(&mut gs, 1, 1), pixel(&mut gs, 3, 1), pixel(&mut gs, 2, 0), pixel(&mut gs, 2, 2)], [0; 4]);
+    }
+
+    #[test]
+    fn gouraud_constant_alpha_does_not_truncate_below_reference() {
+        let mut gs = gs();
+        // 8x8 PSMCT32 texture at block 128 (page 4, clear of the 64x64 frame in pages 0..2).
+        for y in 0..8 {
+            for x in 0..8 {
+                gs.mem.write(psm::CT32, 128, 1, x, y, 0xFF30_4050);
+            }
+        }
+        // TEX0_1: tbp=128, tbw=1, psm=CT32, tw=3 (8), th=3 (8), tcc=1 (RGBA), tfx=0 (modulate).
+        gs.write(reg::TEX0_1, 128 | (1 << 14) | (3 << 26) | (3 << 30) | (1 << 34));
+        // TEST_1: ATE=1, ATST=2 (<), AREF=255, AFAIL=0 (KEEP), ZTE=1, ZTST=1 (ALWAYS).
+        gs.write(reg::TEST_1, 1 | (2 << 1) | (255 << 4) | NO_DEPTH_TEST);
+        // Varying RGB with constant vertex alpha 0x80 exercises interpolated Gouraud alpha:
+        // modulated alpha is (0xFF * 0x80) >> 7 == 0xFF, so every pixel must fail `a < 255`.
+        gs.write(reg::PRIM, 3 | (1 << 3) | TME);
+        let q = 1.0f32.to_bits() as u64;
+        for (x, y, rgba) in [(1, 1, 0x8020_3040), (53, 7, 0x8040_5060), (19, 47, 0x8060_7080)] {
+            gs.write(reg::ST, 0);
+            gs.write(reg::RGBAQ, rgba | (q << 32));
+            gs.write(reg::XYZ2, xyz(x, y, 10));
+        }
+        for y in 0..64 {
+            for x in 0..64 {
+                assert_eq!(pixel(&mut gs, x, y), 0, "leaked pixel at ({x},{y})");
+            }
+        }
     }
 
     #[test]

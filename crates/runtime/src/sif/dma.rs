@@ -37,6 +37,9 @@ impl Sif {
             if command == RESET {
                 self.iop = Iop::default();
                 self.iop.insert_disc(self.cdvd.disc().clone());
+                if let Some(audio) = &self.audio {
+                    self.iop.set_audio_buffer(audio.clone());
+                }
             }
             if self.dma.logged.insert(command) {
                 eprintln!("[sif] IOP command 0x{command:08X} ({}): done", command_name(command));
@@ -86,5 +89,20 @@ mod tests {
 
         sif.dma.last_id = u32::MAX;
         assert_eq!(sif.set_dma(&mem, 0x0001_0000, 0), 1, "0 is skipped");
+    }
+
+    #[test]
+    fn iop_reset_preserves_audio_buffer() {
+        let mut mem = Memory::new();
+        let mut sif = Sif::default();
+        let buffer = std::sync::Arc::new(crate::audio::buffer::AudioBuffer::default());
+        sif.set_audio_buffer(buffer.clone());
+        mem.write32(0x0001_0000, 0x01B7_65C0);
+        mem.write32(0x0001_0004, IOP_CMD_BUFFER);
+        mem.write32(0x0001_0008, 104);
+        mem.write32(0x01B7_65C0 + HEADER_COMMAND, RESET);
+        sif.set_dma(&mem, 0x0001_0000, 1);
+        sif.iop.run(crate::iop::CLOCK_HZ / 60);
+        assert!(!buffer.is_empty(), "SPU2 output should still reach the audio buffer after IOP reset");
     }
 }

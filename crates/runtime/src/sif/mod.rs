@@ -20,7 +20,9 @@ pub mod mc;
 pub mod pad;
 pub mod rpc;
 
+use crate::audio::buffer::AudioBuffer;
 use crate::iop::Iop;
+use std::sync::Arc;
 
 /// `SifGetReg`/`SifSetReg` numbers of the hardware registers (0x1000_F200...).
 const MSCOM: u32 = 1;
@@ -63,6 +65,7 @@ pub struct Sif {
     pub mc: mc::Mc,
     pub pad: pad::Pad,
     pub iop: Iop,
+    audio: Option<Arc<AudioBuffer>>,
 }
 
 impl Default for Sif {
@@ -78,6 +81,7 @@ impl Default for Sif {
             mc: mc::Mc::default(),
             pad: pad::Pad::default(),
             iop: Iop::default(),
+            audio: None,
         }
     }
 }
@@ -86,6 +90,11 @@ impl Sif {
     pub fn insert_disc(&mut self, disc: crate::disc::Disc) {
         self.cdvd.insert(disc);
         self.iop.insert_disc(self.cdvd.disc().clone());
+    }
+
+    pub fn set_audio_buffer(&mut self, buffer: Arc<AudioBuffer>) {
+        self.iop.set_audio_buffer(buffer.clone());
+        self.audio = Some(buffer);
     }
 
     /// `SifGetReg(reg)`. Registers that do not exist read as 0.

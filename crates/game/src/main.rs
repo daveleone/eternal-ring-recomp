@@ -112,7 +112,7 @@ fn run(
         let buffer = Arc::new(AudioBuffer::default());
         let output = audio::open(buffer.clone());
         if output.is_some() {
-            rt.sif.iop.set_audio_buffer(buffer.clone());
+            rt.sif.set_audio_buffer(buffer.clone());
             (Some(buffer), output)
         } else {
             (None, None)

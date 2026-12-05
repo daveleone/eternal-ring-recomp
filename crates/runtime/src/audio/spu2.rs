@@ -372,12 +372,31 @@ impl Spu2 {
         let non = self.mask(base + NON);
         let vmix = [self.mask(base + VMIXL), self.mask(base + VMIXR)];
         let vmixe = [self.mask(base + VMIXEL), self.mask(base + VMIXER)];
+        let irq_any = (self.reg(ATTR) | self.reg(CORE + ATTR)) & IRQ_ENABLE != 0;
         let mut dry = [0; 2];
         let mut wet = [0; 2];
         let mut modulator = 0;
         for v in 0..VOICES {
             let modulated = (pmon >> v & 1 != 0).then_some(modulator);
-            let played = self.step_voice(core, v, modulated, (non >> v & 1 != 0).then_some(noise));
+            let pitch = self.reg(base + VOICE + VOICE_REGS * v as u32 + PITCH);
+            let step = pitch_step(pitch, modulated);
+            let voice = &mut self.cores[core].voices[v];
+            if !voice.adsr.on()
+                && !voice.vol[0].is_sweeping()
+                && !voice.vol[1].is_sweeping()
+                && (step == 0 || (!irq_any && self.cores[core].endx >> v & 1 != 0))
+            {
+                voice.out = 0;
+                modulator = 0;
+                continue;
+            }
+            let played = voice.step(&self.ram, step, (non >> v & 1 != 0).then_some(noise));
+            if played.ended {
+                self.cores[core].endx |= 1 << v;
+            }
+            if irq_any && let Some(at) = played.block {
+                self.check_irq(at);
+            }
             modulator = played.out;
             for channel in 0..2 {
                 if vmix[channel] >> v & 1 != 0 {
@@ -430,23 +449,6 @@ impl Spu2 {
             *sum = if attr & UNMUTE != 0 { (clamp16(*sum) * master) >> 15 } else { 0 };
         }
         out
-    }
-
-    /// One voice's sample. `modulator` is what the voice before it put out,
-    /// when this one's pitch follows it, and `noise` what it plays instead of
-    /// its own data.
-    fn step_voice(&mut self, core: usize, v: usize, modulator: Option<i32>, noise: Option<i16>) -> Step {
-        let pitch = self.reg(core as u32 * CORE + VOICE + VOICE_REGS * v as u32 + PITCH);
-        let step = pitch_step(pitch, modulator);
-        let voice = &mut self.cores[core].voices[v];
-        let played = voice.step(&self.ram, step, noise);
-        if played.ended {
-            self.cores[core].endx |= 1 << v;
-        }
-        if let Some(at) = played.block {
-            self.check_irq(at);
-        }
-        played
     }
 
     /// Keys voices on and off, as the hardware does at the start of a sample.
@@ -575,11 +577,15 @@ impl Voice {
         }
         let at = self.nax & !(BLOCK - 1);
         played.block = Some(at);
-        let mut block = [0; adpcm::BLOCK_BYTES];
-        for (bytes, i) in block.as_chunks_mut::<2>().0.iter_mut().zip(0..BLOCK) {
-            *bytes = ram[((at + i) & ADDR_MASK) as usize].to_le_bytes();
+        if self.adsr.on() {
+            let mut block = [0; adpcm::BLOCK_BYTES];
+            for (bytes, i) in block.as_chunks_mut::<2>().0.iter_mut().zip(0..BLOCK) {
+                *bytes = ram[((at + i) & ADDR_MASK) as usize].to_le_bytes();
+            }
+            (self.block, self.flags) = self.decoder.decode(&block);
+        } else {
+            self.flags = (ram[(at & ADDR_MASK) as usize] >> 8) as u8;
         }
-        (self.block, self.flags) = self.decoder.decode(&block);
         if self.flags & adpcm::LOOP_START != 0 && !self.loop_set {
             self.lsa = at;
         }
