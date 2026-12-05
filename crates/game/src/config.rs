@@ -365,14 +365,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// The file's settings, or the defaults if it is missing or unreadable,
-    /// with the environment's overrides on top.
-    pub fn load_or_default(path: &Path) -> Self {
-        let mut config = Self::read(path);
-        config.apply_env(|name| std::env::var(name).ok());
-        config
-    }
-
     fn read(path: &Path) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -498,6 +490,7 @@ impl SharedConfig {
     }
 
     /// Never saved.
+    #[cfg(test)]
     pub fn new(config: Config) -> Arc<Self> {
         Self::with(config, None, None)
     }
@@ -517,6 +510,7 @@ impl SharedConfig {
         self.read().config.clone()
     }
 
+    #[cfg(test)]
     pub fn effective_aspect(&self) -> f32 {
         self.read().effective_aspect()
     }
@@ -528,10 +522,6 @@ impl SharedConfig {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     /// Changes the settings, then saves them; a failed save is only logged.

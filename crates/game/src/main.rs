@@ -1,10 +1,11 @@
 mod audio;
-// Until the options menu reads the rest of it.
-#[allow(dead_code)]
 mod config;
 mod controls;
 mod fmv;
+mod fxaa;
 mod gamepad;
+mod menu;
+mod menu_font;
 mod window;
 
 use anyhow::{Context, Result, bail};
@@ -80,8 +81,7 @@ fn main() -> Result<()> {
     }
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
     let controls = controls::Keyboard::new(config.clone(), keyboard.clone(), mouse.clone());
-    let aspect = config.effective_aspect();
-    window::run(controls, aspect, move |hook, frames, gpu| {
+    window::run(controls, config.clone(), gamepad.clone(), move |hook, frames, gpu| {
         run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], vec![mouse, sticks], true, config)
     })
 }

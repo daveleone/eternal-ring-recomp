@@ -174,11 +174,6 @@ impl Keyboard {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn config(&self) -> &Arc<SharedConfig> {
-        &self.config
-    }
-
     pub fn describe(&mut self) -> String {
         self.refresh();
         describe(&self.controls)
@@ -257,7 +252,6 @@ impl Keyboard {
         self.set_captured(window, false);
     }
 
-    #[allow(dead_code)]
     pub fn is_captured(&self) -> bool {
         self.captured
     }
