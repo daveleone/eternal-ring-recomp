@@ -280,10 +280,10 @@ fn flush_vertices(buf: &mut [u8], verts: &mut Vec<usize>, prim_type: u8, anchor:
         return;
     }
     let chunk_size = match prim_type {
-        0 => 1, // POINT
-        1 => 2, // LINE
-        3 => 3, // TRIANGLE
-        6 => 2, // SPRITE
+        0 => 1,           // POINT
+        1 => 2,           // LINE
+        3 => 3,           // TRIANGLE
+        6 => 2,           // SPRITE
         _ => verts.len(), // LINE_STRIP (2), TRIANGLE_STRIP (4), TRIANGLE_FAN (5)
     };
     for group in verts.chunks(chunk_size) {

@@ -649,7 +649,14 @@ impl SharedConfig {
         let aspect = Arc::new(AtomicU32::new(state.effective_aspect().to_bits()));
         let fov = Arc::new(AtomicU32::new(fov_bits));
         let hud_aspect = Arc::new(AtomicU32::new(hud_mode));
-        Arc::new(SharedConfig { state: RwLock::new(state), path, generation: AtomicU64::new(0), aspect, fov, hud_aspect })
+        Arc::new(SharedConfig {
+            state: RwLock::new(state),
+            path,
+            generation: AtomicU64::new(0),
+            aspect,
+            fov,
+            hud_aspect,
+        })
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {

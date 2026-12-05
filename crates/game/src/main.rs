@@ -114,8 +114,8 @@ struct Frontend {
     level: Arc<audio::Level>,
 }
 
-/// Applies resolution scale and MSAA changes at vblank, and looks for the
-/// game's menu art, before the window's hook.
+/// Applies resolution scale, MSAA, and anisotropy changes at vblank, and looks
+/// for the game's menu art, before the window's hook.
 fn live_display(
     config: Arc<SharedConfig>,
     mut hook: Option<VblankHook>,
@@ -131,11 +131,18 @@ fn live_display(
             applied = Some(generation);
             let display = config.snapshot().display;
             if gs.has_gpu()
-                && (gs.gpu_scale(), gs.gpu_msaa()) != (display.res_scale, display.anti_aliasing.msaa_samples())
+                && (gs.gpu_scale(), gs.gpu_msaa(), gs.gpu_anisotropy())
+                    != (display.res_scale, display.anti_aliasing.msaa_samples(), display.anisotropy.level())
             {
                 gs.set_gpu_scale(display.res_scale);
                 gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
-                eprintln!("[gs] {}x, {}", gs.gpu_scale(), display.anti_aliasing.label());
+                gs.set_gpu_anisotropy(display.anisotropy.level());
+                eprintln!(
+                    "[gs] {}x, {}, AF {}",
+                    gs.gpu_scale(),
+                    display.anti_aliasing.label(),
+                    display.anisotropy.label()
+                );
             }
         }
         if let Some(hook) = &mut hook {
@@ -185,7 +192,13 @@ fn run(
         let display = config.snapshot().display;
         rt.gs.attach_gpu(gpu.device, gpu.queue, display.res_scale);
         rt.gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
-        eprintln!("[gs] hardware renderer (wgpu, {}x, {})", display.res_scale, display.anti_aliasing.label());
+        rt.gs.set_gpu_anisotropy(display.anisotropy.level());
+        eprintln!(
+            "[gs] hardware renderer (wgpu, {}x, {}, AF {})",
+            display.res_scale,
+            display.anti_aliasing.label(),
+            display.anisotropy.label()
+        );
     }
     rt.load_elf(&elf)?;
     rt.sif.insert_disc(runtime::disc::Disc::open(&game_dir)?);
