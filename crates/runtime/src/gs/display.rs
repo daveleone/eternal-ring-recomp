@@ -160,6 +160,10 @@ pub fn set_half_offset(ctx: &mut Ctx, rt: &mut Runtime) {
     rt.mem.write64(draw.wrapping_add(32), (ofy << 32) | ofx);
 }
 
+/// Allowed user FOV multiplier range (`1.0` = original game FOV; `> 1.0` = wider).
+pub const FOV_SCALE_MIN: f32 = 0.75;
+pub const FOV_SCALE_MAX: f32 = 1.35;
+
 /// Horizontal projection scale factor relative to the original 4:3 display
 /// (`0.75` at 16:9 for Hor+ widescreen, `1.0` at 4:3).
 pub fn aspect_x_scale(aspect: f32) -> f32 {
@@ -168,13 +172,15 @@ pub fn aspect_x_scale(aspect: f32) -> f32 {
 
 /// Replaces libvu0's `sceVu0ViewScreenMatrix(m, scrz, ax, ay, cx, cy, zmin, zmax, nearz, farz)`.
 ///
-/// Scales horizontal `ax` by `(4/3) / aspect_ratio` so 3D rendering expands
-/// horizontally (Hor+) with true aspect proportions on widescreen displays.
+/// Scales horizontal `ax` by `(4/3) / aspect_ratio` for Hor+ widescreen and
+/// divides both `ax` and `ay` by `fov_scale` so values above `1.0` widen the
+/// camera field of view while preserving true aspect proportions.
 pub fn view_screen_matrix(ctx: &mut Ctx, rt: &mut Runtime) {
     let dst = ctx.arg(0);
     let scrz = ctx.fpr[12];
-    let ax = ctx.fpr[13] * aspect_x_scale(rt.aspect_ratio());
-    let ay = ctx.fpr[14];
+    let inv_fov = 1.0 / rt.fov_scale();
+    let ax = ctx.fpr[13] * aspect_x_scale(rt.aspect_ratio()) * inv_fov;
+    let ay = ctx.fpr[14] * inv_fov;
     let cx = ctx.fpr[15];
     let cy = ctx.fpr[16];
     let zmin = ctx.fpr[17];
@@ -197,15 +203,28 @@ pub fn view_screen_matrix(ctx: &mut Ctx, rt: &mut Runtime) {
 const VIEW_SCREEN: u32 = 0x001F_F100;
 const VIEW_SCREEN_2: u32 = 0x001F_F140;
 
-/// Rescales the projection the game has already set up to `aspect`, so a
-/// change shows on the next frame instead of the next scene.
-pub fn apply_live_aspect(mem: &mut Memory, aspect: f32) {
+/// Rescales the projection the game has already set up to `aspect` and
+/// `new_fov` (transitioning from `prev_fov`), so changes show on the next
+/// frame instead of the next scene.
+pub fn apply_live_projection(mem: &mut Memory, aspect: f32, prev_fov: f32, new_fov: f32) {
+    let fov_changed = prev_fov != new_fov;
+    let ratio = f64::from(prev_fov) / f64::from(new_fov);
     for matrix in [VIEW_SCREEN, VIEW_SCREEN_2] {
         let m11 = f32::from_bits(mem.read32(matrix + 20));
         if m11 != 0.0 && m11.is_finite() {
-            mem.write32(matrix, (2.0 * m11 * aspect_x_scale(aspect)).to_bits());
+            let new_m11 = if fov_changed { (f64::from(m11) * ratio) as f32 } else { m11 };
+            if fov_changed {
+                mem.write32(matrix + 20, new_m11.to_bits());
+            }
+            mem.write32(matrix, (2.0 * new_m11 * aspect_x_scale(aspect)).to_bits());
         }
     }
+}
+
+/// Rescales the projection the game has already set up to `aspect`, keeping
+/// the current vertical FOV unchanged.
+pub fn apply_live_aspect(mem: &mut Memory, aspect: f32) {
+    apply_live_projection(mem, aspect, 1.0, 1.0);
 }
 
 /// Replaces the game's dynamic FOV callback (`0x001BF260`), which writes the
@@ -213,9 +232,10 @@ pub fn apply_live_aspect(mem: &mut Memory, aspect: f32) {
 pub fn set_fov(ctx: &mut Ctx, rt: &mut Runtime) {
     let arg = ctx.arg(0);
     let fov = f32::from_bits(rt.mem.read32(arg.wrapping_add(8)));
-    rt.mem.write32(VIEW_SCREEN, (fov * aspect_x_scale(rt.aspect_ratio())).to_bits());
+    let inv_fov = 1.0 / rt.fov_scale();
+    rt.mem.write32(VIEW_SCREEN, (fov * aspect_x_scale(rt.aspect_ratio()) * inv_fov).to_bits());
     rt.mem.write32(arg, 0);
-    rt.mem.write32(VIEW_SCREEN + 20, (fov * 0.5).to_bits());
+    rt.mem.write32(VIEW_SCREEN + 20, (fov * 0.5 * inv_fov).to_bits());
 }
 
 #[cfg(test)]
@@ -416,5 +436,38 @@ mod tests {
         apply_live_aspect(&mut mem, 16.0 / 9.0);
         assert_eq!(mem.read32(VIEW_SCREEN), 0);
         assert_eq!(mem.read32(VIEW_SCREEN_2), 0);
+    }
+
+    #[test]
+    fn fov_scale_applies_to_hooks_and_live_updates() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        rt.set_aspect_ratio(16.0 / 9.0);
+        rt.set_fov_scale(1.25);
+        assert_eq!(rt.fov_scale(), 1.25);
+
+        let arg = 0x0021_0000u32;
+        rt.mem.write32(arg + 8, 600.0f32.to_bits());
+        let mut ctx = Ctx::new();
+        ctx.gpr[crate::ctx::reg::A0].lo = u64::from(arg);
+        set_fov(&mut ctx, &mut rt);
+        let sx = f32::from_bits(rt.mem.read32(VIEW_SCREEN));
+        let sy = f32::from_bits(rt.mem.read32(VIEW_SCREEN + 20));
+        assert!((sx - 360.0).abs() < 1e-4, "expected 450 / 1.25 = 360, got {sx}");
+        assert!((sy - 240.0).abs() < 1e-4, "expected 300 / 1.25 = 240, got {sy}");
+
+        // Live change back to 1.0 restores the exact 16:9 baseline.
+        rt.set_fov_scale(1.0);
+        let sx = f32::from_bits(rt.mem.read32(VIEW_SCREEN));
+        let sy = f32::from_bits(rt.mem.read32(VIEW_SCREEN + 20));
+        assert!((sx - 450.0).abs() < 1e-4, "got {sx}");
+        assert!((sy - 300.0).abs() < 1e-4, "got {sy}");
+
+        // Live widening followed by an aspect change preserves both.
+        rt.set_fov_scale(1.2);
+        rt.set_aspect_ratio(4.0 / 3.0);
+        let sx = f32::from_bits(rt.mem.read32(VIEW_SCREEN));
+        let sy = f32::from_bits(rt.mem.read32(VIEW_SCREEN + 20));
+        assert!((sx - 500.0).abs() < 1e-4, "expected 600 / 1.2 = 500, got {sx}");
+        assert!((sy - 250.0).abs() < 1e-4, "expected 300 / 1.2 = 250, got {sy}");
     }
 }

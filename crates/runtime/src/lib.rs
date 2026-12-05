@@ -26,6 +26,7 @@ pub mod tty;
 pub mod video;
 pub mod vif;
 pub mod vu;
+pub mod widescreen_ui;
 
 pub use ctx::Ctx;
 
@@ -88,6 +89,7 @@ pub struct Runtime {
     pub gs: gs::Gs,
     pub tty: tty::Tty,
     pub player: player::Player,
+    pub widescreen_ui: widescreen_ui::WidescreenUi,
     pub(crate) pause_menu: Option<Arc<pause_menu::PauseMenuBridge>>,
     on_vblank: Option<RuntimeVblankHook>,
     on_fmv: Option<FmvHook>,
@@ -99,6 +101,12 @@ pub struct Runtime {
     aspect_ratio: f32,
     /// `f32` bits another thread may change; followed at every vblank.
     aspect_source: Option<Arc<AtomicU32>>,
+    /// User FOV multiplier (`1.0` = original game FOV; `> 1.0` = wider).
+    fov_scale: f32,
+    /// `f32` bits another thread may change; followed at every vblank.
+    fov_source: Option<Arc<AtomicU32>>,
+    /// [`widescreen_ui::HudAspect`] discriminant another thread may change; followed at vblank.
+    hud_aspect_source: Option<Arc<AtomicU32>>,
     started: Instant,
     last_iop_sync: Option<Duration>,
     iop_cycle_rem: u128,
@@ -133,6 +141,7 @@ impl Runtime {
             gs: gs::Gs::default(),
             tty: tty::Tty::default(),
             player: player::Player::default(),
+            widescreen_ui: widescreen_ui::WidescreenUi::default(),
             pause_menu: None,
             on_vblank: None,
             on_fmv: None,
@@ -140,6 +149,9 @@ impl Runtime {
             fibers: fibers::Fibers::default(),
             aspect_ratio: 4.0 / 3.0,
             aspect_source: None,
+            fov_scale: 1.0,
+            fov_source: None,
+            hud_aspect_source: None,
             started: Instant::now(),
             last_iop_sync: None,
             iop_cycle_rem: 0,
@@ -168,7 +180,7 @@ impl Runtime {
         let aspect = aspect.clamp(0.5, 4.0);
         if aspect != self.aspect_ratio {
             self.aspect_ratio = aspect;
-            gs::apply_live_aspect(&mut self.mem, aspect);
+            gs::apply_live_projection(&mut self.mem, aspect, self.fov_scale, self.fov_scale);
         }
     }
 
@@ -180,6 +192,38 @@ impl Runtime {
 
     pub fn aspect_ratio(&self) -> f32 {
         self.aspect_ratio
+    }
+
+    /// Sets the user FOV multiplier (`1.0` = original) and rescales active projections.
+    pub fn set_fov_scale(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let scale = scale.clamp(gs::FOV_SCALE_MIN, gs::FOV_SCALE_MAX);
+        if scale != self.fov_scale {
+            let prev = self.fov_scale;
+            self.fov_scale = scale;
+            gs::apply_live_projection(&mut self.mem, self.aspect_ratio, prev, scale);
+        }
+    }
+
+    /// Follows the FOV multiplier stored in `source` as `f32` bits from now on.
+    pub fn set_fov_source(&mut self, source: Arc<AtomicU32>) {
+        self.set_fov_scale(f32::from_bits(source.load(Ordering::Relaxed)));
+        self.fov_source = Some(source);
+    }
+
+    pub fn fov_scale(&self) -> f32 {
+        self.fov_scale
+    }
+
+    pub fn set_hud_aspect(&mut self, mode: widescreen_ui::HudAspect) {
+        self.widescreen_ui.set_mode(mode);
+    }
+
+    pub fn set_hud_aspect_source(&mut self, source: Arc<AtomicU32>) {
+        self.widescreen_ui.set_mode(widescreen_ui::HudAspect::from_u32(source.load(Ordering::Relaxed)));
+        self.hud_aspect_source = Some(source);
     }
 
     pub(crate) fn play_fmv(&mut self, name: &str) {
@@ -196,6 +240,13 @@ impl Runtime {
         if let Some(source) = &self.aspect_source {
             let aspect = f32::from_bits(source.load(Ordering::Relaxed));
             self.set_aspect_ratio(aspect);
+        }
+        if let Some(source) = &self.fov_source {
+            let fov = f32::from_bits(source.load(Ordering::Relaxed));
+            self.set_fov_scale(fov);
+        }
+        if let Some(source) = &self.hud_aspect_source {
+            self.widescreen_ui.set_mode(widescreen_ui::HudAspect::from_u32(source.load(Ordering::Relaxed)));
         }
         self.sif.pad.vblank(&mut self.mem);
         let cycles = self.iop_cycles(now);
@@ -293,5 +344,24 @@ mod tests {
         source.store(f32::NAN.to_bits(), Ordering::Relaxed);
         rt.vblank(Duration::from_millis(16));
         assert_eq!(rt.aspect_ratio(), 16.0 / 9.0, "nonsense is ignored");
+    }
+
+    #[test]
+    fn fov_source_is_followed_at_vblank() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        rt.mem.write32(0x001F_F100, 512.0f32.to_bits());
+        rt.mem.write32(0x001F_F114, 256.0f32.to_bits());
+        let source = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        rt.set_fov_source(source.clone());
+        assert_eq!(rt.fov_scale(), 1.0);
+        source.store(1.25f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(rt.fov_scale(), 1.0, "only at vblank");
+        rt.vblank(Duration::ZERO);
+        assert_eq!(rt.fov_scale(), 1.25);
+        assert!((f32::from_bits(rt.mem.read32(0x001F_F100)) - 409.6).abs() < 1e-3);
+        assert!((f32::from_bits(rt.mem.read32(0x001F_F114)) - 204.8).abs() < 1e-3);
+        source.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        rt.vblank(Duration::from_millis(16));
+        assert_eq!(rt.fov_scale(), 1.25, "nonsense is ignored");
     }
 }

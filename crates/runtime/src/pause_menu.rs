@@ -43,7 +43,7 @@ const CURSOR_STRUCT_ADDR: u32 = 0x01AD_E948;
 const CURSOR_TARGET_X_OFF: u32 = 8;
 const CURSOR_ANIM_OFF: u32 = 28;
 const GP_CURSOR_X_OFFSET: i32 = -18028;
-const OFFSCREEN_X: u32 = (-64i32) as u32;
+const OFFSCREEN_X: u32 = (-1024i32) as u32;
 
 /// Shared bridge between the EE thread's pause-menu hook and the window thread.
 #[derive(Debug, Default)]

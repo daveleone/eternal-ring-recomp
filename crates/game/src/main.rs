@@ -170,6 +170,8 @@ fn run(
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.set_aspect_source(config.aspect_source());
+    rt.set_fov_source(config.fov_source());
+    rt.set_hud_aspect_source(config.hud_aspect_source());
     if let Some(pause_menu) = pause_menu {
         rt.set_pause_menu(pause_menu);
     }
