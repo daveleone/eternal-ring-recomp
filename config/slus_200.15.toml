@@ -98,6 +98,21 @@ runtime = "gs_view_screen_matrix"
 address = 0x001BF260
 runtime = "gs_set_fov"
 
+# EE frustum cullers for map chunks, static props, and dynamic objects/enemies:
+# widen the 4:3 screen-space boxes, near-bypass radii, and behind-camera bounds
+# for Hor+ widescreen and wider FOV so edge geometry does not pop out.
+[[hook]]
+address = 0x0010FF30
+runtime = "frustum_cull_map"
+
+[[hook]]
+address = 0x00110198
+runtime = "frustum_cull_prop"
+
+[[hook]]
+address = 0x00110418
+runtime = "frustum_cull_object"
+
 # The player's update: reads the pad, walks, turns the camera. Modern controls
 # (mouse and stick look, WASD) steer it first; the game's own code then runs.
 [[hook]]

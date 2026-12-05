@@ -11,6 +11,7 @@ pub mod dmac;
 pub mod ffi;
 mod fibers;
 pub mod fmv;
+pub mod frustum;
 pub mod gif;
 pub mod gs;
 pub mod hooks;
