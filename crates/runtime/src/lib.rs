@@ -18,6 +18,7 @@ pub mod intc;
 pub mod iop;
 pub mod kernel;
 pub mod mem;
+pub mod pause_menu;
 pub mod player;
 mod registers;
 pub mod sif;
@@ -86,6 +87,7 @@ pub struct Runtime {
     pub gs: gs::Gs,
     pub tty: tty::Tty,
     pub player: player::Player,
+    pub(crate) pause_menu: Option<Arc<pause_menu::PauseMenuBridge>>,
     on_vblank: Option<VblankHook>,
     on_fmv: Option<FmvHook>,
     /// Queued by hooks; run when the hook returns.
@@ -130,6 +132,7 @@ impl Runtime {
             gs: gs::Gs::default(),
             tty: tty::Tty::default(),
             player: player::Player::default(),
+            pause_menu: None,
             on_vblank: None,
             on_fmv: None,
             callbacks: VecDeque::new(),
@@ -148,6 +151,11 @@ impl Runtime {
 
     pub fn on_fmv(&mut self, hook: impl FnMut(&str) + 'static) {
         self.on_fmv = Some(Box::new(hook));
+    }
+
+    pub fn set_pause_menu(&mut self, bridge: Arc<pause_menu::PauseMenuBridge>) {
+        self.sif.pad.set_muted(bridge.open_flag());
+        self.pause_menu = Some(bridge);
     }
 
     /// Also rescales the projection the game has already set up.

@@ -148,7 +148,10 @@ fn furthest(a: f32, b: f32) -> f32 {
 pub fn update(_: &mut Ctx, rt: &mut Runtime) {
     let now = Instant::now();
     let since = rt.player.last_update.replace(now).map(|last| now - last);
-    rt.player.take(since).apply(&mut rt.mem);
+    let steer = rt.player.take(since);
+    if !rt.pause_menu.as_ref().is_some_and(|p| p.is_menu_open()) {
+        steer.apply(&mut rt.mem);
+    }
 }
 
 /// What one update gets: look in radians, walking within -1..=1.

@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use config::SharedConfig;
 use runtime::audio::buffer::AudioBuffer;
 use runtime::gs::Gs;
+use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
 use runtime::sif::pad::Input;
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
@@ -78,13 +79,23 @@ fn main() -> Result<()> {
     let config = SharedConfig::load(config::default_path());
     let (gamepad, sticks) = gamepad::spawn(config.clone());
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, None, None, vec![gamepad], vec![sticks], false, config);
+        return run(None, vec![gamepad], vec![sticks], false, config);
     }
+    let pause_menu = PauseMenuBridge::new();
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
     let controls = controls::Keyboard::new(config.clone(), keyboard.clone(), mouse.clone());
-    window::run(controls, config.clone(), gamepad.clone(), move |hook, frames, gpu| {
-        run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], vec![mouse, sticks], true, config)
+    let rt_pause_menu = pause_menu.clone();
+    window::run(controls, config.clone(), gamepad.clone(), pause_menu, move |on_vblank, frames, gpu| {
+        let frontend = Frontend { on_vblank, frames, gpu, pause_menu: rt_pause_menu };
+        run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], true, config)
     })
+}
+
+struct Frontend {
+    on_vblank: VblankHook,
+    frames: FrameSender,
+    gpu: window::GpuContext,
+    pause_menu: Arc<PauseMenuBridge>,
 }
 
 /// Applies resolution scale and MSAA changes at vblank, before the window's hook.
@@ -110,14 +121,16 @@ fn live_display(config: Arc<SharedConfig>, mut hook: Option<VblankHook>) -> impl
 }
 
 fn run(
-    on_vblank: Option<VblankHook>,
-    frames: Option<FrameSender>,
-    gpu: Option<window::GpuContext>,
+    frontend: Option<Frontend>,
     inputs: Vec<Arc<Input>>,
     steering: Vec<Arc<Steering>>,
     with_audio: bool,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
+    let (on_vblank, frames, gpu, pause_menu) = match frontend {
+        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu)),
+        None => (None, None, None, None),
+    };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"));
@@ -134,6 +147,9 @@ fn run(
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
     rt.set_aspect_source(config.aspect_source());
+    if let Some(pause_menu) = pause_menu {
+        rt.set_pause_menu(pause_menu);
+    }
     #[cfg(has_vu1_code)]
     if std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(vu1::PROGRAMS);

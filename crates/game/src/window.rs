@@ -12,6 +12,7 @@ use crate::menu::{FPS_BADGE_H, FPS_BADGE_W, MENU_H, MENU_W, MenuEffect, OptionsM
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
 use runtime::gs::{DisplayTexture, Frame, Gs};
+use runtime::pause_menu::PauseMenuBridge;
 use runtime::sif::pad::Input;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -79,6 +80,7 @@ pub fn run(
     controls: Keyboard,
     config: Arc<SharedConfig>,
     gamepad: Arc<Input>,
+    pause_menu: Arc<PauseMenuBridge>,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
@@ -93,6 +95,7 @@ pub fn run(
         proxy,
         config,
         gamepad,
+        pause_menu,
         last_pad_buttons: 0,
         game: Some(Box::new(game)),
         controls,
@@ -112,6 +115,7 @@ fn vblank_hook(
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
     aspect_source: Arc<AtomicU32>,
+    pause_menu: Arc<PauseMenuBridge>,
 ) -> impl FnMut(&mut Gs) + Send + 'static {
     let mut was_memory_view = false;
     let mut flips = FlipDetector::default();
@@ -135,6 +139,8 @@ fn vblank_hook(
         if let Some(picture) = picture {
             *screen.frame.lock().unwrap() = Some(picture);
             let _ = proxy.send_event(Wake::Frame);
+        } else if pause_menu.has_open_request() {
+            let _ = proxy.send_event(Wake::Frame);
         }
     }
 }
@@ -148,6 +154,7 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     config: Arc<SharedConfig>,
     gamepad: Arc<Input>,
+    pause_menu: Arc<PauseMenuBridge>,
     last_pad_buttons: u16,
     game: Option<GameStart>,
     controls: Keyboard,
@@ -161,13 +168,25 @@ struct App {
 }
 
 impl App {
+    fn open_menu(&mut self, window: &Window, from_pause_menu: bool) {
+        self.recapture_on_close = self.controls.is_captured();
+        self.controls.release(window);
+        self.last_pad_buttons = self.gamepad.get().buttons;
+        if from_pause_menu {
+            self.menu.open_from_pause_menu();
+        } else {
+            self.menu.open();
+        }
+        self.pause_menu.set_menu_open(true);
+    }
+
     fn finish_menu_action(&mut self, window: &Window, effect: MenuEffect) {
         self.apply_effect(window, effect);
-        if !self.menu.is_open()
-            && std::mem::take(&mut self.recapture_on_close)
-            && self.config.snapshot().controls.modern
-        {
-            self.controls.set_captured(window, true);
+        if !self.menu.is_open() {
+            self.pause_menu.set_menu_open(false);
+            if std::mem::take(&mut self.recapture_on_close) && self.config.snapshot().controls.modern {
+                self.controls.set_captured(window, true);
+            }
         }
     }
 
@@ -233,7 +252,12 @@ impl ApplicationHandler<Wake> for App {
         match started {
             Ok((window, gpu)) => {
                 if let Some(game) = self.game.take() {
-                    let hook = vblank_hook(self.screen.clone(), self.proxy.clone(), self.config.aspect_source());
+                    let hook = vblank_hook(
+                        self.screen.clone(),
+                        self.proxy.clone(),
+                        self.config.aspect_source(),
+                        self.pause_menu.clone(),
+                    );
                     let sender = FrameSender { screen: self.screen.clone(), proxy: self.proxy.clone() };
                     let ctx = GpuContext { device: gpu.device.clone(), queue: gpu.queue.clone() };
                     let proxy = self.proxy.clone();
@@ -323,10 +347,7 @@ impl ApplicationHandler<Wake> for App {
                     }
                     // Esc, F9 or F10 opens the PC options menu immediately (releasing mouse capture if active).
                     if pressed && !repeat && matches!(code, KeyCode::Escape | KeyCode::F9 | KeyCode::F10) {
-                        self.recapture_on_close = self.controls.is_captured();
-                        self.controls.release(&window);
-                        self.last_pad_buttons = self.gamepad.get().buttons;
-                        self.menu.open();
+                        self.open_menu(&window, false);
                         window.request_redraw();
                         return;
                     }
@@ -353,7 +374,7 @@ impl ApplicationHandler<Wake> for App {
                         && let Some((mx, my)) = self.map_cursor_to_menu(self.cursor_pos.0, self.cursor_pos.1)
                     {
                         let eff = self.menu.handle_mouse_click(mx, my);
-                        self.apply_effect(&window, eff);
+                        self.finish_menu_action(&window, eff);
                         window.request_redraw();
                     }
                     return;
@@ -375,6 +396,9 @@ impl ApplicationHandler<Wake> for App {
                 self.controls.release(&window);
             }
             WindowEvent::RedrawRequested => {
+                if self.pause_menu.take_open_request() {
+                    self.open_menu(&window, true);
+                }
                 if self.menu.is_open() {
                     let buttons = self.gamepad.get().buttons;
                     let newly = buttons & !self.last_pad_buttons;
