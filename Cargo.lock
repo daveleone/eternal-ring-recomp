@@ -662,6 +662,8 @@ dependencies = [
  "gilrs",
  "pollster",
  "runtime",
+ "serde",
+ "toml",
  "wgpu",
  "winit",
 ]

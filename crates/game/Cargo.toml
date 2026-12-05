@@ -17,6 +17,8 @@ formats.workspace = true
 gilrs.workspace = true
 pollster.workspace = true
 runtime.workspace = true
+serde.workspace = true
+toml.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 

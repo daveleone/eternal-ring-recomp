@@ -1,8 +1,8 @@
 //! Hardware-accelerated PS2 GS renderer built on `wgpu`.
 //!
 //! Draws primitives into per-framebuffer `Rgba8Unorm` render targets (with
-//! optional integer resolution scaling `1×..=4×`) and `Depth32Float` depth
-//! buffers, decoding textures lazily from [`LocalMemory`] + [`Clut`] into a
+//! optional integer resolution scaling `1×..=4×` and 4× MSAA) and
+//! `Depth32Float` depth buffers, decoding textures lazily from [`LocalMemory`] + [`Clut`] into a
 //! page-generation-tracked GPU texture cache.
 
 use super::display::Shown;
@@ -71,7 +71,7 @@ struct DrawParams {
     wrap_u: [i32; 4],
     /// `[mode, size, min, max]`
     wrap_v: [i32; 4],
-    /// `[tex_w, tex_h, res_scale, 0]`
+    /// `[tex_w, tex_h, res_scale, msaa]`
     tex_dim: [i32; 4],
     /// `[x_off, y_off, 0, 0]` in physical texels (for sampling a sub-region of an RT).
     tex_off: [i32; 4],
@@ -147,12 +147,30 @@ struct CachedTexture {
 struct RenderTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// With MSAA, where drawing goes; it resolves into `view` after every pass,
+    /// so whatever writes `texture` must write this too.
+    msaa_view: Option<wgpu::TextureView>,
     tex_bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
     pages: (u32, u32),
     gpu_dirty: bool,
     cpu_gen: u64,
+}
+
+impl RenderTarget {
+    fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
+        let (view, resolve_target) = match &self.msaa_view {
+            Some(msaa) => (msaa, Some(&self.view)),
+            None => (&self.view, None),
+        };
+        wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        }
+    }
 }
 
 struct DepthTarget {
@@ -207,12 +225,17 @@ pub struct GpuGs {
     device: wgpu::Device,
     queue: wgpu::Queue,
     scale: u32,
+    msaa: u32,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     uniform_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     blit_bgl: wgpu::BindGroupLayout,
+    blit_shader: wgpu::ShaderModule,
+    blit_layout: wgpu::PipelineLayout,
     blit_pipeline: wgpu::RenderPipeline,
+    /// For drawing into multisampled render targets; made when MSAA is first turned on.
+    blit_pipeline_msaa: Option<wgpu::RenderPipeline>,
     blit_nearest: wgpu::Sampler,
     blit_linear: wgpu::Sampler,
     dummy_tex_bg: wgpu::BindGroup,
@@ -309,31 +332,7 @@ impl GpuGs {
             bind_group_layouts: &[Some(&blit_bgl)],
             immediate_size: 0,
         });
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("gs_blit_pipeline"),
-            layout: Some(&blit_layout),
-            vertex: wgpu::VertexState {
-                module: &blit_shader,
-                entry_point: Some("vs_blit"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_shader,
-                entry_point: Some("fs_blit"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let blit_pipeline = make_blit_pipeline(&device, &blit_layout, &blit_shader, 1);
         let blit_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gs_blit_nearest"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -390,12 +389,16 @@ impl GpuGs {
             device,
             queue,
             scale,
+            msaa: 1,
             shader,
             pipeline_layout,
             uniform_bgl,
             tex_bgl,
             blit_bgl,
+            blit_shader,
+            blit_layout,
             blit_pipeline,
+            blit_pipeline_msaa: None,
             blit_nearest,
             blit_linear,
             dummy_tex_bg,
@@ -425,6 +428,53 @@ impl GpuGs {
 
     pub fn scale(&self) -> u32 {
         self.scale
+    }
+
+    pub fn msaa(&self) -> u32 {
+        self.msaa
+    }
+
+    pub fn set_scale(&mut self, mem: &LocalMemory, scale: u32) {
+        let scale = scale.clamp(1, 4);
+        if scale != self.scale {
+            self.drop_targets(mem);
+            self.scale = scale;
+        }
+    }
+
+    /// 4 samples, or 1 for anything else.
+    pub fn set_msaa(&mut self, mem: &LocalMemory, samples: u32) {
+        let samples = if samples == 4 { 4 } else { 1 };
+        if samples == self.msaa {
+            return;
+        }
+        self.drop_targets(mem);
+        self.msaa = samples;
+        self.pipelines.clear();
+        if samples > 1 && self.blit_pipeline_msaa.is_none() {
+            self.blit_pipeline_msaa =
+                Some(make_blit_pipeline(&self.device, &self.blit_layout, &self.blit_shader, samples));
+        }
+    }
+
+    /// Saves what the GPU drew into `mem` and forgets every target, so the
+    /// next draw makes them again, from `mem`, at the current scale and MSAA.
+    fn drop_targets(&mut self, mem: &LocalMemory) {
+        self.flush();
+        let dirty: Vec<RtKey> = self.rts.iter().filter(|(_, rt)| rt.gpu_dirty).map(|(&k, _)| k).collect();
+        self.gen_clock += 1;
+        for key in dirty {
+            self.readback_rt_to_mem(mem, key);
+            // Textures decoded from these pages are stale now.
+            let (g, pages) = (self.gen_clock, self.rts[&key].pages);
+            for_each_page(pages, |p| self.page_gen[p] = g);
+        }
+        self.rts.clear();
+        self.depths.clear();
+        self.present_ring = [None, None, None];
+        self.last_rt = None;
+        self.last_tex = None;
+        self.fast_draw = None;
     }
 
     /// Invalidates the per-primitive fast-path draw cache when GS registers or
@@ -856,7 +906,7 @@ impl GpuGs {
             flags: [flags_bits, aref, fix_val, fog_rgb],
             wrap_u,
             wrap_v,
-            tex_dim: [tex_dim[0], tex_dim[1], self.scale as i32, 0],
+            tex_dim: [tex_dim[0], tex_dim[1], self.scale as i32, i32::from(self.msaa > 1)],
             tex_off,
         };
         let blend_const = (f64::from(fix_val) / 128.0).clamp(0.0, 1.0);
@@ -1031,12 +1081,7 @@ impl GpuGs {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("gs_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &rt.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
+                    color_attachments: &[Some(rt.color_attachment())],
                     depth_stencil_attachment: depth_attach,
                     ..Default::default()
                 });
@@ -1188,11 +1233,17 @@ impl GpuGs {
         new_rt.cpu_gen = self.max_page_gen(pages);
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_rt_grow") });
-        encoder.copy_texture_to_texture(
-            old.texture.as_image_copy(),
-            new_rt.texture.as_image_copy(),
-            wgpu::Extent3d { width: old.width * self.scale, height: old.height * self.scale, depth_or_array_layers: 1 },
-        );
+        let (old_w, old_h) = (old.width * self.scale, old.height * self.scale);
+        if new_rt.msaa_view.is_some() {
+            // Multisampled textures cannot be copied in part: draw the old picture in instead.
+            self.blit_view(&mut encoder, &old.view, &new_rt, [0.0, 0.0, old_w as f32, old_h as f32]);
+        } else {
+            encoder.copy_texture_to_texture(
+                old.texture.as_image_copy(),
+                new_rt.texture.as_image_copy(),
+                wgpu::Extent3d { width: old_w, height: old_h, depth_or_array_layers: 1 },
+            );
+        }
         self.queue.submit([encoder.finish()]);
         self.rts.insert(key, new_rt);
         // Initialise only the newly grown bottom rows from LocalMemory.
@@ -1220,7 +1271,20 @@ impl GpuGs {
             layout: &self.tex_bgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
         });
-        RenderTarget { texture, view, tex_bind_group, width, height, pages, gpu_dirty: false, cpu_gen: 0 }
+        let msaa_view = (self.msaa > 1).then(|| {
+            let msaa = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gs_rt_msaa"),
+                size: texture.size(),
+                mip_level_count: 1,
+                sample_count: self.msaa,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            msaa.create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        RenderTarget { texture, view, msaa_view, tex_bind_group, width, height, pages, gpu_dirty: false, cpu_gen: 0 }
     }
 
     fn ensure_depth(&mut self, key: DepthKey, width: u32, height: u32) {
@@ -1236,7 +1300,7 @@ impl GpuGs {
             label: Some("gs_depth"),
             size: wgpu::Extent3d { width: new_w * self.scale, height: new_h * self.scale, depth_or_array_layers: 1 },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: self.msaa,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -1245,7 +1309,8 @@ impl GpuGs {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if let Some(old) = old {
+        // Multisampled depth cannot be copied in part; it starts over cleared.
+        if let Some(old) = old.filter(|_| self.msaa == 1) {
             let mut encoder =
                 self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_depth_grow") });
             encoder.copy_texture_to_texture(
@@ -1337,31 +1402,52 @@ impl GpuGs {
         });
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_upload_blit_enc") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("gs_upload_blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.rts[&key].view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            pass.set_viewport(
-                (x0 * self.scale) as f32,
-                (y0 * self.scale) as f32,
-                (w * self.scale) as f32,
-                (h * self.scale) as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_pipeline(&self.blit_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        let s = self.scale;
+        let viewport = [(x0 * s) as f32, (y0 * s) as f32, (w * s) as f32, (h * s) as f32];
+        self.blit_view_with(&mut encoder, &bg, &self.rts[&key], viewport);
         self.queue.submit([encoder.finish()]);
+    }
+
+    /// Draws `src` into `viewport` of `dst`, without filtering.
+    fn blit_view(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        dst: &RenderTarget,
+        viewport: [f32; 4],
+    ) {
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs_blit_bg"),
+            layout: &self.blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_nearest) },
+            ],
+        });
+        self.blit_view_with(encoder, &bg, dst, viewport);
+    }
+
+    fn blit_view_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bg: &wgpu::BindGroup,
+        dst: &RenderTarget,
+        [x, y, w, h]: [f32; 4],
+    ) {
+        let pipeline = match (&dst.msaa_view, &self.blit_pipeline_msaa) {
+            (Some(_), Some(msaa)) => msaa,
+            _ => &self.blit_pipeline,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gs_blit_pass"),
+            color_attachments: &[Some(dst.color_attachment())],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     fn readback_rt_to_mem(&mut self, mem: &LocalMemory, key: RtKey) {
@@ -1563,7 +1649,7 @@ impl GpuGs {
             },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
             depth_stencil,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState { count: self.msaa, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &self.shader,
                 entry_point: Some("fs_main"),
@@ -1585,6 +1671,39 @@ impl GpuGs {
         for_each_page(pages, |p| best = best.max(self.page_gen[p]));
         best
     }
+}
+
+fn make_blit_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    samples: u32,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("gs_blit_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_blit"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_blit"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn make_uniform_bg(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -2025,7 +2144,9 @@ fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     // PS2 GS samples pixels at integer corners (px, py), while WebGPU samples
     // at pixel centres (px + 0.5, py + 0.5); shift by half a physical pixel.
-    let half_px = 0.5 / f32(params.tex_dim.z);
+    // Not with MSAA, where edges on whole pixels must cover every sample:
+    // fs_main moves the attributes instead.
+    let half_px = select(0.5 / f32(params.tex_dim.z), 0.0, params.tex_dim.w != 0);
     let ndc_x = ((in.pos.x + half_px) / params.viewport.x) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((in.pos.y + half_px) / params.viewport.y) * 2.0;
     let ndc_z = clamp(in.pos.z / params.viewport.z, 0.0, 1.0);
@@ -2094,10 +2215,16 @@ fn alpha_pass(a: u32, aref: u32, atst: u32) -> bool {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let flags = params.flags.x;
-    var col = clamp(floor(in.color + 0.5), vec4<f32>(0.0), vec4<f32>(255.0));
+    // Interpolation is affine (w = 1), so the value half a pixel up and left,
+    // at the GS sample point, is exact.
+    let corner = select(0.0, 0.5, params.tex_dim.w != 0);
+    let color = in.color - (dpdx(in.color) + dpdy(in.color)) * corner;
+    let tex = in.tex - (dpdx(in.tex) + dpdy(in.tex)) * corner;
+    let fog = in.fog - (dpdx(in.fog) + dpdy(in.fog)) * corner;
+    var col = clamp(floor(color + 0.5), vec4<f32>(0.0), vec4<f32>(255.0));
 
     if (flags & 1u) != 0u {
-        let uv = in.tex.xy / in.tex.z;
+        let uv = tex.xy / tex.z;
         let texel = sample_tex(uv);
         let tfx = (flags >> 8u) & 3u;
         let tcc = (flags & 8u) != 0u;
@@ -2123,7 +2250,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (flags & 4u) != 0u {
-        let f = clamp(floor(in.fog + 0.5), 0.0, 255.0);
+        let f = clamp(floor(fog + 0.5), 0.0, 255.0);
         let fc_u = params.flags.w;
         let fog_col = vec3<f32>(
             f32(fc_u & 255u),
@@ -2239,12 +2366,26 @@ mod tests {
 
     #[test]
     fn gpu_matches_software_for_triangles_textures_blends_and_alpha_test() {
-        let Some((device, queue)) = test_device() else {
-            return;
-        };
+        if let Some(differing) = differing_from_software(1, 1) {
+            assert!(differing <= 40, "too many differing pixels between SW and GPU GS: {differing}");
+        }
+    }
+
+    /// Edges blend with MSAA (2x alone differs at about 70 pixels, with MSAA
+    /// about 95); inside them the two must still agree.
+    #[test]
+    fn gpu_with_msaa_matches_software_inside_edges() {
+        if let Some(differing) = differing_from_software(2, 4) {
+            assert!(differing <= 120, "too many differing pixels between SW and GPU GS with MSAA: {differing}");
+        }
+    }
+
+    fn differing_from_software(scale: u32, msaa: u32) -> Option<usize> {
+        let (device, queue) = test_device()?;
         let mut sw = Gs::default();
         let mut hw = Gs::default();
-        hw.attach_gpu(device, queue, 1);
+        hw.attach_gpu(device, queue, scale);
+        hw.set_gpu_msaa(msaa);
 
         let run_scene = |gs: &mut Gs| {
             setup_64x64(gs);
@@ -2305,7 +2446,7 @@ mod tests {
                 }
             }
         }
-        assert!(differing <= 40, "too many differing pixels between SW and GPU GS: {differing}");
+        Some(differing)
     }
 
     #[test]
@@ -2441,5 +2582,117 @@ mod tests {
         let px1 = u32::from_le_bytes(data[4..8].try_into().unwrap()) & 0xFF_FFFF;
         assert_eq!(px0, 0x00_00FF, "left half-pixel should stay pure red at 2x");
         assert_eq!(px1, 0xFF_0000, "right half-pixel should stay pure blue at 2x");
+    }
+
+    const RED: u32 = 0x00_00FF;
+    const CLEAR: u32 = 0x20_1008;
+    const UPLOADED: u32 = 0xAA_BBCC;
+
+    /// Red over the left half of the 64x64 frame `setup_64x64` clears.
+    fn draw_left_half_red(gs: &mut Gs) {
+        gs.write(reg::PRIM, 6);
+        gs.write(reg::RGBAQ, 0x8000_00FF | (u64::from(1.0f32.to_bits()) << 32));
+        gs.write(reg::XYZ2, 0);
+        gs.write(reg::XYZ2, (32 << 4) | ((64 << 4) << 16));
+    }
+
+    /// A 4x2 strip at (4, 4), straight into the frame.
+    fn upload_strip(gs: &mut Gs) {
+        gs.write(reg::BITBLTBUF, 1u64 << 48);
+        gs.write(reg::TRXPOS, (4u64 << 32) | (4u64 << 48));
+        gs.write(reg::TRXREG, 4 | (2u64 << 32));
+        gs.write(reg::TRXDIR, 0);
+        for _ in 0..4 {
+            gs.write(reg::HWREG, 0x80AA_BBCC | (0x80AA_BBCCu64 << 32));
+        }
+    }
+
+    fn assert_picture(gs: &mut Gs, uploaded: bool) {
+        let scale = gs.gpu_scale();
+        let shown = gs.display_texture().unwrap();
+        assert_eq!((shown.width, shown.height), (64 * scale, 64 * scale));
+        let frame = gs.display().unwrap();
+        let px = |x: usize, y: usize| frame.pixels[y * 64 + x] & 0xFF_FFFF;
+        assert_eq!(px(0, 0), RED, "scale {scale}, msaa {}", gs.gpu_msaa());
+        assert_eq!(px(20, 50), RED);
+        assert_eq!(px(40, 10), CLEAR);
+        assert_eq!(px(63, 63), CLEAR);
+        if uploaded {
+            assert_eq!(px(4, 4), UPLOADED);
+            assert_eq!(px(7, 5), UPLOADED);
+        }
+    }
+
+    #[test]
+    fn resolution_scale_changes_while_running() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        setup_64x64(&mut hw);
+        draw_left_half_red(&mut hw);
+        assert_picture(&mut hw, false);
+        // Drawn and not yet read back: the change must keep it.
+        draw_left_half_red(&mut hw);
+        hw.set_gpu_scale(1);
+        assert_eq!(hw.gpu_scale(), 1);
+        assert_picture(&mut hw, false);
+        hw.set_gpu_scale(3);
+        upload_strip(&mut hw);
+        assert_picture(&mut hw, true);
+        setup_64x64(&mut hw);
+        draw_left_half_red(&mut hw);
+        assert_picture(&mut hw, false);
+        hw.set_gpu_scale(9);
+        assert_eq!(hw.gpu_scale(), 4);
+    }
+
+    #[test]
+    fn msaa_draws_uploads_presents_and_toggles() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_msaa(4);
+        assert_eq!(hw.gpu_msaa(), 4);
+        setup_64x64(&mut hw);
+        draw_left_half_red(&mut hw);
+        upload_strip(&mut hw);
+        assert_picture(&mut hw, true);
+
+        // A depth-tested triangle, then a taller scissor that grows the target.
+        hw.write(reg::TEST_1, (1 << 16) | (2 << 17));
+        hw.write(reg::PRIM, 3);
+        for (x, y) in [(40u64, 20u64), (60, 20), (50, 40)] {
+            hw.write(reg::XYZ2, (x << 4) | ((y << 4) << 16) | (100u64 << 32));
+        }
+        hw.write(reg::SCISSOR_1, (63u64 << 16) | (127u64 << 48));
+        hw.write(reg::PRIM, 6);
+        hw.write(reg::XYZ2, (100u64 << 4) << 16);
+        hw.write(reg::XYZ2, (8 << 4) | ((104u64 << 4) << 16));
+        hw.write(reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48));
+        let frame = hw.display().unwrap();
+        assert_eq!(frame.pixels[0] & 0xFF_FFFF, RED, "kept when the target grew");
+        assert_eq!(frame.pixels[4 * 64 + 4] & 0xFF_FFFF, UPLOADED);
+        assert_eq!(frame.pixels[30 * 64 + 50] & 0xFF_FFFF, RED, "the triangle");
+
+        setup_64x64(&mut hw);
+        draw_left_half_red(&mut hw);
+        upload_strip(&mut hw);
+        hw.set_gpu_msaa(1);
+        assert_eq!(hw.gpu_msaa(), 1);
+        assert_picture(&mut hw, true);
+        setup_64x64(&mut hw);
+        draw_left_half_red(&mut hw);
+        hw.set_gpu_msaa(4);
+        hw.set_gpu_scale(1);
+        assert_picture(&mut hw, false);
+        draw_left_half_red(&mut hw);
+        upload_strip(&mut hw);
+        assert_picture(&mut hw, true);
+        hw.set_gpu_msaa(2);
+        assert_eq!(hw.gpu_msaa(), 1);
     }
 }

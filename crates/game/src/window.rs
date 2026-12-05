@@ -141,7 +141,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.window = Some(window);
                 self.gpu = Some(gpu);
-                eprintln!("[window] {}. Tab switches to GS memory", self.controls.settings().describe());
+                eprintln!("[window] {}. Tab switches to GS memory", self.controls.describe());
             }
             Err(e) => {
                 self.outcome = Err(e.context("setting up the window (`--headless` runs without one)"));

@@ -67,6 +67,11 @@ menus behave as before. Keys go by position, so other layouts get the same shape
 F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
 classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 
+Settings (display, anti-aliasing, key bindings for modern controls, mouse and stick
+sensitivity, inverted look) live in `settings.toml` at the top of the checkout, or
+wherever `ER_CONFIG` points, and are saved whenever they change. The environment
+variables above override it for one run.
+
 Tab switches the window between the picture and all of GS memory.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it

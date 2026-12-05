@@ -2,6 +2,7 @@
 
 use super::memory::{self, Swizzle, psm};
 use super::{Gs, PageSet};
+use crate::mem::Memory;
 use crate::{Ctx, Runtime};
 
 const PMODE: u32 = 0x1200_0000;
@@ -191,10 +192,25 @@ pub fn view_screen_matrix(ctx: &mut Ctx, rt: &mut Runtime) {
     }
 }
 
+/// The game's two `ViewScreen` matrices. Both hold `m[0][0] = x_scale * fov`
+/// and `m[1][1] = 0.5 * fov`.
+const VIEW_SCREEN: u32 = 0x001F_F100;
+const VIEW_SCREEN_2: u32 = 0x001F_F140;
+
+/// Rescales the projection the game has already set up to `aspect`, so a
+/// change shows on the next frame instead of the next scene.
+pub fn apply_live_aspect(mem: &mut Memory, aspect: f32) {
+    for matrix in [VIEW_SCREEN, VIEW_SCREEN_2] {
+        let m11 = f32::from_bits(mem.read32(matrix + 20));
+        if m11 != 0.0 && m11.is_finite() {
+            mem.write32(matrix, (2.0 * m11 * aspect_x_scale(aspect)).to_bits());
+        }
+    }
+}
+
 /// Replaces the game's dynamic FOV callback (`0x001BF260`), which writes the
 /// primary `ViewScreen` matrix (`0x001FF100`) directly with `(fov, 0.5 * fov)`.
 pub fn set_fov(ctx: &mut Ctx, rt: &mut Runtime) {
-    const VIEW_SCREEN: u32 = 0x001F_F100;
     let arg = ctx.arg(0);
     let fov = f32::from_bits(rt.mem.read32(arg.wrapping_add(8)));
     rt.mem.write32(VIEW_SCREEN, (fov * aspect_x_scale(rt.aspect_ratio())).to_bits());
@@ -361,5 +377,44 @@ mod tests {
         let sy = f32::from_bits(rt.mem.read32(0x001F_F114));
         assert!((sx - 450.0).abs() < 1e-4);
         assert!((sy - 300.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn live_aspect_rescales_both_view_screens() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        // As `set_fov` leaves them at 4:3 for fov 600, and #2 likewise for fov 400.
+        rt.mem.write32(VIEW_SCREEN, 600.0f32.to_bits());
+        rt.mem.write32(VIEW_SCREEN + 20, 300.0f32.to_bits());
+        rt.mem.write32(VIEW_SCREEN_2, 400.0f32.to_bits());
+        rt.mem.write32(VIEW_SCREEN_2 + 20, 200.0f32.to_bits());
+        let m00 = |rt: &Runtime, m: u32| f32::from_bits(rt.mem.read32(m));
+
+        apply_live_aspect(&mut rt.mem, 16.0 / 9.0);
+        assert!((m00(&rt, VIEW_SCREEN) - 450.0).abs() < 1e-4);
+        assert!((m00(&rt, VIEW_SCREEN_2) - 300.0).abs() < 1e-4);
+        assert_eq!(f32::from_bits(rt.mem.read32(VIEW_SCREEN + 20)), 300.0, "vertical is kept");
+
+        // The same as the hook gives when the game next sets the fov.
+        let arg = 0x0021_0000u32;
+        rt.set_aspect_ratio(21.0 / 9.0);
+        let live = m00(&rt, VIEW_SCREEN);
+        rt.mem.write32(arg + 8, 600.0f32.to_bits());
+        let mut ctx = Ctx::new();
+        ctx.gpr[crate::ctx::reg::A0].lo = u64::from(arg);
+        set_fov(&mut ctx, &mut rt);
+        assert!((m00(&rt, VIEW_SCREEN) - live).abs() < 1e-3, "{live} vs {}", m00(&rt, VIEW_SCREEN));
+        assert!((live - 600.0 * (4.0 / 3.0) / (21.0 / 9.0)).abs() < 1e-3);
+
+        rt.set_aspect_ratio(4.0 / 3.0);
+        assert!((m00(&rt, VIEW_SCREEN) - 600.0).abs() < 1e-4);
+        assert!((m00(&rt, VIEW_SCREEN_2) - 400.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn live_aspect_leaves_unset_matrices_alone() {
+        let mut mem = Memory::new();
+        apply_live_aspect(&mut mem, 16.0 / 9.0);
+        assert_eq!(mem.read32(VIEW_SCREEN), 0);
+        assert_eq!(mem.read32(VIEW_SCREEN_2), 0);
     }
 }

@@ -18,6 +18,7 @@
 
 # Saves, logs, dumps produced at runtime
 /saves/
+/settings.toml
 *.log
 *.gsdump
 

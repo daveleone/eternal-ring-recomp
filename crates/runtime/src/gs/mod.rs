@@ -8,7 +8,7 @@ mod pool;
 mod texture;
 mod transfer;
 
-pub use display::{Frame, aspect_x_scale, set_fov, set_half_offset, view_screen_matrix};
+pub use display::{Frame, apply_live_aspect, aspect_x_scale, set_fov, set_half_offset, view_screen_matrix};
 pub use gpu::DisplayTexture;
 
 use draw::{Draw, Rows, Target, Vertex};
@@ -156,6 +156,27 @@ impl Gs {
 
     pub fn gpu_scale(&self) -> u32 {
         self.gpu.as_ref().map_or(1, gpu::GpuGs::scale)
+    }
+
+    pub fn gpu_msaa(&self) -> u32 {
+        self.gpu.as_ref().map_or(1, gpu::GpuGs::msaa)
+    }
+
+    /// Changes the hardware renderer's resolution multiplier (1..=4) while
+    /// running; the picture drawn so far carries over at the new size.
+    pub fn set_gpu_scale(&mut self, scale: u32) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_scale(&self.mem, scale);
+        }
+    }
+
+    /// 4 turns on 4x multisampling, anything else turns it off.
+    pub fn set_gpu_msaa(&mut self, samples: u32) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_msaa(&self.mem, samples);
+        }
     }
 
     fn flush_gpu_upload(&mut self) {

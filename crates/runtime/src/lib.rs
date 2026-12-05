@@ -31,6 +31,8 @@ pub use ctx::Ctx;
 use anyhow::{Context, Result};
 use mem::Memory;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// EE core clock.
@@ -92,6 +94,8 @@ pub struct Runtime {
     fibers: fibers::Fibers,
     /// Target display aspect ratio (defaults to original 4:3; e.g. 16/9 for widescreen).
     aspect_ratio: f32,
+    /// `f32` bits another thread may change; followed at every vblank.
+    aspect_source: Option<Arc<AtomicU32>>,
     started: Instant,
     last_iop_sync: Option<Duration>,
     iop_cycle_rem: u128,
@@ -131,6 +135,7 @@ impl Runtime {
             callbacks: VecDeque::new(),
             fibers: fibers::Fibers::default(),
             aspect_ratio: 4.0 / 3.0,
+            aspect_source: None,
             started: Instant::now(),
             last_iop_sync: None,
             iop_cycle_rem: 0,
@@ -145,10 +150,22 @@ impl Runtime {
         self.on_fmv = Some(Box::new(hook));
     }
 
+    /// Also rescales the projection the game has already set up.
     pub fn set_aspect_ratio(&mut self, aspect: f32) {
-        if aspect.is_finite() && aspect > 0.0 {
-            self.aspect_ratio = aspect.clamp(0.5, 4.0);
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return;
         }
+        let aspect = aspect.clamp(0.5, 4.0);
+        if aspect != self.aspect_ratio {
+            self.aspect_ratio = aspect;
+            gs::apply_live_aspect(&mut self.mem, aspect);
+        }
+    }
+
+    /// Follows the aspect ratio stored in `source` as `f32` bits from now on.
+    pub fn set_aspect_source(&mut self, source: Arc<AtomicU32>) {
+        self.set_aspect_ratio(f32::from_bits(source.load(Ordering::Relaxed)));
+        self.aspect_source = Some(source);
     }
 
     pub fn aspect_ratio(&self) -> f32 {
@@ -166,6 +183,10 @@ impl Runtime {
     }
 
     fn vblank(&mut self, now: Duration) {
+        if let Some(source) = &self.aspect_source {
+            let aspect = f32::from_bits(source.load(Ordering::Relaxed));
+            self.set_aspect_ratio(aspect);
+        }
         self.sif.pad.vblank(&mut self.mem);
         let cycles = self.iop_cycles(now);
         self.sif.iop.run(cycles);
@@ -243,5 +264,24 @@ mod tests {
         assert_eq!(cycles_in(Duration::from_secs(1)), 294_912_000);
         // 2^32 cycles take about 14.56 s.
         assert_eq!(cycles_in(Duration::from_secs(15)), (15 * 294_912_000u64 - (1 << 32)) as u32);
+    }
+
+    #[test]
+    fn aspect_source_is_followed_at_vblank() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        // A 4:3 projection as the game sets it up: m[0][0] = 2 * m[1][1].
+        rt.mem.write32(0x001F_F100, 512.0f32.to_bits());
+        rt.mem.write32(0x001F_F114, 256.0f32.to_bits());
+        let source = Arc::new(AtomicU32::new((4.0f32 / 3.0).to_bits()));
+        rt.set_aspect_source(source.clone());
+        assert_eq!(rt.aspect_ratio(), 4.0 / 3.0);
+        source.store((16.0f32 / 9.0).to_bits(), Ordering::Relaxed);
+        assert_eq!(rt.aspect_ratio(), 4.0 / 3.0, "only at vblank");
+        rt.vblank(Duration::ZERO);
+        assert_eq!(rt.aspect_ratio(), 16.0 / 9.0);
+        assert_eq!(f32::from_bits(rt.mem.read32(0x001F_F100)), 384.0);
+        source.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        rt.vblank(Duration::from_millis(16));
+        assert_eq!(rt.aspect_ratio(), 16.0 / 9.0, "nonsense is ignored");
     }
 }
