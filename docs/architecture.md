@@ -51,7 +51,7 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 | `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card. Keyboard and gamepad (gilrs) input is read in `crates/game`. Module loads and the IOP heap go to `iop` |
 | `iop` | I/O processor, for sound | The game's own sound modules on an R3000A interpreter, linked as the IOP's loader links them; the kernel they call (threads, interrupts, timers, memory, SIF RPC) is written in Rust. Runs in step with the host clock at each vblank, and when the game calls one of its servers |
 | `audio` | Music, sound effects, voice | 2-core, 48-voice SPU2 (ADPCM, Gaussian interpolation, ADSR, volume sweeps, auto-DMA streaming, 24 kHz hardware reverb) clocked at 48 kHz from `iop`; output through cpal in `crates/game` |
-| `fmv` | .PSS cutscenes | Hooked and played with ffmpeg |
+| `fmv` | .PSS cutscenes | Hooked in `runtime::fmv`; `formats::pss` demuxes the `SShd`/`SSbd` PCM audio and `crates/game/src/fmv.rs` decodes MPEG-2 video with `ffmpeg` into the window + `cpal` buffer |
 
 ## Why C output
 

@@ -14,7 +14,7 @@ r5900.workspace = true
 # Added as each subsystem lands:
 # wgpu           -> gs/ (renderer; the window is in crates/game)
 # cpal          -> audio/ (output is in crates/game)
-# ffmpeg-next   -> fmv (cutscenes)
+# ffmpeg        -> fmv (subprocess in crates/game, audio demuxed in formats::pss)
 
 [dev-dependencies]
 formats = { workspace = true, features = ["testing"] }

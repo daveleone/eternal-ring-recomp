@@ -1,9 +1,10 @@
 //! Cutscenes (.PSS files: Sony's MPEG-2 video + audio container).
 //!
 //! The game decodes them with libmpeg/libipu on the IPU. Instead, the game's
-//! playback function gets hooked (see `[[hook]]` in the config) and the file
-//! is played with ffmpeg, so the IPU never needs emulating. Until there is a
-//! window to show them in, movies are skipped.
+//! playback function gets hooked (see `[[hook]]` in the config) and delegates
+//! to the host movie player registered via [`Runtime::on_fmv`], so the IPU
+//! never needs emulating. Without a registered player (e.g. `--headless`),
+//! movies are skipped.
 
 use crate::{Ctx, Runtime};
 
@@ -16,7 +17,8 @@ const NAME_MAX: u32 = 32;
 pub fn play(ctx: &mut Ctx, rt: &mut Runtime) {
     let name = ctx.arg(0);
     let name: Vec<u8> = (name..name + NAME_MAX).map(|a| rt.mem.read8(a)).take_while(|&b| b != 0).collect();
-    eprintln!("[fmv] {}: skipped, movies are not played yet", String::from_utf8_lossy(&name));
+    let name = String::from_utf8_lossy(&name);
+    rt.play_fmv(&name);
     ctx.set_return(1);
 }
 
@@ -24,6 +26,8 @@ pub fn play(ctx: &mut Ctx, rt: &mut Runtime) {
 mod tests {
     use super::*;
     use crate::ctx::reg::{A0, V0};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn a_skipped_movie_has_ended() {
@@ -33,5 +37,19 @@ mod tests {
         ctx.gpr[A0].lo = 0x0035_3FE0;
         play(&mut ctx, &mut rt);
         assert_eq!(ctx.gpr[V0].lo, 1);
+    }
+
+    #[test]
+    fn a_registered_hook_receives_the_movie_name() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_hook = seen.clone();
+        rt.on_fmv(move |name| seen_hook.borrow_mut().push(name.to_owned()));
+        rt.mem.write_bytes(0x0035_3FE0, b"EROPEN.PSS\0");
+        let mut ctx = Ctx::new();
+        ctx.gpr[A0].lo = 0x0035_3FE0;
+        play(&mut ctx, &mut rt);
+        assert_eq!(ctx.gpr[V0].lo, 1);
+        assert_eq!(*seen.borrow(), vec!["EROPEN.PSS"]);
     }
 }
