@@ -32,11 +32,11 @@ impl Frame {
 /// The area of local memory the picture comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Shown {
-    format: u32,
-    bp: u32,
-    bw: u32,
-    at: (u32, u32),
-    size: (u32, u32),
+    pub(super) format: u32,
+    pub(super) bp: u32,
+    pub(super) bw: u32,
+    pub(super) at: (u32, u32),
+    pub(super) size: (u32, u32),
 }
 
 impl Shown {
@@ -50,6 +50,12 @@ impl Gs {
     /// for whatever still draws into the displayed area.
     pub fn display(&mut self) -> Option<Frame> {
         let shown = self.shown()?;
+        if self.gpu.is_some() {
+            self.flush_gpu_upload();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.sync_to_mem(&self.mem, shown.pages());
+            }
+        }
         Some(self.read_shown(shown))
     }
 
@@ -57,10 +63,25 @@ impl Gs {
     /// with nothing written into its pages since.
     pub fn display_if_changed(&mut self) -> Option<Frame> {
         let shown = self.shown()?;
+        if self.gpu.is_some() {
+            self.flush_gpu_upload();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.sync_to_mem(&self.mem, shown.pages());
+            }
+            return Some(self.read_shown(shown));
+        }
         if self.shown == Some(shown) && !self.changed.any(shown.pages()) {
             return None;
         }
         Some(self.read_shown(shown))
+    }
+
+    /// Flushes GPU work and returns the displayed framebuffer texture directly,
+    /// without reading pixels back to the CPU.
+    pub fn display_texture(&mut self) -> Option<super::DisplayTexture> {
+        self.flush_gpu_upload();
+        let shown = self.shown()?;
+        Some(self.gpu.as_mut()?.display(&self.mem, shown))
     }
 
     fn read_shown(&mut self, s: Shown) -> Frame {
@@ -100,6 +121,9 @@ impl Gs {
 
     pub fn memory_view(&mut self) -> Frame {
         self.flush();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.sync_all_to_mem(&self.mem);
+        }
         Frame::read(1024, 1024, |x, y| rgba(psm::CT32, self.mem.read(psm::CT32, 0, 16, x, y)))
     }
 }

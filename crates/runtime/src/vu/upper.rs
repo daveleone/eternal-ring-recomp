@@ -156,13 +156,18 @@ impl Vu1 {
     #[inline(always)]
     fn fmac(&self, op: Op, to: To, dest: u32, a: [u32; 4], b: [u32; 4]) -> Write {
         let (x, y) = (a.map(float), b.map(float));
-        let acc = self.acc;
         let r = match op {
-            Add => lanes(acc, x, y, |_, x, y| x + y),
-            Sub => lanes(acc, x, y, |_, x, y| x - y),
-            Mul => lanes(acc, x, y, |_, x, y| x * y),
-            Madd => lanes(acc, x, y, |acc, x, y| acc + x * y),
-            Msub => lanes(acc, x, y, |acc, x, y| acc - x * y),
+            Add => std::array::from_fn(|k| x[k] + y[k]),
+            Sub => std::array::from_fn(|k| x[k] - y[k]),
+            Mul => std::array::from_fn(|k| x[k] * y[k]),
+            Madd => {
+                let acc = self.acc.map(float);
+                std::array::from_fn(|k| acc[k] + x[k] * y[k])
+            }
+            Msub => {
+                let acc = self.acc.map(float);
+                std::array::from_fn(|k| acc[k] - x[k] * y[k])
+            }
             Max => {
                 let value = std::array::from_fn(|k| if x[k] >= y[k] { a[k] } else { b[k] });
                 return Write { to, dest, value, mac: None };
@@ -192,12 +197,6 @@ impl Vu1 {
             self.status = (self.status & !0xF) | zsuo | zsuo << 6;
         }
     }
-}
-
-#[inline(always)]
-fn lanes(acc: [u32; 4], x: [f32; 4], y: [f32; 4], f: impl Fn(f32, f32, f32) -> f32) -> [f32; 4] {
-    let acc = acc.map(float);
-    std::array::from_fn(|k| f(acc[k], x[k], y[k]))
 }
 
 /// Six new bits for the clip flag: x, y and z beyond +|w| or -|w|.

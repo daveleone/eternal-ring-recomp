@@ -87,6 +87,15 @@ impl Memory {
         }
     }
 
+    /// Direct borrow of `len` bytes when the range lies wholly in RAM or scratchpad.
+    pub fn slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        match Self::region(addr) {
+            Region::Ram(o) if o + len <= RAM_SIZE => Some(&self.ram[o..o + len]),
+            Region::Scratchpad(o) if o + len <= SCRATCHPAD_SIZE => Some(&self.scratchpad[o..o + len]),
+            _ => None,
+        }
+    }
+
     /// `len` bytes from `addr` on.
     pub fn read_bytes(&self, addr: u32, len: usize) -> Vec<u8> {
         match Self::region(addr) {

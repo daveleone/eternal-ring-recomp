@@ -9,6 +9,8 @@ const COORD_MASK: u32 = 0x7FF;
 pub struct Transfer {
     active: bool,
     psm: u32,
+    dbp: u32,
+    dbw: u32,
     at: Option<Swizzle>,
     x0: u32,
     y0: u32,
@@ -31,6 +33,8 @@ impl Transfer {
         Transfer {
             active: width > 0 && height > 0,
             psm,
+            dbp,
+            dbw,
             at: Some(Swizzle::new(psm, dbp, dbw)),
             x0,
             y0,
@@ -43,6 +47,11 @@ impl Transfer {
 
     pub fn psm(&self) -> u32 {
         self.psm
+    }
+
+    /// `(psm, dbp, dbw, x0, y0, width, height)` of the upload rectangle.
+    pub fn rect(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        (self.psm, self.dbp, self.dbw, self.x0, self.y0, self.width, self.height)
     }
 
     /// Whether pixels are still to come.
@@ -67,6 +76,30 @@ impl Transfer {
         }
         let bits = psm::bits(self.psm);
         if bits == 4 {
+            if let (Some(mem), Some(at)) = (mem, self.at) {
+                let mut rest = data;
+                while self.active && !rest.is_empty() {
+                    let row_rem = (self.width - self.x) as usize;
+                    let pairs = (row_rem / 2).min(rest.len());
+                    if pairs > 0 {
+                        let (chunk, tail) = rest.split_at(pairs);
+                        at.write_row_4(mem, (self.x0 + self.x) & COORD_MASK, (self.y0 + self.y) & COORD_MASK, chunk);
+                        self.x += (pairs * 2) as u32;
+                        if self.x == self.width {
+                            self.x = 0;
+                            self.y += 1;
+                            self.active = self.y < self.height;
+                        }
+                        rest = tail;
+                    } else {
+                        let (&b, tail) = rest.split_first().unwrap();
+                        self.put(Some(mem), u32::from(b & 0xF));
+                        self.put(Some(mem), u32::from(b >> 4));
+                        rest = tail;
+                    }
+                }
+                return;
+            }
             for &b in data {
                 self.put(mem, u32::from(b & 0xF));
                 self.put(mem, u32::from(b >> 4));
@@ -86,6 +119,33 @@ impl Transfer {
                 let value = u32::from_le_bytes(std::mem::take(&mut self.partial));
                 self.put(mem, value);
             }
+        }
+        if let (Some(mem), Some(at)) = (mem, self.at)
+            && matches!(bits, 8 | 16 | 32)
+        {
+            while self.active && data.len() >= size {
+                let run = ((self.width - self.x) as usize).min(data.len() / size);
+                let byte_len = run * size;
+                let (chunk, tail) = data.split_at(byte_len);
+                let (dx, dy) = ((self.x0 + self.x) & COORD_MASK, (self.y0 + self.y) & COORD_MASK);
+                match bits {
+                    32 => at.write_row_32(mem, dx, dy, chunk.as_chunks::<4>().0),
+                    16 => at.write_row_16(mem, dx, dy, chunk.as_chunks::<2>().0),
+                    _ => at.write_row_8(mem, dx, dy, chunk),
+                }
+                self.x += run as u32;
+                if self.x == self.width {
+                    self.x = 0;
+                    self.y += 1;
+                    self.active = self.y < self.height;
+                }
+                data = tail;
+            }
+            if !data.is_empty() && self.active {
+                self.partial[..data.len()].copy_from_slice(data);
+                self.partial_len = data.len();
+            }
+            return;
         }
         let mut pixels = data.chunks_exact(size);
         for p in &mut pixels {
