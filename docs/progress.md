@@ -332,4 +332,16 @@
   widescreen while the window defaults to 16:9 (`1280×720`, configurable via
   `ER_ASPECT=W:H` or `ER_WIDESCREEN=0` for 4:3) and keeps 4:3 `.PSS` movies
   pillarboxed
-- [ ] Modern controls (WASD + mouse look, dual-stick gamepad)
+- [x] Modern controls (WASD + mouse look, dual-stick gamepad): adds `before = true`
+  hook support in the recompiler and hooks the player update (0x00119FE0) via
+  `crates/runtime/src/player.rs` so WASD / left-stick walk and strafe using the
+  active key config while captured mouse look and right-stick turn the camera
+  smoothly in radians during active gameplay (`ER_CLASSIC_CONTROLS=1` or F2
+  switches back to classic bindings, `ER_MOUSE_SENSITIVITY` tunes mouse look)
+- [x] Native-styled PC Options overlay menu (`F9` / `Esc`) and persistent config
+  (`settings.toml` / `ER_CONFIG`): Eternal Ring-styled bronze/gold/midnight-teal
+  menu supporting live borderless fullscreen (`F11` / `Alt+Enter`), window
+  resolution, aspect ratio (`16:9` / `16:10` / `21:9` / `4:3`), internal GS
+  scaling (`1×–4×`), anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`),
+  scaling filter, sensitivity / invert Y / deadzone tuning, and full key remapping
+  with keyboard, mouse, and gamepad navigation

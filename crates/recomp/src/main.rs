@@ -31,7 +31,11 @@ fn main() -> Result<()> {
 
     let options = codegen::Options {
         functions_per_file: config.recomp.functions_per_file,
-        hooks: config.hook.iter().map(|h| (h.address, h.runtime.clone())).collect(),
+        hooks: config
+            .hook
+            .iter()
+            .map(|h| (h.address, codegen::Hook { name: h.runtime.clone(), before: h.before }))
+            .collect(),
     };
     let stats = codegen::emit(&code, &analysis, &options, &PathBuf::from(out_dir))?;
     eprintln!(

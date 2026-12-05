@@ -7,7 +7,7 @@ use super::rpc::{Call, Reply};
 use crate::mem::Memory;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const OPEN: u32 = 1;
 const SET_MAIN_MODE: u32 = 6;
@@ -95,7 +95,7 @@ pub mod button {
 }
 
 /// The buttons whose pressure follows the sticks in pressure mode, in order.
-const PRESSURE_ORDER: [u16; 12] = {
+pub(crate) const PRESSURE_ORDER: [u16; 12] = {
     use button::*;
     [RIGHT, LEFT, UP, DOWN, TRIANGLE, CIRCLE, CROSS, SQUARE, L1, R1, L2, R2]
 };
@@ -154,6 +154,7 @@ pub struct Pad {
     analog: bool,
     pressure: bool,
     inputs: Vec<Arc<Input>>,
+    muted: Option<Arc<AtomicBool>>,
     logged: BTreeSet<u32>,
 }
 
@@ -162,6 +163,12 @@ impl Pad {
     /// and each stick axis comes from the source that pushes it furthest.
     pub fn connect(&mut self, input: Arc<Input>) {
         self.inputs.push(input);
+    }
+
+    /// Reports neutral pad state whenever `flag` is true (e.g. while an overlay
+    /// menu is consuming controller input).
+    pub fn set_muted(&mut self, flag: Arc<AtomicBool>) {
+        self.muted = Some(flag);
     }
 
     pub fn call(&mut self, mem: &mut Memory, call: &Call) -> Reply {
@@ -244,6 +251,9 @@ impl Pad {
     }
 
     fn state(&self) -> State {
+        if self.muted.as_ref().is_some_and(|m| m.load(Ordering::Acquire)) {
+            return State::default();
+        }
         let mut state = State::default();
         for input in &self.inputs {
             let s = input.get();

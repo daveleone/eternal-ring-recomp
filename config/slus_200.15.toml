@@ -57,6 +57,7 @@ functions_per_file = 64
 
 # Functions replaced by Rust implementations in the runtime instead of being translated.
 # `runtime` names the implementation (crates/runtime/src/hooks.rs).
+# With `before = true` it runs on entry instead, and the game's own code follows.
 
 # SIF RPC client (Sony's libkernl): every call to the IOP's modules goes through these.
 [[hook]]
@@ -96,3 +97,17 @@ runtime = "gs_view_screen_matrix"
 [[hook]]
 address = 0x001BF260
 runtime = "gs_set_fov"
+
+# The player's update: reads the pad, walks, turns the camera. Modern controls
+# (mouse and stick look, WASD) steer it first; the game's own code then runs.
+[[hook]]
+address = 0x00119FE0
+runtime = "player_update"
+before = true
+
+# Pause menu frame update: adds `PC Options` to the `Settings` submenu and
+# holds the ornate background frame while the native PC Options overlay is open.
+[[hook]]
+address = 0x00165580
+runtime = "pause_menu"
+before = true

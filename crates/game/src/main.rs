@@ -1,15 +1,28 @@
 mod audio;
+mod config;
+mod controls;
 mod fmv;
+mod fps;
+mod fxaa;
+mod game_art;
 mod gamepad;
+mod menu;
+mod menu_font;
 mod window;
 
 use anyhow::{Context, Result, bail};
+use config::SharedConfig;
+use game_art::ArtLoader;
 use runtime::audio::buffer::AudioBuffer;
+use runtime::gs::Gs;
+use runtime::mem::Memory;
+use runtime::pause_menu::PauseMenuBridge;
+use runtime::player::Steering;
 use runtime::sif::pad::Input;
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use window::FrameSender;
 
 #[cfg(has_vu1_code)]
@@ -59,35 +72,6 @@ fn hooks() -> Result<Vec<(u32, &'static str)>> {
         .collect()
 }
 
-fn parse_aspect(raw: &str) -> Option<f32> {
-    let s = raw.trim();
-    let ratio = if let Some((w, h)) = s.split_once(':') {
-        let w: f32 = w.trim().parse().ok()?;
-        let h: f32 = h.trim().parse().ok()?;
-        if h <= 0.0 {
-            return None;
-        }
-        w / h
-    } else {
-        s.parse::<f32>().ok()?
-    };
-    (ratio.is_finite() && ratio > 0.0).then(|| ratio.clamp(0.5, 4.0))
-}
-
-fn configured_aspect() -> f32 {
-    if let Ok(raw) = std::env::var("ER_ASPECT")
-        && let Some(ratio) = parse_aspect(&raw)
-    {
-        return ratio;
-    }
-    if let Ok(ws) = std::env::var("ER_WIDESCREEN")
-        && matches!(ws.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-    {
-        return 4.0 / 3.0;
-    }
-    16.0 / 9.0
-}
-
 fn main() -> Result<()> {
     if translated_functions().is_empty() {
         bail!(
@@ -95,25 +79,81 @@ fn main() -> Result<()> {
              Run `cargo xtask extract <your iso>` and `cargo xtask recomp` first, then rebuild."
         );
     }
-    let aspect = configured_aspect();
-    let gamepad = gamepad::spawn();
+    let config = SharedConfig::load(config::default_path());
+    let (gamepad, sticks) = gamepad::spawn(config.clone());
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, None, None, vec![gamepad], false, aspect);
+        return run(None, vec![gamepad], vec![sticks], config);
     }
-    let keyboard = Arc::new(Input::default());
-    window::run(keyboard.clone(), aspect, move |hook, frames, gpu| {
-        run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], true, aspect)
+    let pause_menu = PauseMenuBridge::new();
+    let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
+    let controls = controls::Keyboard::new(config.clone(), keyboard.clone(), mouse.clone());
+    let rt_pause_menu = pause_menu.clone();
+    let art = Arc::new(OnceLock::new());
+    let rt_art = art.clone();
+    let level = audio::Level::new(config.clone());
+    let rt_level = level.clone();
+    window::run(controls, config.clone(), gamepad.clone(), pause_menu, art, level, move |on_vblank, frames, gpu| {
+        let frontend = Frontend {
+            on_vblank,
+            frames,
+            gpu,
+            pause_menu: rt_pause_menu,
+            art: ArtLoader::new(rt_art),
+            level: rt_level,
+        };
+        run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], config)
     })
 }
 
+struct Frontend {
+    on_vblank: VblankHook,
+    frames: FrameSender,
+    gpu: window::GpuContext,
+    pause_menu: Arc<PauseMenuBridge>,
+    art: ArtLoader,
+    level: Arc<audio::Level>,
+}
+
+/// Applies resolution scale and MSAA changes at vblank, and looks for the
+/// game's menu art, before the window's hook.
+fn live_display(
+    config: Arc<SharedConfig>,
+    mut hook: Option<VblankHook>,
+    mut art: Option<ArtLoader>,
+) -> impl FnMut(&mut Gs, &Memory) + 'static {
+    let mut applied = None;
+    move |gs: &mut Gs, mem: &Memory| {
+        if let Some(art) = &mut art {
+            art.poll(mem);
+        }
+        let generation = config.generation();
+        if applied != Some(generation) {
+            applied = Some(generation);
+            let display = config.snapshot().display;
+            if gs.has_gpu()
+                && (gs.gpu_scale(), gs.gpu_msaa()) != (display.res_scale, display.anti_aliasing.msaa_samples())
+            {
+                gs.set_gpu_scale(display.res_scale);
+                gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
+                eprintln!("[gs] {}x, {}", gs.gpu_scale(), display.anti_aliasing.label());
+            }
+        }
+        if let Some(hook) = &mut hook {
+            hook(gs);
+        }
+    }
+}
+
 fn run(
-    on_vblank: Option<VblankHook>,
-    frames: Option<FrameSender>,
-    gpu: Option<window::GpuContext>,
+    frontend: Option<Frontend>,
     inputs: Vec<Arc<Input>>,
-    with_audio: bool,
-    aspect: f32,
+    steering: Vec<Arc<Steering>>,
+    config: Arc<SharedConfig>,
 ) -> Result<()> {
+    let (on_vblank, frames, gpu, pause_menu, art, level) = match frontend {
+        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu), Some(f.art), Some(f.level)),
+        None => (None, None, None, None, None, None),
+    };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"));
@@ -129,7 +169,10 @@ fn run(
     let funcs = translated_functions();
     eprintln!("eternal-ring: {} translated functions, entry 0x{:08X}", funcs.len(), elf.entry);
     let mut rt = Runtime::new(funcs, &hooks()?, boot_path)?;
-    rt.set_aspect_ratio(aspect);
+    rt.set_aspect_source(config.aspect_source());
+    if let Some(pause_menu) = pause_menu {
+        rt.set_pause_menu(pause_menu);
+    }
     #[cfg(has_vu1_code)]
     if std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(vu1::PROGRAMS);
@@ -137,9 +180,10 @@ fn run(
     if let Some(gpu) = gpu
         && std::env::var_os("ER_SW_GS").is_none()
     {
-        let scale = std::env::var("ER_RES_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(2u32).clamp(1, 4);
-        rt.gs.attach_gpu(gpu.device, gpu.queue, scale);
-        eprintln!("[gs] hardware renderer (wgpu, {scale}x)");
+        let display = config.snapshot().display;
+        rt.gs.attach_gpu(gpu.device, gpu.queue, display.res_scale);
+        rt.gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
+        eprintln!("[gs] hardware renderer (wgpu, {}x, {})", display.res_scale, display.anti_aliasing.label());
     }
     rt.load_elf(&elf)?;
     rt.sif.insert_disc(runtime::disc::Disc::open(&game_dir)?);
@@ -150,9 +194,12 @@ fn run(
     for input in &inputs {
         rt.sif.pad.connect(input.clone());
     }
-    let (audio_buffer, _audio) = if with_audio {
+    for s in steering {
+        rt.player.connect(s);
+    }
+    let (audio_buffer, _audio) = if let Some(level) = level {
         let buffer = Arc::new(AudioBuffer::default());
-        let output = audio::open(buffer.clone());
+        let output = audio::open(buffer.clone(), level);
         if output.is_some() {
             rt.sif.set_audio_buffer(buffer.clone());
             (Some(buffer), output)
@@ -165,27 +212,6 @@ fn run(
     if let Some(frames) = frames {
         rt.on_fmv(fmv::player(game_dir, frames, audio_buffer, inputs));
     }
-    if let Some(hook) = on_vblank {
-        rt.on_vblank(hook);
-    }
+    rt.on_vblank(live_display(config, on_vblank, art));
     rt.run(elf.entry)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aspect_parsing_handles_ratios_decimals_and_invalid_values() {
-        assert!((parse_aspect("16:9").unwrap() - 16.0 / 9.0).abs() < 1e-6);
-        assert!((parse_aspect("4:3").unwrap() - 4.0 / 3.0).abs() < 1e-6);
-        assert!((parse_aspect(" 21 : 9 ").unwrap() - 21.0 / 9.0).abs() < 1e-6);
-        assert!((parse_aspect("1.6").unwrap() - 1.6).abs() < 1e-6);
-        assert_eq!(parse_aspect("100:1"), Some(4.0));
-        assert_eq!(parse_aspect("1:10"), Some(0.5));
-        assert_eq!(parse_aspect("16:0"), None);
-        assert_eq!(parse_aspect("0"), None);
-        assert_eq!(parse_aspect("-4:3"), None);
-        assert_eq!(parse_aspect("wide"), None);
-    }
 }

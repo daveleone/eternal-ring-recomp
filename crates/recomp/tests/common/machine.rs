@@ -5,7 +5,7 @@
 
 use super::asm::{BASE, at};
 use recomp::analysis::{self, Analysis, Code, Function};
-use recomp::codegen::{self, Options};
+use recomp::codegen::{self, Hook, Options};
 use recomp::config::Recomp;
 use std::collections::BTreeMap;
 use std::ops::Index;
@@ -14,9 +14,9 @@ use std::process::Command;
 
 pub struct Program {
     words: Vec<u32>,
-    /// Function start -> runtime name. The harness's `rt_hook` sets $v0 to the
-    /// hook's address and $v1 to the length of its name.
-    hooks: BTreeMap<u32, String>,
+    /// Function start -> hook. The harness's `rt_hook` sets $v0 to the hook's
+    /// address and $v1 to the length of its name.
+    hooks: BTreeMap<u32, Hook>,
     /// `None`: found by the recompiler's analysis.
     function_starts: Option<Vec<usize>>,
     /// The words after these are data, loaded into RAM at their address.
@@ -100,7 +100,13 @@ impl Program {
 
     /// Replaces the function starting at instruction `index` with a hook.
     pub fn hook(mut self, index: usize, name: &str) -> Self {
-        self.hooks.insert(at(index), name.to_string());
+        self.hooks.insert(at(index), Hook { name: name.to_string(), before: false });
+        self
+    }
+
+    /// Calls a hook on entry to the function starting at instruction `index`.
+    pub fn hook_before(mut self, index: usize, name: &str) -> Self {
+        self.hooks.insert(at(index), Hook { name: name.to_string(), before: true });
         self
     }
 

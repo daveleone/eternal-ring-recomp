@@ -21,6 +21,18 @@ fn call_to_a_hooked_function_reaches_the_runtime() {
 }
 
 #[test]
+fn a_hook_before_runs_then_the_function_goes_on() {
+    // Function 4 adds to what the hook left in $v1, then loops back to its
+    // start once: the hook runs on entry only.
+    let code = [jal(4), nop(), jr(RA), nop(), addiu(V1, V1, 1), bne(V1, A0, 5, 4), nop(), jr(RA), nop()];
+    let p = Program::with_functions(&code, &[0, 4]).hook_before(4, "player").build("hook_before");
+    assert_eq!(p.code().matches("rt_hook(ctx, 0u)").count(), 1, "{}", p.code());
+
+    let r = p.run(&State::default().reg(A0, "player".len() as u64 + 2));
+    assert_eq!((r[V0], r[V1]), (u64::from(at(4)), "player".len() as u64 + 2));
+}
+
+#[test]
 fn call_through_a_pointer_reaches_the_hook() {
     let target = at(6);
     let code = [
