@@ -2,6 +2,7 @@
 
 use super::memory::{self, Swizzle, psm};
 use super::{Gs, PageSet};
+use crate::{Ctx, Runtime};
 
 const PMODE: u32 = 0x1200_0000;
 const SMODE2: u32 = 0x1200_0020;
@@ -116,6 +117,24 @@ fn rgba(format: u32, value: u32) -> u32 {
     }
 }
 
+/// Replaces libgraph's `sceGsSetHalfOffset(draw, offset_x, offset_y, field)`.
+///
+/// On an interlaced CRT the original adds `+8` subpixels (half a row) to
+/// `XYOFFSET.OFY` on odd fields to counter odd scanlines landing half a row
+/// lower. On a progressive monitor that shift is uncompensated and shakes the
+/// image vertically, so this always writes the unshifted integer offset.
+pub fn set_half_offset(ctx: &mut Ctx, rt: &mut Runtime) {
+    let draw = ctx.arg(0);
+    let offset_x = ctx.arg(1) as i16 as i64;
+    let offset_y = ctx.arg(2) as i16 as i64;
+    let scissor = rt.mem.read64(draw.wrapping_add(48));
+    let half_w = (((scissor >> 16) & 0x7FF) + 1) >> 1;
+    let half_h = (((scissor >> 48) & 0x7FF) + 1) >> 1;
+    let ofx = ((offset_x as u64).wrapping_sub(half_w) << 4) & 0xFFFF;
+    let ofy = ((offset_y as u64).wrapping_sub(half_h) << 4) & 0xFFFF;
+    rt.mem.write64(draw.wrapping_add(32), (ofy << 32) | ofx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +223,25 @@ mod tests {
     fn sixteen_bit_pixels_widen_to_eight() {
         assert_eq!(rgba(psm::CT16, 0x7FFF), 0xFFFF_FFFF);
         assert_eq!(rgba(psm::CT16, 0x001F), 0xFF00_00FF);
+    }
+
+    #[test]
+    fn half_offset_hook_keeps_integer_offset_on_both_fields() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        let draw = 0x0020_2B60u32;
+        // SCISSOR for 640x224: SCAX1 = 639, SCAY1 = 223.
+        rt.mem.write64(draw + 48, (639u64 << 16) | (223u64 << 48));
+        for field in [0u64, 1u64] {
+            let mut ctx = Ctx::new();
+            ctx.gpr[4].lo = u64::from(draw);
+            ctx.gpr[5].lo = 2048;
+            ctx.gpr[6].lo = 2048;
+            ctx.gpr[7].lo = field;
+            set_half_offset(&mut ctx, &mut rt);
+            let xyoffset = rt.mem.read64(draw + 32);
+            let ofx = xyoffset & 0xFFFF;
+            let ofy = (xyoffset >> 32) & 0xFFFF;
+            assert_eq!((ofx, ofy), ((2048 - 320) << 4, (2048 - 112) << 4), "field {field}");
+        }
     }
 }

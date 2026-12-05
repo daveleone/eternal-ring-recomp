@@ -80,3 +80,9 @@ runtime = "tty_write"
 [[hook]]
 address = 0x001C4FF0
 runtime = "fmv_play"
+
+# libgraph's interlace half-pixel vertical offset (sceGsSetHalfOffset): skipped
+# on odd fields so a progressive display does not shake vertically.
+[[hook]]
+address = 0x001CFAD8
+runtime = "gs_set_half_offset"
