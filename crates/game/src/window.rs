@@ -10,6 +10,7 @@ use crate::controls::Keyboard;
 use crate::fps::{FlipDetector, FpsMeter};
 use crate::fxaa::{OVERLAY_SHADER, PRESENT_SHADER};
 use crate::game_art::GameArt;
+use crate::gamepad::{Gamepads, Rumble};
 use crate::menu::{FPS_BADGE_H, FPS_BADGE_W, MENU_H, MENU_W, MenuEffect, OptionsMenu, render_fps_badge};
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
@@ -81,7 +82,7 @@ type GameStart = Box<dyn FnOnce(VblankHook, FrameSender, GpuContext) -> Result<(
 pub fn run(
     controls: Keyboard,
     config: Arc<SharedConfig>,
-    gamepad: Arc<Input>,
+    gamepads: Gamepads,
     pause_menu: Arc<PauseMenuBridge>,
     art: Arc<OnceLock<GameArt>>,
     level: Arc<Level>,
@@ -98,7 +99,8 @@ pub fn run(
         screen,
         proxy,
         config,
-        gamepad,
+        gamepad: gamepads.input,
+        rumble: gamepads.rumble,
         pause_menu,
         last_pad_buttons: 0,
         game: Some(Box::new(game)),
@@ -159,6 +161,7 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     config: Arc<SharedConfig>,
     gamepad: Arc<Input>,
+    rumble: Arc<Rumble>,
     pause_menu: Arc<PauseMenuBridge>,
     last_pad_buttons: u16,
     game: Option<GameStart>,
@@ -184,12 +187,14 @@ impl App {
             self.menu.open();
         }
         self.pause_menu.set_menu_open(true);
+        self.rumble.set_menu_open(true);
     }
 
     fn finish_menu_action(&mut self, window: &Window, effect: MenuEffect) {
         self.apply_effect(window, effect);
         if !self.menu.is_open() {
             self.pause_menu.set_menu_open(false);
+            self.rumble.set_menu_open(false);
             if std::mem::take(&mut self.recapture_on_close) && self.config.snapshot().controls.modern {
                 self.controls.set_captured(window, true);
             }
@@ -308,7 +313,10 @@ impl ApplicationHandler<Wake> for App {
         let Some(window) = self.window.clone() else { return };
         match event {
             // The game thread cannot be stopped: end the process with it.
-            WindowEvent::CloseRequested => std::process::exit(0),
+            WindowEvent::CloseRequested => {
+                self.rumble.stop();
+                std::process::exit(0)
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
@@ -399,6 +407,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.level.set_focused(focused);
+                self.rumble.set_focused(focused);
                 if !focused {
                     self.recapture_on_close = false;
                     self.controls.release(&window);

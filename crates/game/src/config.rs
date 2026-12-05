@@ -424,6 +424,8 @@ pub struct ControlsConfig {
     pub invert_stick_y: bool,
     #[serde(serialize_with = "short_f32")]
     pub stick_deadzone: f32,
+    /// Lets the game vibrate the gamepad.
+    pub rumble: bool,
     pub bindings: KeyBindings,
 }
 
@@ -436,6 +438,7 @@ impl Default for ControlsConfig {
             stick_sensitivity: 1.0,
             invert_stick_y: false,
             stick_deadzone: 0.2,
+            rumble: true,
             bindings: KeyBindings::default(),
         }
     }
@@ -741,6 +744,7 @@ mod tests {
         config.display.res_scale = 3;
         config.controls.mouse_sensitivity = 0.2;
         config.controls.invert_stick_y = true;
+        config.controls.rumble = false;
         config.controls.bindings.set(Action::Cross, KeyCode::Space);
         config.audio = AudioConfig { volume: 35, mute_in_background: true };
         let text = toml::to_string_pretty(&config).unwrap();
@@ -759,6 +763,7 @@ mute_in_background = true"
         assert!(text.contains("anisotropy = \"8x\""), "{text}");
         assert!(text.contains("vsync = false\n"), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
+        assert!(text.contains("rumble = false\n"), "{text}");
         assert!(text.contains("cross = \"Space\""), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
@@ -789,6 +794,9 @@ mute_in_background = true"
         assert_eq!(config.display.aspect, AspectPreset::Ratio16x9);
         assert_eq!(config.controls.bindings.get(Action::Cross), KeyCode::KeyJ);
         assert_eq!(config.controls.bindings.get(Action::L1), KeyCode::Digit3);
+        assert!(config.controls.rumble, "settings from before rumble turn it on");
+        std::fs::write(&path, "[controls]\nrumble = false\n").unwrap();
+        assert!(!Config::read(&path).controls.rumble);
         std::fs::write(&path, "display = [").unwrap();
         assert_eq!(Config::read(&path), Config::default());
         let _ = std::fs::remove_dir_all(dir);

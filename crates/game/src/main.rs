@@ -18,7 +18,7 @@ use runtime::gs::Gs;
 use runtime::mem::Memory;
 use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
-use runtime::sif::pad::Input;
+use runtime::sif::pad::{Input, Rumble};
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
@@ -80,9 +80,10 @@ fn main() -> Result<()> {
         );
     }
     let config = SharedConfig::load(config::default_path());
-    let (gamepad, sticks) = gamepad::spawn(config.clone());
+    let gamepads = gamepad::spawn(config.clone());
+    let (gamepad, sticks, rumble) = (gamepads.input.clone(), gamepads.steering.clone(), gamepads.rumble.motors());
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, vec![gamepad], vec![sticks], config);
+        return run(None, vec![gamepad], vec![sticks], rumble, config);
     }
     let pause_menu = PauseMenuBridge::new();
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
@@ -92,17 +93,27 @@ fn main() -> Result<()> {
     let rt_art = art.clone();
     let level = audio::Level::new(config.clone());
     let rt_level = level.clone();
-    window::run(controls, config.clone(), gamepad.clone(), pause_menu, art, level, move |on_vblank, frames, gpu| {
-        let frontend = Frontend {
-            on_vblank,
-            frames,
-            gpu,
-            pause_menu: rt_pause_menu,
-            art: ArtLoader::new(rt_art),
-            level: rt_level,
-        };
-        run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], config)
-    })
+    let outcome = window::run(
+        controls,
+        config.clone(),
+        gamepads.clone(),
+        pause_menu,
+        art,
+        level,
+        move |on_vblank, frames, gpu| {
+            let frontend = Frontend {
+                on_vblank,
+                frames,
+                gpu,
+                pause_menu: rt_pause_menu,
+                art: ArtLoader::new(rt_art),
+                level: rt_level,
+            };
+            run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], rumble, config)
+        },
+    );
+    gamepads.rumble.stop();
+    outcome
 }
 
 struct Frontend {
@@ -155,6 +166,7 @@ fn run(
     frontend: Option<Frontend>,
     inputs: Vec<Arc<Input>>,
     steering: Vec<Arc<Steering>>,
+    rumble: Arc<Rumble>,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
     let (on_vblank, frames, gpu, pause_menu, art, level) = match frontend {
@@ -212,6 +224,7 @@ fn run(
     for s in steering {
         rt.player.connect(s);
     }
+    rt.sif.pad.set_rumble(rumble);
     let (audio_buffer, _audio) = if let Some(level) = level {
         let buffer = Arc::new(AudioBuffer::default());
         let output = audio::open(buffer.clone(), level);

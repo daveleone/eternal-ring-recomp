@@ -2,7 +2,7 @@
 //! of these; the recompiler then emits a stub that calls `rt_hook`, or with
 //! `before = true` calls it on entry to the translated function.
 
-use crate::{Ctx, Runtime, fmv, gs, pause_menu, player, sif, tty, widescreen_ui};
+use crate::{Ctx, Runtime, fmv, frustum, gs, pause_menu, player, sif, tty, widescreen_ui};
 
 /// Runs in place of the game's function; the game's caller resumes when it
 /// returns. Arguments and results are in `Ctx`, as for the original. A hook
@@ -18,6 +18,9 @@ const HOOKS: &[(&str, Hook)] = &[
     ("gs_set_half_offset", gs::set_half_offset),
     ("gs_view_screen_matrix", gs::view_screen_matrix),
     ("gs_set_fov", gs::set_fov),
+    ("frustum_cull_map", frustum::cull_map),
+    ("frustum_cull_prop", frustum::cull_prop),
+    ("frustum_cull_object", frustum::cull_object),
     ("player_update", player::update),
     ("pause_menu", pause_menu::tick),
     ("ui_text_enter", widescreen_ui::text_enter),

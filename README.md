@@ -48,7 +48,8 @@ cargo xtask run
 ## Controls
 
 A DualShock 2 in the first controller port. Any gamepad works through [gilrs](https://crates.io/crates/gilrs);
-the last one used drives the controller, its buttons as on a DualShock 2.
+the last one used drives the controller, its buttons as on a DualShock 2. When the game
+rumbles the DualShock 2, that gamepad rumbles too, if it can (the Rumble setting turns it off).
 
 Modern controls are on by default. The left stick, or WASD, walks and strafes; the
 right stick, or the mouse, looks around smoothly. Click the window to capture the
@@ -73,7 +74,7 @@ Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
 resolution, aspect ratio, widescreen HUD (Anchored / 4:3 Safe / Stretched),
 field of view 75%–135%, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
 anisotropic filtering up to 16×, scaling filter, VSync, FPS counter; Controls: scheme, mouse/stick sensitivity, invert Y,
-deadzone, key remapping; Audio: master volume, mute in background). The menu
+deadzone, rumble, key remapping; Audio: master volume, mute in background). The menu
 draws with the game's own font and menu art once the game has loaded them. F1 releases mouse capture without opening the menu, and
 F11 or Alt+Enter toggles borderless fullscreen.
 

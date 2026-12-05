@@ -370,3 +370,12 @@
 - [x] PC Options Display tab gains Widescreen HUD, Field of View, Anisotropic
   Filtering and VSync rows, saved in `settings.toml`; option descriptions
   word-wrap inside the menu frame
+- [x] Rumble: PADMAN keeps the `scePadSetActAlign` alignment and maps
+  `scePadSetActDirect` onto the small (on/off) and large (0–255) motors, which
+  play on the active gamepad through gilrs force feedback. Stops on pad close,
+  focus loss, the PC Options menu and exit; a Controls tab toggle turns it off
+- [x] Widescreen/FOV frustum culling (`crates/runtime/src/frustum.rs`): hooks
+  the EE map chunk (0x0010FF30), static prop (0x00110198) and dynamic object
+  (0x00110418) cullers to widen their 4:3 screen-space bounds, near-camera
+  bypass radii and behind-camera tolerances symmetrically for Hor+ widescreen
+  and higher FOV so edge geometry does not pop out
