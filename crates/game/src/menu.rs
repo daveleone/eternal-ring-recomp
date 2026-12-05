@@ -668,7 +668,7 @@ impl OptionsMenu {
             row_description(cur_row, &cfg)
         };
         canvas.draw_text_er(BOX_X + 28, DESC_Y + 18, &tag, 2, [242, 232, 74, 255]);
-        canvas.draw_text_er(BOX_X + 28, DESC_Y + 56, desc, 1, [238, 238, 238, 255]);
+        canvas.draw_text_er_wrapped(BOX_X + 28, DESC_Y + 56, BOX_W - 56, desc, 1, [238, 238, 238, 255]);
 
         // Bottom PlayStation-styled footer prompt strip.
         draw_footer(&mut canvas, tab, rebinding.is_some());
@@ -807,15 +807,14 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         RowKind::HudAspect => (
             format!("[{}]", cfg.display.hud_aspect.label()),
             match cfg.display.hud_aspect {
-                HudAspectPreset::Anchored => "Un-stretches 2D UI and anchors HUD panels to the widescreen edges.",
-                HudAspectPreset::Centered => "Keeps 2D menus and HUD aspect-correct inside the centered 4:3 area.",
-                HudAspectPreset::Stretched => "Original 2D presentation stretched to fill the widescreen frame.",
+                HudAspectPreset::Anchored => "Keeps 2D UI aspect-correct; anchors HUD to edges.",
+                HudAspectPreset::Centered => "Keeps 2D menus and HUD in the centered 4:3 area.",
+                HudAspectPreset::Stretched => "Stretches 2D UI to fill the widescreen frame.",
             },
         ),
-        RowKind::FieldOfView => (
-            format!("[{:.0}%]", cfg.display.fov_scale * 100.0),
-            "Widens or narrows the 3D camera field of view (100% is original).",
-        ),
+        RowKind::FieldOfView => {
+            (format!("[{:.0}%]", cfg.display.fov_scale * 100.0), "Adjusts the 3D camera field of view (100% base).")
+        }
         RowKind::InternalScale => {
             let s = cfg.display.res_scale;
             (format!("[{s}x ({}x{})]", 640 * s, 224 * s), "Changes the internal 3D rendering resolution.")
@@ -829,10 +828,9 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
                 AntiAliasing::Msaa4xFxaa => "Combines 4x hardware MSAA with FXAA.",
             },
         ),
-        RowKind::AnisotropicFiltering => (
-            format!("[{}]", cfg.display.anisotropy.label()),
-            "Sharpens distant angled floors and walls with hardware mipmaps.",
-        ),
+        RowKind::AnisotropicFiltering => {
+            (format!("[{}]", cfg.display.anisotropy.label()), "Sharpens angled floors and walls with mipmaps.")
+        }
         RowKind::SharpFilter => {
             if cfg.display.sharp_filter {
                 ("[Sharp]".into(), "Uses nearest-neighbor scaling for crisp pixels.")
@@ -842,7 +840,7 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         }
         RowKind::Vsync => (
             if cfg.display.vsync { "[ON]".into() } else { "[OFF]".into() },
-            "Synchronises window presentation with your monitor refresh rate.",
+            "Syncs window frames with your monitor refresh.",
         ),
         RowKind::ShowFps => (
             if cfg.display.show_fps { "[ON]".into() } else { "[OFF]".into() },
@@ -1557,6 +1555,34 @@ impl Canvas<'_> {
         self.draw_text_er(cx - w / 2, y, text, spacing, c);
     }
 
+    /// Draws `text` inside `max_width`, wrapping at word boundaries onto a
+    /// second line (nudged slightly up) if a single line would overflow.
+    fn draw_text_er_wrapped(&mut self, x: i32, y: i32, max_width: i32, text: &str, spacing: i32, c: [u8; 4]) {
+        if self.text_width_er(text, spacing) <= max_width {
+            self.draw_text_er(x, y, text, spacing, c);
+            return;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            let candidate = if cur.is_empty() { word.to_owned() } else { format!("{cur} {word}") };
+            if !cur.is_empty() && self.text_width_er(&candidate, spacing) > max_width {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+            } else {
+                cur = candidate;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        let start_y = y - 10;
+        let pitch = 24;
+        for (i, line) in lines.iter().take(2).enumerate() {
+            self.draw_text_er(x, start_y + (i as i32) * pitch, line, spacing, c);
+        }
+    }
+
     /// Standard 1x 8×12 text for compact labels (footer, MIN/MAX, FPS badge).
     fn draw_text(&mut self, mut x: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
         if let Some(art) = self.art {
@@ -1868,5 +1894,50 @@ mod tests {
 
         menu.handle_pad(button::R1);
         assert_eq!(menu.tab, Tab::Display);
+    }
+
+    #[test]
+    fn all_row_descriptions_fit_inside_the_description_box() {
+        let art = GameArt::read(&game_art::fake::fake_game()).unwrap();
+        let mut pixels = vec![0; (MENU_W * MENU_H * 4) as usize];
+        let max_w = BOX_W - 56;
+        let mut configs = vec![Config::default()];
+        for preset in HudAspectPreset::ALL {
+            let mut c = Config::default();
+            c.display.hud_aspect = preset;
+            configs.push(c);
+        }
+        for aa in AntiAliasing::ALL {
+            let mut c = Config::default();
+            c.display.anti_aliasing = aa;
+            configs.push(c);
+        }
+        for fullscreen in [false, true] {
+            let mut c = Config::default();
+            c.display.fullscreen = fullscreen;
+            c.display.sharp_filter = fullscreen;
+            c.display.vsync = fullscreen;
+            c.display.show_fps = fullscreen;
+            c.controls.modern = fullscreen;
+            configs.push(c);
+        }
+
+        for art_opt in [None, Some(&art)] {
+            let canvas =
+                Canvas { width: MENU_W as i32, height: MENU_H as i32, pixels: &mut pixels, art: art_opt, tick: 0 };
+            for rows in [DISPLAY_ROWS, CONTROLS_ROWS, AUDIO_ROWS] {
+                for &row in rows {
+                    for cfg in &configs {
+                        let (_, desc) = row_description(row, cfg);
+                        let w = canvas.text_width_er(desc, 1);
+                        assert!(
+                            w <= max_w,
+                            "description {desc:?} width {w} exceeds {max_w} (art={})",
+                            art_opt.is_some()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
