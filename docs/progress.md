@@ -347,3 +347,26 @@
   FPS counter, sensitivity / invert Y / deadzone tuning, full key remapping,
   and an Audio tab (master volume, mute in background) with keyboard, mouse,
   and gamepad navigation
+- [x] Anisotropic filtering with mipmaps (`Off`/`2x`/`4x`/`8x`/`16x`,
+  `ER_ANISOTROPY`): decoded textures in the GPU GS's cache get a generated
+  mipmap chain, and bilinear `REPEAT`/`CLAMP` textures sample with
+  `textureSampleGrad` when AF is on. AF off, point filtering,
+  `REGION_CLAMP`/`REGION_REPEAT` and render-target sampling keep the exact
+  PS2 `textureLoad` path
+- [x] Widescreen 2D/HUD aspect (`crates/runtime/src/widescreen_ui.rs`,
+  `ER_HUD_ASPECT`): `before = true` hooks on the UI emitters, the text helpers
+  (0x00177858, 0x00178028) and the scratchpad GIF Path 3 send (0x00104478)
+  rewrite the X coordinates of UI sprites. `Anchored` (default) keeps 2D art
+  aspect-correct and pins the HUD to the screen edges, `4:3 Safe` keeps menus
+  and HUD in the centred 4:3 area, `Stretched` leaves them stretched.
+  Full-width fades, clears, letterbox bars and EE-projected 3D effects are left
+  alone, and sprites pushed fully off-screen are culled
+- [x] Live field-of-view slider (75%–135%, default 100%, `ER_FOV` as a
+  multiplier such as `1.2`): scales the `sceVu0ViewScreenMatrix`, dynamic FOV
+  and active view-screen matrices on top of the Hor+ aspect correction, without
+  drift when aspect or FOV change live
+- [x] Live VSync toggle (`ER_VSYNC=0` turns it off): reconfigures the swapchain
+  between `Fifo` and `Immediate`, falling back to `Mailbox` or `FifoRelaxed`
+- [x] PC Options Display tab gains Widescreen HUD, Field of View, Anisotropic
+  Filtering and VSync rows, saved in `settings.toml`; option descriptions
+  word-wrap inside the menu frame
