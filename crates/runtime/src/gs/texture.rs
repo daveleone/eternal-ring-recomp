@@ -158,6 +158,7 @@ enum Format {
     Rgb16,
 }
 
+#[derive(Clone)]
 pub struct Texture {
     at: Swizzle,
     format: Format,
@@ -183,9 +184,15 @@ impl Texture {
             min: min as i32 & 0x3FF,
             max: max as i32 & 0x3FF,
         };
-        let k = f32::from(((tex1 >> 32) as i16) << 4 >> 4) / 16.0;
-        let lod = if tex1 & 1 != 0 { k } else { (1.0 / q.abs()).log2() * (1 << ((tex1 >> 19) & 3)) as f32 + k };
-        let bilinear = if lod > 0.0 { matches!((tex1 >> 6) & 7, 1 | 3 | 5) } else { tex1 & (1 << 5) != 0 };
+        let mag = tex1 & (1 << 5) != 0;
+        let min = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
+        let bilinear = if mag == min {
+            mag
+        } else {
+            let k = f32::from(((tex1 >> 32) as i16) << 4 >> 4) / 16.0;
+            let lod = if tex1 & 1 != 0 { k } else { (1.0 / q.abs()).log2() * (1 << ((tex1 >> 19) & 3)) as f32 + k };
+            if lod > 0.0 { min } else { mag }
+        };
         let psm = (tex0 >> 20) as u32 & 0x3F;
         let format = match psm::bits(psm) {
             _ if indexed(psm) && (tex0 >> 51) as u32 & 0xF == psm::CT32 => Format::Clut32,

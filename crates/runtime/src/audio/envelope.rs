@@ -153,6 +153,10 @@ impl Volume {
         self.level
     }
 
+    pub fn is_sweeping(&self) -> bool {
+        self.reg & SWEEP != 0
+    }
+
     /// One sample's worth of a sweep: the level to scale by.
     pub fn step(&mut self) -> i32 {
         if self.reg & SWEEP == 0 {

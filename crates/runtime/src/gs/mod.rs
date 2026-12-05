@@ -81,6 +81,10 @@ pub struct Gs {
     queued: usize,
     /// Shared with the drawing threads: a load while they draw copies it.
     clut: Arc<Clut>,
+    /// Cached Draw state for the current GS registers: `(attributes, q_key, draw)`.
+    draw_cache: Option<(u64, u32, Draw)>,
+    /// Whether `draw_cache` has already been pushed into the current `batch.draws`.
+    draw_pushed: bool,
     batch: Batch,
     /// The batch the drawing threads have.
     drawing: Option<(Running, Arc<Work>)>,
@@ -113,6 +117,8 @@ impl Default for Gs {
             queue: [Vertex::default(); 3],
             queued: 0,
             clut: Arc::default(),
+            draw_cache: None,
+            draw_pushed: false,
             batch: Batch::default(),
             drawing: None,
             spare: None,
@@ -165,6 +171,24 @@ impl Gs {
             return;
         };
         *slot = value;
+        if !matches!(
+            r,
+            reg::PRIM
+                | reg::RGBAQ
+                | reg::ST
+                | reg::UV
+                | reg::XYZF2
+                | reg::XYZ2
+                | reg::XYZF3
+                | reg::XYZ3
+                | reg::FOG
+                | reg::HWREG
+                | reg::SIGNAL
+                | reg::FINISH
+        ) {
+            self.draw_cache = None;
+            self.draw_pushed = false;
+        }
         match r {
             reg::PRIM => self.queued = 0,
             reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => self.vertex(r, value),
@@ -307,8 +331,22 @@ impl Gs {
             let attributes = if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { self.reg(reg::PRMODE) };
             self.log_primitive(kind, attributes);
             let q = self.queue[needed - 1].q;
+            let q_key = if attributes & (1 << 4) != 0 {
+                let context = ((attributes >> 9) & 1) as u8;
+                let tex1 = self.reg(reg::TEX1_1 + context);
+                let mag = tex1 & (1 << 5) != 0;
+                let min = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
+                if mag == min || tex1 & 1 != 0 { 0 } else { q.to_bits() }
+            } else {
+                0
+            };
+            let reused = self.draw_cache.as_ref().is_some_and(|&(a, qk, _)| a == attributes && qk == q_key);
+            if !reused {
+                self.draw_cache = Some((attributes, q_key, Draw::new(&self.regs, attributes, q)));
+                self.draw_pushed = false;
+            }
             let vertices = [self.queue[0], self.queue[1], self.queue[2]];
-            self.draw(Queued { draw: Draw::new(&self.regs, attributes, q), kind, vertices, clut: 0 });
+            self.draw(kind, vertices);
         }
         match kind {
             2 => (self.queue[0], self.queued) = (self.queue[1], 1),
@@ -344,17 +382,19 @@ impl Gs {
 
     /// Queues a primitive, drawing the batch first if the two would touch
     /// each other's texture.
-    fn draw(&mut self, mut primitive: Queued) {
-        let Some(rows) = primitive.draw.rows(primitive.kind, &primitive.vertices) else { return };
-        let f = primitive.draw.footprint;
+    fn draw(&mut self, kind: u64, vertices: [Vertex; 3]) {
+        let cached = &self.draw_cache.as_ref().expect("populated by vertex").2;
+        let Some(rows) = cached.rows(kind, &vertices) else { return };
+        let f = cached.footprint;
         let written = [Some(f.frame), f.depth];
         let written = written.iter().flatten();
         if f.texture.is_some_and(|t| written.clone().any(|&w| overlaps(t, w))) {
             // It samples what it draws: on one thread, in order.
+            let draw = cached.clone();
             self.flush();
             written.for_each(|&w| self.changed.add(w));
             let to = Target { mem: &self.mem, clut: &self.clut, rows: Rows::ALL };
-            return primitive.draw.primitive(to, primitive.kind, &primitive.vertices);
+            return draw.primitive(to, kind, &vertices);
         }
         let b = &self.batch;
         if f.texture.is_some_and(|t| b.written.iter().any(|&w| overlaps(t, w)))
@@ -362,6 +402,7 @@ impl Gs {
         {
             self.submit();
         }
+        let cached = &self.draw_cache.as_ref().expect("populated by vertex").2;
         let b = &mut self.batch;
         // Either can make an upload going on wait.
         if let Some(t) = f.texture
@@ -383,7 +424,11 @@ impl Gs {
         if !b.cluts.last().is_some_and(|c| Arc::ptr_eq(c, &self.clut)) {
             b.cluts.push(self.clut.clone());
         }
-        primitive.clut = b.cluts.len() as u32 - 1;
+        if !self.draw_pushed {
+            b.draws.push(cached.clone());
+            self.draw_pushed = true;
+        }
+        let primitive = Queued { draw: b.draws.len() as u32 - 1, kind, vertices, clut: b.cluts.len() as u32 - 1 };
         b.queued.push(primitive);
         if b.queued.len() >= BATCH || b.read.len() + b.written.len() > 64 {
             self.submit();
@@ -405,6 +450,7 @@ impl Gs {
             return;
         }
         self.finish_drawing();
+        self.draw_pushed = false;
         let batch = std::mem::replace(&mut self.batch, self.spare.take().unwrap_or_default());
         // The fullest bins first, so that no thread is left with a big one at the end.
         let mut order: Vec<usize> = (0..BINS).filter(|&i| !batch.bins[i].is_empty()).collect();
@@ -428,6 +474,7 @@ impl Gs {
                 batch.read.clear();
                 batch.written.clear();
                 batch.cluts.clear();
+                batch.draws.clear();
                 self.spare = Some(batch);
             }
         }
@@ -469,7 +516,8 @@ const BIN_ROWS: usize = 4;
 const BINS: usize = 2048 / BIN_ROWS;
 
 struct Queued {
-    draw: Draw,
+    /// Index into `Batch::draws`.
+    draw: u32,
     kind: u64,
     vertices: [Vertex; 3],
     /// Which of the batch's CLUTs it draws with.
@@ -490,6 +538,8 @@ struct Batch {
     /// The CLUT entries the queued primitives draw with, as they were when
     /// each was queued.
     cluts: Vec<Arc<Clut>>,
+    /// Unique draw states used by primitives in this batch.
+    draws: Vec<Draw>,
 }
 
 /// A batch the drawing threads have.
@@ -510,7 +560,7 @@ impl Work {
             for &k in &b.bins[i] {
                 let q = &b.queued[k as usize];
                 let to = Target { mem: &self.mem, clut: &b.cluts[q.clut as usize], rows };
-                q.draw.primitive(to, q.kind, &q.vertices);
+                b.draws[q.draw as usize].primitive(to, q.kind, &q.vertices);
             }
         }
     }
@@ -568,6 +618,7 @@ impl Default for Batch {
             read: Vec::new(),
             written: Vec::new(),
             cluts: Vec::new(),
+            draws: Vec::new(),
         }
     }
 }

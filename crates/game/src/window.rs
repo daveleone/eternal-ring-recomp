@@ -229,6 +229,7 @@ struct Gpu {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     picture: Option<Picture>,
+    upload_buf: Vec<u8>,
 }
 
 struct Picture {
@@ -285,7 +286,7 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Ok(Gpu { surface, device, queue, config, pipeline, sampler, picture: None })
+        Ok(Gpu { surface, device, queue, config, pipeline, sampler, picture: None, upload_buf: Vec::new() })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -330,10 +331,14 @@ impl Gpu {
         }
         let picture = self.picture.as_mut().expect("created above");
         picture.aspect = aspect;
-        let bytes: Vec<u8> = frame.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        self.upload_buf.clear();
+        self.upload_buf.reserve(frame.pixels.len() * 4);
+        for &p in &frame.pixels {
+            self.upload_buf.extend_from_slice(&p.to_le_bytes());
+        }
         self.queue.write_texture(
             picture.texture.as_image_copy(),
-            &bytes,
+            &self.upload_buf,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * frame.width), rows_per_image: None },
             size,
         );
