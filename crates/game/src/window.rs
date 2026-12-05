@@ -97,6 +97,7 @@ pub fn run(
         game: Some(Box::new(game)),
         controls,
         menu,
+        recapture_on_close: false,
         cursor_pos: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
         window: None,
@@ -151,6 +152,7 @@ struct App {
     game: Option<GameStart>,
     controls: Keyboard,
     menu: OptionsMenu,
+    recapture_on_close: bool,
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
     window: Option<Arc<Window>>,
@@ -159,6 +161,16 @@ struct App {
 }
 
 impl App {
+    fn finish_menu_action(&mut self, window: &Window, effect: MenuEffect) {
+        self.apply_effect(window, effect);
+        if !self.menu.is_open()
+            && std::mem::take(&mut self.recapture_on_close)
+            && self.config.snapshot().controls.modern
+        {
+            self.controls.set_captured(window, true);
+        }
+    }
+
     fn apply_effect(&self, window: &Window, effect: MenuEffect) {
         if let Some(fullscreen) = effect.set_fullscreen {
             window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
@@ -303,18 +315,15 @@ impl ApplicationHandler<Wake> for App {
                             );
                             if !repeat || allow_repeat {
                                 let eff = self.menu.handle_key(code);
-                                self.apply_effect(&window, eff);
+                                self.finish_menu_action(&window, eff);
                                 window.request_redraw();
                             }
                         }
                         return;
                     }
-                    // F9/F10 always opens the PC options menu; Esc opens it when mouse is not captured.
-                    if pressed
-                        && !repeat
-                        && (matches!(code, KeyCode::F9 | KeyCode::F10)
-                            || (code == KeyCode::Escape && !self.controls.is_captured()))
-                    {
+                    // Esc, F9 or F10 opens the PC options menu immediately (releasing mouse capture if active).
+                    if pressed && !repeat && matches!(code, KeyCode::Escape | KeyCode::F9 | KeyCode::F10) {
+                        self.recapture_on_close = self.controls.is_captured();
                         self.controls.release(&window);
                         self.last_pad_buttons = self.gamepad.get().buttons;
                         self.menu.open();
@@ -361,7 +370,10 @@ impl ApplicationHandler<Wake> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(false) => self.controls.release(&window),
+            WindowEvent::Focused(false) => {
+                self.recapture_on_close = false;
+                self.controls.release(&window);
+            }
             WindowEvent::RedrawRequested => {
                 if self.menu.is_open() {
                     let buttons = self.gamepad.get().buttons;
@@ -369,7 +381,7 @@ impl ApplicationHandler<Wake> for App {
                     self.last_pad_buttons = buttons;
                     if newly != 0 {
                         let eff = self.menu.handle_pad(newly);
-                        self.apply_effect(&window, eff);
+                        self.finish_menu_action(&window, eff);
                     }
                 }
                 let display = self.config.snapshot().display;

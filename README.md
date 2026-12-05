@@ -67,11 +67,11 @@ menus behave as before. Keys go by position, so other layouts get the same shape
 F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
 classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 
-Press F9 (or Esc when the mouse is not captured) to open the in-game PC Options
-menu (Display: fullscreen, window resolution, aspect ratio, internal scaling 1×–4×,
-FXAA / MSAA 4× anti-aliasing, scaling filter, FPS counter; Controls: scheme, mouse/stick
-sensitivity, invert Y, deadzone, key remapping). F11 or Alt+Enter toggles
-borderless fullscreen.
+Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
+resolution, aspect ratio, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
+scaling filter, FPS counter; Controls: scheme, mouse/stick sensitivity, invert Y,
+deadzone, key remapping). F1 releases mouse capture without opening the menu, and
+F11 or Alt+Enter toggles borderless fullscreen.
 
 Settings live in `settings.toml` at the top of the checkout, or wherever `ER_CONFIG`
 points, and are saved whenever they change. The environment variables above override
