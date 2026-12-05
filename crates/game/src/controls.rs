@@ -196,7 +196,7 @@ impl Keyboard {
                 self.release(window);
                 eprintln!("[window] {}", self.describe());
             }
-            KeyCode::Escape | KeyCode::F1 if self.captured => self.set_captured(window, false),
+            KeyCode::F1 if pressed && !repeat && self.captured => self.set_captured(window, false),
             _ => match binding(code, &self.controls) {
                 Some(Binding::Button(bit)) => {
                     self.keys = if pressed { self.keys | bit } else { self.keys & !bit };
