@@ -87,6 +87,8 @@ pub struct Runtime {
     /// The kernel's threads, as coroutines.
     fibers: fibers::Fibers,
     started: Instant,
+    last_iop_sync: Option<Duration>,
+    iop_cycle_rem: u128,
 }
 
 impl Runtime {
@@ -121,6 +123,8 @@ impl Runtime {
             callbacks: VecDeque::new(),
             fibers: fibers::Fibers::default(),
             started: Instant::now(),
+            last_iop_sync: None,
+            iop_cycle_rem: 0,
         })
     }
 
@@ -128,13 +132,27 @@ impl Runtime {
         self.on_vblank = Some(Box::new(hook));
     }
 
-    fn vblank(&mut self) {
+    fn vblank(&mut self, now: Duration) {
         self.sif.pad.vblank(&mut self.mem);
-        self.sif.iop.run(iop::CLOCK_HZ / 60);
+        let cycles = self.iop_cycles(now);
+        self.sif.iop.run(cycles);
         self.sif.copy_to_ee(&mut self.mem);
         if let Some(hook) = &mut self.on_vblank {
             hook(&mut self.gs);
         }
+    }
+
+    /// IOP cycles elapsed since the previous blank, clamped to absorb stalls
+    /// without losing fractional precision.
+    fn iop_cycles(&mut self, now: Duration) -> u64 {
+        const MAX_DT: Duration = Duration::from_millis(60);
+        let Some(last) = self.last_iop_sync.replace(now) else {
+            return iop::CLOCK_HZ / 60;
+        };
+        let dt = now.saturating_sub(last).min(MAX_DT);
+        let scaled = dt.as_nanos() * u128::from(iop::CLOCK_HZ) + self.iop_cycle_rem;
+        self.iop_cycle_rem = scaled % 1_000_000_000;
+        (scaled / 1_000_000_000) as u64
     }
 
     pub fn hook(&self, index: u32) -> Option<hooks::Hook> {

@@ -19,9 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      # gilrs reads gamepads through libudev on Linux.
+      # gilrs reads gamepads through libudev and cpal uses ALSA on Linux.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
       # No game data in CI: the game crate builds without generated code.
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace

@@ -20,6 +20,7 @@ pub mod memory;
 mod printf;
 mod threads;
 
+use crate::audio::buffer::AudioBuffer;
 use crate::disc::Disc;
 use anyhow::{Context, Result};
 use cpu::{Cpu, Stop, reg};
@@ -28,10 +29,15 @@ use heap::{Heap, Place};
 use memory::{Memory, RAM_SIZE};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 use threads::{Interrupts, State, Thread, Timer};
 
 /// The IOP's clock: one instruction a cycle, here.
 pub const CLOCK_HZ: u64 = 36_864_000;
+/// IOP cycles per 48 kHz SPU2 sample (exact integer: 36,864,000 / 48,000).
+const SPU2_CYCLES_PER_SAMPLE: u64 = CLOCK_HZ / crate::audio::spu2::SAMPLE_RATE as u64;
+/// Interrupt line for the SPU2's IRQA watchpoint.
+pub(super) const SPU2_IRQ: u32 = 9;
 
 /// The kernel's return addresses: each holds a `syscall`, so the kernel
 /// hears when a function it called returns.
@@ -74,11 +80,16 @@ pub struct Iop {
     reply: Option<u32>,
     /// IOP cycles since it started.
     now: u64,
+    /// IOP cycle up to which the SPU2 has been stepped.
+    spu2_cycle: u64,
     /// Modules' SIF DMA to the EE: address, data.
     ee_writes: Vec<(u32, Vec<u8>)>,
     dma_id: u32,
     /// What cdvdman reads.
     disc: Rc<Disc>,
+    /// Where rendered 48 kHz stereo audio goes when output is enabled.
+    audio: Option<Arc<AudioBuffer>>,
+    pending_audio: Vec<[i16; 2]>,
     logged: BTreeSet<(&'static str, u16)>,
 }
 
@@ -128,9 +139,12 @@ impl Default for Iop {
             started: None,
             reply: None,
             now: 0,
+            spu2_cycle: 0,
             ee_writes: Vec::new(),
             dma_id: 0,
             disc: Rc::default(),
+            audio: None,
+            pending_audio: Vec::new(),
             logged: BTreeSet::new(),
         }
     }
@@ -141,17 +155,22 @@ impl Iop {
     pub fn run(&mut self, cycles: u64) {
         let until = self.now + cycles;
         self.run_until(until, |_| false);
+        self.flush_audio();
     }
 
     /// Runs until `done` or `until`; returns whether `done` became true.
     fn run_until(&mut self, until: u64, done: fn(&Iop) -> bool) -> bool {
         while self.now < until {
+            self.step_spu2();
             if done(self) {
                 return true;
             }
             self.fire_timers();
             self.start_dma();
             self.finish_dma();
+            if self.mem.spu2.take_irq() {
+                self.irq.pending |= 1 << SPU2_IRQ;
+            }
             self.take_interrupt();
             let next = self.next_event().unwrap_or(u64::MAX).min(until);
             if self.irq.running.is_none() && self.current.is_none() {
@@ -168,7 +187,36 @@ impl Iop {
                 Stop::Invalid(pc, w) => self.fault(&format!("invalid instruction 0x{w:08X} at 0x{pc:08X}")),
             }
         }
+        self.step_spu2();
         done(self)
+    }
+
+    /// Advances the SPU2 to match [`Self::now`] at 48 kHz.
+    fn step_spu2(&mut self) {
+        let samples = self.now.saturating_sub(self.spu2_cycle) / SPU2_CYCLES_PER_SAMPLE;
+        if samples == 0 {
+            return;
+        }
+        self.spu2_cycle += samples * SPU2_CYCLES_PER_SAMPLE;
+        let collect = self.audio.is_some();
+        for _ in 0..samples {
+            let sample = self.mem.spu2.step_sample();
+            if collect {
+                self.pending_audio.push(sample);
+            }
+        }
+        if self.mem.spu2.take_irq() {
+            self.irq.pending |= 1 << SPU2_IRQ;
+        }
+    }
+
+    fn flush_audio(&mut self) {
+        if let Some(buffer) = &self.audio
+            && !self.pending_audio.is_empty()
+        {
+            buffer.push(&self.pending_audio);
+            self.pending_audio.clear();
+        }
     }
 
     fn syscall(&mut self, pc: u32) {
@@ -301,6 +349,10 @@ impl Iop {
         self.disc = disc;
     }
 
+    pub fn set_audio_buffer(&mut self, buffer: Arc<AudioBuffer>) {
+        self.audio = Some(buffer);
+    }
+
     pub fn has_server(&self, id: u32) -> bool {
         self.servers.iter().any(|s| s.id == id)
     }
@@ -337,8 +389,10 @@ impl Iop {
                 self.module_at(self.cpu.pc),
                 if self.irq.running.is_some() { "running" } else { "idle" }
             );
+            self.flush_audio();
             return None;
         }
+        self.flush_audio();
         let at = self.reply.unwrap_or(0);
         Some(if at == 0 { Vec::new() } else { self.mem.read_bytes(at, receive_size as usize) })
     }
