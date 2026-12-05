@@ -4,6 +4,7 @@ mod controls;
 mod fmv;
 mod fps;
 mod fxaa;
+mod game_art;
 mod gamepad;
 mod menu;
 mod menu_font;
@@ -11,15 +12,17 @@ mod window;
 
 use anyhow::{Context, Result, bail};
 use config::SharedConfig;
+use game_art::ArtLoader;
 use runtime::audio::buffer::AudioBuffer;
 use runtime::gs::Gs;
+use runtime::mem::Memory;
 use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
 use runtime::sif::pad::Input;
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use window::FrameSender;
 
 #[cfg(has_vu1_code)]
@@ -85,8 +88,10 @@ fn main() -> Result<()> {
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
     let controls = controls::Keyboard::new(config.clone(), keyboard.clone(), mouse.clone());
     let rt_pause_menu = pause_menu.clone();
-    window::run(controls, config.clone(), gamepad.clone(), pause_menu, move |on_vblank, frames, gpu| {
-        let frontend = Frontend { on_vblank, frames, gpu, pause_menu: rt_pause_menu };
+    let art = Arc::new(OnceLock::new());
+    let rt_art = art.clone();
+    window::run(controls, config.clone(), gamepad.clone(), pause_menu, art, move |on_vblank, frames, gpu| {
+        let frontend = Frontend { on_vblank, frames, gpu, pause_menu: rt_pause_menu, art: ArtLoader::new(rt_art) };
         run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], true, config)
     })
 }
@@ -96,12 +101,21 @@ struct Frontend {
     frames: FrameSender,
     gpu: window::GpuContext,
     pause_menu: Arc<PauseMenuBridge>,
+    art: ArtLoader,
 }
 
-/// Applies resolution scale and MSAA changes at vblank, before the window's hook.
-fn live_display(config: Arc<SharedConfig>, mut hook: Option<VblankHook>) -> impl FnMut(&mut Gs) + 'static {
+/// Applies resolution scale and MSAA changes at vblank, and looks for the
+/// game's menu art, before the window's hook.
+fn live_display(
+    config: Arc<SharedConfig>,
+    mut hook: Option<VblankHook>,
+    mut art: Option<ArtLoader>,
+) -> impl FnMut(&mut Gs, &Memory) + 'static {
     let mut applied = None;
-    move |gs: &mut Gs| {
+    move |gs: &mut Gs, mem: &Memory| {
+        if let Some(art) = &mut art {
+            art.poll(mem);
+        }
         let generation = config.generation();
         if applied != Some(generation) {
             applied = Some(generation);
@@ -127,9 +141,9 @@ fn run(
     with_audio: bool,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
-    let (on_vblank, frames, gpu, pause_menu) = match frontend {
-        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu)),
-        None => (None, None, None, None),
+    let (on_vblank, frames, gpu, pause_menu, art) = match frontend {
+        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu), Some(f.art)),
+        None => (None, None, None, None, None),
     };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
@@ -189,6 +203,6 @@ fn run(
     if let Some(frames) = frames {
         rt.on_fmv(fmv::player(game_dir, frames, audio_buffer, inputs));
     }
-    rt.on_vblank(live_display(config, on_vblank));
+    rt.on_vblank(live_display(config, on_vblank, art));
     rt.run(elf.entry)
 }

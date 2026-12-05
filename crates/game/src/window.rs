@@ -8,6 +8,7 @@ use crate::config::SharedConfig;
 use crate::controls::Keyboard;
 use crate::fps::{FlipDetector, FpsMeter};
 use crate::fxaa::{OVERLAY_SHADER, PRESENT_SHADER};
+use crate::game_art::GameArt;
 use crate::menu::{FPS_BADGE_H, FPS_BADGE_W, MENU_H, MENU_W, MenuEffect, OptionsMenu, render_fps_badge};
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
@@ -16,7 +17,7 @@ use runtime::pause_menu::PauseMenuBridge;
 use runtime::sif::pad::Input;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -81,12 +82,13 @@ pub fn run(
     config: Arc<SharedConfig>,
     gamepad: Arc<Input>,
     pause_menu: Arc<PauseMenuBridge>,
+    art: Arc<OnceLock<GameArt>>,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
-    let menu = OptionsMenu::new(config.clone());
+    let menu = OptionsMenu::new(config.clone(), art);
     let mut app = App {
         fps: FpsMeter::new(Instant::now(), 0),
         fps_shown: None,

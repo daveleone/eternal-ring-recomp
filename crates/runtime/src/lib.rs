@@ -69,6 +69,7 @@ pub struct Callback {
 }
 
 pub type VblankHook = Box<dyn FnMut(&mut gs::Gs)>;
+type RuntimeVblankHook = Box<dyn FnMut(&mut gs::Gs, &Memory)>;
 pub type FmvHook = Box<dyn FnMut(&str)>;
 
 pub struct Runtime {
@@ -88,7 +89,7 @@ pub struct Runtime {
     pub tty: tty::Tty,
     pub player: player::Player,
     pub(crate) pause_menu: Option<Arc<pause_menu::PauseMenuBridge>>,
-    on_vblank: Option<VblankHook>,
+    on_vblank: Option<RuntimeVblankHook>,
     on_fmv: Option<FmvHook>,
     /// Queued by hooks; run when the hook returns.
     callbacks: VecDeque<Callback>,
@@ -145,7 +146,8 @@ impl Runtime {
         })
     }
 
-    pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs) + 'static) {
+    /// Runs at every vblank with the GS and a look at EE memory.
+    pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs, &Memory) + 'static) {
         self.on_vblank = Some(Box::new(hook));
     }
 
@@ -200,7 +202,7 @@ impl Runtime {
         self.sif.iop.run(cycles);
         self.sif.copy_to_ee(&mut self.mem);
         if let Some(hook) = &mut self.on_vblank {
-            hook(&mut self.gs);
+            hook(&mut self.gs, &self.mem);
         }
     }
 

@@ -5,10 +5,15 @@
 //! pure-black panels framed in notched antique-bronze double borders, pale
 //! ice-cyan labels, silver-gold arrowhead cursor, slanted ON/OFF toggles,
 //! multi-color MIN..MAX segmented gauges, and a yellow-tagged description box.
+//!
+//! Once the game has loaded its menu art, the text, title plate, cursor,
+//! ON/OFF, gauges and footer prompts are drawn with the game's own font and
+//! sprites; until then, and in tests, the built-in drawing stands in.
 
 use crate::config::{Action, AntiAliasing, AspectPreset, Config, SharedConfig, key_label};
+use crate::game_art::{self, GameArt, Image, Sprite};
 use crate::menu_font::{GLYPH_H, GLYPH_W, glyph};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use winit::keyboard::KeyCode;
 
 pub const MENU_W: u32 = 960;
@@ -42,6 +47,11 @@ const VISIBLE_ROWS: usize = 8;
 /// X position where value controls begin on each row.
 const VAL_X: i32 = 550;
 const VAL_MID_X: i32 = 716;
+
+/// The game draws its menus on a 640 × 448 frame; its art is scaled by this
+/// much to sit on this canvas as it sits on a 16:9 screen.
+const ART_SX: f32 = 1.25;
+const ART_SY: f32 = 1.2;
 
 /// Common windowed resolutions offered in the Display tab.
 const WINDOW_RESOLUTIONS: [(u32, u32); 5] = [(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
@@ -119,6 +129,8 @@ pub struct MenuEffect {
 
 pub struct OptionsMenu {
     config: Arc<SharedConfig>,
+    /// The game's font and sprites, once it has loaded them.
+    art: Arc<OnceLock<GameArt>>,
     open: bool,
     from_pause_menu: bool,
     tab: Tab,
@@ -131,9 +143,10 @@ pub struct OptionsMenu {
 }
 
 impl OptionsMenu {
-    pub fn new(config: Arc<SharedConfig>) -> Self {
+    pub fn new(config: Arc<SharedConfig>, art: Arc<OnceLock<GameArt>>) -> Self {
         OptionsMenu {
             config,
+            art,
             open: false,
             from_pause_menu: false,
             tab: Tab::Display,
@@ -531,7 +544,13 @@ impl OptionsMenu {
         let rebinding = self.rebinding;
         let from_pause = self.from_pause_menu;
 
-        let mut canvas = Canvas { width: MENU_W as i32, height: MENU_H as i32, pixels: &mut self.pixels };
+        let mut canvas = Canvas {
+            width: MENU_W as i32,
+            height: MENU_H as i32,
+            pixels: &mut self.pixels,
+            art: self.art.get(),
+            tick: self.frame,
+        };
         if from_pause {
             canvas.clear();
         } else {
@@ -809,6 +828,11 @@ fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selecte
     let inactive_grey = [76, 76, 80, 255];
 
     match row_widget(row, cfg) {
+        ValueWidget::OnOff(on) if canvas.art.is_some() => {
+            let (on_col, off_col) = if on { (active_white, inactive_grey) } else { (inactive_grey, active_white) };
+            canvas.draw_sprite(Sprite::OnOff, [0.0, 0.0, 64.0, 32.0], VAL_X + 34, y - 5, on_col);
+            canvas.draw_sprite(Sprite::OnOff, [0.0, 32.0, 64.0, 32.0], VAL_X + 204, y - 5, off_col);
+        }
         ValueWidget::OnOff(on) => {
             canvas.draw_text_slanted_bold(
                 VAL_X + 46,
@@ -867,7 +891,7 @@ fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selecte
 
 fn draw_section(canvas: &mut Canvas<'_>, y: i32, title: &str) {
     let mid = y + ROW_H / 2;
-    let text_w = Canvas::text_width_er(title, 2);
+    let text_w = canvas.text_width_er(title, 2);
     let cx = BOX_X + BOX_W / 2;
     let gap_l = cx - text_w / 2 - 18;
     let gap_r = cx + text_w / 2 + 18;
@@ -891,6 +915,23 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
         canvas.draw_text_centered(MENU_W as i32 / 2, ty, "PRESS ANY KEY TO BIND     ESC: CANCEL", 2, txt);
         return;
     }
+    let other = match tab {
+        Tab::Display => "CONTROLS",
+        Tab::Controls => "DISPLAY",
+    };
+
+    if let Some(art) = canvas.art {
+        // As the game lays out its own footer: an icon, then its word.
+        let label = [192, 192, 192, 208];
+        let white = [255; 4];
+        for (x, icon, word) in [(150, [32.0, 32.0], 32.0), (280, [32.0, 0.0], 128.0), (425, [0.0, 0.0], 144.0)] {
+            canvas.draw_sprite(Sprite::Buttons, [icon[0], icon[1], 24.0, 24.0], x, fy + 2, white);
+            canvas.draw_sprite(Sprite::Labels, [0.0, word, 128.0, 16.0], x + 35, fy + 7, label);
+        }
+        let x = 596 + canvas.draw_game_text(art, 596, fy + 6, "L1 R1 ", 0.8, white);
+        canvas.draw_game_text(art, x, fy + 6, other, 0.8, label);
+        return;
+    }
 
     let cy = fy + fh / 2;
     // D-pad SELECT
@@ -906,10 +947,6 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
     canvas.draw_text(462, ty, "RETURN", 2, txt);
 
     // Tab toggle prompt
-    let other = match tab {
-        Tab::Display => "CONTROLS",
-        Tab::Controls => "DISPLAY",
-    };
     canvas.draw_text(596, ty, &format!("[TAB / L1 R1]  {other}"), 1, [186, 178, 154, 255]);
 }
 
@@ -919,7 +956,7 @@ pub const FPS_BADGE_H: u32 = 22;
 /// The frame rate plate drawn in the corner of the game, `FPS_BADGE_W × FPS_BADGE_H` RGBA8.
 pub fn render_fps_badge(pixels: &mut [u8], fps: Option<f32>) {
     let (w, h) = (FPS_BADGE_W as i32, FPS_BADGE_H as i32);
-    let mut canvas = Canvas { width: w, height: h, pixels };
+    let mut canvas = Canvas { width: w, height: h, pixels, art: None, tick: 0 };
     canvas.fill_vgrad(0, 0, w, h, [14, 14, 12, 232], [4, 4, 4, 236]);
     canvas.draw_rect_outline(0, 0, w, h, [184, 158, 104, 255]);
     canvas.draw_rect_outline(1, 1, w - 2, h - 2, [68, 56, 34, 255]);
@@ -931,6 +968,10 @@ struct Canvas<'a> {
     width: i32,
     height: i32,
     pixels: &'a mut [u8],
+    /// Draw with the game's font and sprites when it has them.
+    art: Option<&'a GameArt>,
+    /// Frames rendered, for animation.
+    tick: u32,
 }
 
 impl Canvas<'_> {
@@ -959,6 +1000,84 @@ impl Canvas<'_> {
             self.pixels[o + ch] = ((u32::from(c[ch]) * sa + u32::from(self.pixels[o + ch]) * da) / 255) as u8;
         }
         self.pixels[o + 3] = (sa + (u32::from(self.pixels[o + 3]) * da) / 255).min(255) as u8;
+    }
+
+    /// Blends a premultiplied colour, `a` in 0..=1.
+    fn blend_premultiplied(&mut self, x: i32, y: i32, c: [f32; 3], a: f32) {
+        let o = ((y * self.width + x) * 4) as usize;
+        let keep = 1.0 - a;
+        for ch in 0..3 {
+            self.pixels[o + ch] = (c[ch] * 255.0 + f32::from(self.pixels[o + ch]) * keep).round().min(255.0) as u8;
+        }
+        self.pixels[o + 3] = (a * 255.0 + f32::from(self.pixels[o + 3]) * keep).round().min(255.0) as u8;
+    }
+
+    /// Draws `src` (x, y, w, h in texels) of `image` over `dst` (x, y, w, h),
+    /// filtered, with each channel scaled by `tint` (255 keeps it).
+    fn blit(&mut self, image: &Image, src: [f32; 4], dst: [f32; 4], tint: [u8; 4]) {
+        let [sx, sy, sw, sh] = src;
+        let [dx, dy, dw, dh] = dst;
+        if dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let tint = tint.map(|c| f32::from(c) / 255.0);
+        let (x0, x1) = (((dx - 0.5).ceil() as i32).max(0), ((dx + dw - 0.5).ceil() as i32).min(self.width));
+        let (y0, y1) = (((dy - 0.5).ceil() as i32).max(0), ((dy + dh - 0.5).ceil() as i32).min(self.height));
+        let texel = |u: i32, v: i32| {
+            let x = u.clamp(sx as i32, (sx + sw) as i32 - 1).clamp(0, image.width as i32 - 1) as u32;
+            let y = v.clamp(sy as i32, (sy + sh) as i32 - 1).clamp(0, image.height as i32 - 1) as u32;
+            let [r, g, b, a] = image.at(x, y).map(f32::from);
+            let a = a / 255.0;
+            [r * a, g * a, b * a, a]
+        };
+        for py in y0..y1 {
+            let v = sy + (py as f32 + 0.5 - dy) / dh * sh - 0.5;
+            let (v0, fv) = (v.floor() as i32, v - v.floor());
+            for px in x0..x1 {
+                let u = sx + (px as f32 + 0.5 - dx) / dw * sw - 0.5;
+                let (u0, fu) = (u.floor() as i32, u - u.floor());
+                let (t00, t10) = (texel(u0, v0), texel(u0 + 1, v0));
+                let (t01, t11) = (texel(u0, v0 + 1), texel(u0 + 1, v0 + 1));
+                let mix = |i: usize| {
+                    let top = t00[i] + (t10[i] - t00[i]) * fu;
+                    let bottom = t01[i] + (t11[i] - t01[i]) * fu;
+                    top + (bottom - top) * fv
+                };
+                let a = mix(3) * tint[3];
+                if a <= 0.0 {
+                    continue;
+                }
+                let c = [0, 1, 2].map(|i| mix(i) / 255.0 * tint[i] * tint[3]);
+                self.blend_premultiplied(px, py, c, a.min(1.0));
+            }
+        }
+    }
+
+    /// Draws part of one of the game's sprites at the game's scale.
+    fn draw_sprite(&mut self, sprite: Sprite, src: [f32; 4], x: i32, y: i32, tint: [u8; 4]) {
+        if let Some(art) = self.art {
+            let dst = [x as f32, y as f32, src[2] * ART_SX, src[3] * ART_SY];
+            self.blit(art.sprite(sprite), src, dst, tint);
+        }
+    }
+
+    /// One line in the game's font, `scale` times its usual size; returns its
+    /// width. Characters it lacks use the built-in glyphs, drawn to the same
+    /// cap height.
+    fn draw_game_text(&mut self, art: &GameArt, x: i32, y: i32, text: &str, scale: f32, c: [u8; 4]) -> i32 {
+        let (w, h) = (game_art::GLYPH_W as f32, game_art::GLYPH_H as f32);
+        let (cell_w, cell_h) = (w * ART_SX * scale, h * ART_SY * scale);
+        let mut end = x as f32;
+        for (i, ch) in text.chars().enumerate() {
+            let at = [x as f32 + i as f32 * cell_w, y as f32, cell_w, cell_h];
+            end = at[0] + cell_w;
+            match art.glyph(ch) {
+                Some(g) => self.blit(g, [0.0, 0.0, w, h], at, c),
+                None if ch != ' ' => self.blit(&fallback_glyph(ch), [0.0, 0.0, w, h], at, c),
+                None => {}
+            }
+        }
+        (end - x as f32).round() as i32
     }
 
     fn fill_backdrop(&mut self) {
@@ -1016,6 +1135,16 @@ impl Canvas<'_> {
 
     /// Eternal Ring's centered midnight-teal header banner with tricolor diamond finials.
     fn draw_header_banner(&mut self, x: i32, y: i32, w: i32, h: i32, title: &str) {
+        if let Some(art) = self.art {
+            let banner = art.sprite(Sprite::Banner);
+            let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+            let cap = 48.0 * ART_SX;
+            self.blit(banner, [0.0, 0.0, 48.0, 32.0], [fx, fy, cap, fh], [255; 4]);
+            self.blit(banner, [48.0, 0.0, 32.0, 32.0], [fx + cap, fy, fw - 2.0 * cap, fh], [255; 4]);
+            self.blit(banner, [80.0, 0.0, 48.0, 32.0], [fx + fw - cap, fy, cap, fh], [255; 4]);
+            self.draw_text_er_centered(x + w / 2, y + 7, title, 4, [218, 226, 232, 255]);
+            return;
+        }
         let half_h = h / 2;
         self.fill_vgrad(x, y, w, half_h, [26, 66, 86, 252], [11, 30, 42, 252]);
         self.fill_vgrad(x, y + half_h, w, h - half_h, [11, 30, 42, 252], [22, 56, 74, 252]);
@@ -1129,6 +1258,14 @@ impl Canvas<'_> {
 
     /// Metallic silver-gold faceted arrowhead pointer (`▸`) from Eternal Ring's Options menu.
     fn draw_arrowhead_cursor(&mut self, x0: i32, cy: i32) {
+        if self.art.is_some() {
+            // 64 frames of the game's spinning arrowhead, eight to a row.
+            let frame = (self.tick / 2) % 64;
+            let src = [(frame % 8 * 32) as f32, (frame / 8 * 32) as f32, 32.0, 32.0];
+            let y = cy - (16.0 * ART_SY) as i32;
+            self.draw_sprite(Sprite::Cursor, src, x0 - 8, y, [255; 4]);
+            return;
+        }
         let len: i32 = 24;
         for dx in 0..=len {
             let half = ((len - dx) * 9 / len).max(0);
@@ -1156,6 +1293,19 @@ impl Canvas<'_> {
 
     /// Eternal Ring's `MIN [16-segment rainbow bar] MAX` sensitivity gauge.
     fn draw_er_gauge(&mut self, x: i32, y: i32, frac: f32, dimmed: bool) {
+        if self.art.is_some() {
+            // The game's MIN..MAX plate, lit a segment at a time.
+            let (gx, gy) = (x - 6, y - 11);
+            let tint = if dimmed { [255, 255, 255, 96] } else { [255; 4] };
+            self.draw_sprite(Sprite::Gauge, [0.0, 0.0, 256.0, 32.0], gx, gy, tint);
+            let lit = (frac.clamp(0.0, 1.0) * 16.0).round() as i32;
+            for i in 0..lit {
+                let sx = gx + ((26 + i * 8) as f32 * ART_SX).round() as i32;
+                let sy = gy + (8.0 * ART_SY).round() as i32;
+                self.draw_sprite(Sprite::GaugeLit, [(i * 8) as f32, 0.0, 8.0, 16.0], sx, sy, tint);
+            }
+            return;
+        }
         let lbl = if dimmed { [88, 88, 92, 255] } else { [152, 152, 158, 255] };
         self.draw_text(x, y + 4, "MIN", 1, lbl);
 
@@ -1260,29 +1410,45 @@ impl Canvas<'_> {
         }
     }
 
-    fn text_width(text: &str, spacing: i32) -> i32 {
+    /// The game's font keeps its own spacing.
+    fn game_text_width(text: &str) -> i32 {
+        (text.chars().count() as f32 * game_art::GLYPH_W as f32 * ART_SX).round() as i32
+    }
+
+    fn text_width(&self, text: &str, spacing: i32) -> i32 {
+        if self.art.is_some() {
+            return Self::game_text_width(text);
+        }
         let count = text.chars().count() as i32;
         if count == 0 { 0 } else { count * (GLYPH_W as i32 + spacing) - spacing }
     }
 
-    fn text_width_er(text: &str, spacing: i32) -> i32 {
+    fn text_width_er(&self, text: &str, spacing: i32) -> i32 {
+        if self.art.is_some() {
+            return Self::game_text_width(text);
+        }
         let count = text.chars().count() as i32;
         let advance = (GLYPH_W as i32) * 2 - 2;
         if count == 0 { 0 } else { count * (advance + spacing) - spacing }
     }
 
     fn draw_text_centered(&mut self, cx: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
-        let w = Self::text_width(text, spacing);
+        let w = self.text_width(text, spacing);
         self.draw_text(cx - w / 2, y, text, spacing, c);
     }
 
     fn draw_text_er_centered(&mut self, cx: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
-        let w = Self::text_width_er(text, spacing);
+        let w = self.text_width_er(text, spacing);
         self.draw_text_er(cx - w / 2, y, text, spacing, c);
     }
 
     /// Standard 1x 8×12 text for compact labels (footer, MIN/MAX, FPS badge).
     fn draw_text(&mut self, mut x: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
+        if let Some(art) = self.art {
+            // Centred on the line the small text would take.
+            self.draw_game_text(art, x, y - 8, text, 1.0, c);
+            return;
+        }
         let shadow = [6, 5, 4, 210];
         for ch in text.chars() {
             let bits = glyph(ch);
@@ -1306,6 +1472,10 @@ impl Canvas<'_> {
     /// Horizontal 2-bit runs are trimmed to a centered 2-pixel stroke so stems stay
     /// slender at 2x height instead of looking blocky.
     fn draw_text_er(&mut self, mut x: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
+        if let Some(art) = self.art {
+            self.draw_game_text(art, x, y - 2, text, 1.0, c);
+            return;
+        }
         let shadow = [4, 4, 6, 200];
         let advance = (GLYPH_W as i32) * 2 - 2;
         for ch in text.chars() {
@@ -1366,6 +1536,21 @@ impl Canvas<'_> {
     }
 }
 
+/// A built-in glyph laid out like the game's: 12 × 24, capitals on rows 3 to 19.
+fn fallback_glyph(ch: char) -> Image {
+    let (w, h) = (game_art::GLYPH_W, game_art::GLYPH_H);
+    let bits = glyph(ch);
+    let pixels = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as i32 - 2, (i / w) as i32 - 2);
+            let row = (y * 2 / 3) as usize;
+            let lit = (0..8).contains(&x) && y >= 0 && row < bits.len() && bits[row] & (0x80 >> x) != 0;
+            if lit { [255; 4] } else { [0; 4] }
+        })
+        .collect();
+    Image { width: w, height: h, pixels }
+}
+
 fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     let t = t.clamp(0.0, 1.0);
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
@@ -1382,7 +1567,7 @@ mod tests {
     #[test]
     fn keyboard_navigation_steps_options_and_switches_tabs() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone());
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
         menu.open();
         assert!(menu.is_open());
 
@@ -1418,7 +1603,7 @@ mod tests {
     #[test]
     fn navigation_steps_over_the_key_bindings_divider() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone());
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
         menu.open();
         menu.set_tab(Tab::Controls);
         let divider = CONTROLS_ROWS.iter().position(|&r| !is_selectable(r)).unwrap();
@@ -1448,7 +1633,7 @@ mod tests {
     #[test]
     fn fps_counter_toggles_from_the_display_tab() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone());
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
         menu.open();
         let row = DISPLAY_ROWS.iter().position(|&r| r == RowKind::ShowFps).unwrap();
         for _ in 0..row {
@@ -1472,7 +1657,7 @@ mod tests {
     #[test]
     fn pause_menu_mode_keeps_outer_margin_transparent() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg);
+        let mut menu = OptionsMenu::new(cfg, Arc::default());
         menu.open_from_pause_menu();
         assert!(menu.from_pause_menu);
         let buf = menu.render();
@@ -1486,11 +1671,24 @@ mod tests {
     #[test]
     fn rendering_produces_opaque_panel_pixels() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg);
+        let mut menu = OptionsMenu::new(cfg, Arc::default());
         menu.open();
         let buf = menu.render();
         assert_eq!(buf.len(), (MENU_W * MENU_H * 4) as usize);
         let center = ((MENU_H / 2 * MENU_W + MENU_W / 2) * 4) as usize;
         assert!(buf[center + 3] > 200, "center panel pixel should be mostly opaque");
+    }
+
+    #[test]
+    fn draws_with_the_games_art_once_it_is_loaded() {
+        let art = Arc::new(OnceLock::new());
+        let mut menu = OptionsMenu::new(test_config(), art.clone());
+        menu.open();
+        let plain = menu.render().to_vec();
+        let _ = art.set(GameArt::read(&game_art::fake::fake_game()).unwrap());
+        for tab in [Tab::Display, Tab::Controls] {
+            menu.set_tab(tab);
+            assert_ne!(menu.render(), plain.as_slice());
+        }
     }
 }
