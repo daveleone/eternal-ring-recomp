@@ -5,7 +5,7 @@
 //! | Module             | Replacement                                    |
 //! |--------------------|------------------------------------------------|
 //! | cdvdman (kernel)   | reads from the extracted files in `game/`      |
-//! | PADMAN + SIO2MAN   | a DualShock 2: keyboard, or a gamepad (gilrs)  |
+//! | PADMAN + SIO2MAN   | a DualShock 2: keyboard, or a rumbling gamepad |
 //! | MCMAN + MCSERV     | memory card as files in `saves/mc0/`           |
 //! | LOADFILE, IOP heap | load modules and hand out memory on [`Iop`]    |
 //! | FSIOPSND, LIBSD, SDRDRV, MODHSYN, MODMIDI | run on [`Iop`]       |

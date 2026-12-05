@@ -2,12 +2,15 @@
 //! nothing in the other ports. libpad reads an open port from two 128-byte
 //! frames in EE memory and takes the one with the higher count; at every
 //! vblank the older one is rewritten as the newer.
+//!
+//! The two motors the game sets through `scePadSetActAlign` and
+//! `scePadSetActDirect` are published on a [`Rumble`] for the host to play.
 
 use super::rpc::{Call, Reply};
 use crate::mem::Memory;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 const OPEN: u32 = 1;
 const SET_MAIN_MODE: u32 = 6;
@@ -35,6 +38,9 @@ mod packet {
     pub const COMMAND: usize = 0;
     pub const PORT: usize = 4;
     pub const SLOT: usize = 8;
+    /// `scePadSetActAlign` and `scePadSetActDirect`: six bytes after the slot.
+    pub const ACT: usize = 12;
+    pub const ACT_SIZE: usize = 6;
 }
 
 mod frame {
@@ -71,6 +77,15 @@ const PRESSURE: u8 = 0x79;
 /// `DIGITAL >> 4` and `ANALOG >> 4`, the types in the mode table.
 const MODE_TYPES: [u16; 2] = [4, 7];
 const ACTUATORS: [[u8; 4]; 2] = [[1, 2, 0, 10], [1, 1, 1, 20]];
+/// In an alignment, what a byte of `scePadSetActDirect` drives: an index
+/// into [`ACTUATORS`], or nothing.
+const SMALL_MOTOR: u8 = 0;
+const LARGE_MOTOR: u8 = 1;
+const UNALIGNED: u8 = 0xFF;
+/// The alignment nearly every game asks for: byte 0 the small motor, byte 1
+/// the large one. Assumed until the game sets its own, so a game that never
+/// calls `scePadSetActAlign` still rumbles.
+const DEFAULT_ALIGN: [u8; packet::ACT_SIZE] = [SMALL_MOTOR, LARGE_MOTOR, UNALIGNED, UNALIGNED, UNALIGNED, UNALIGNED];
 const COMBINATIONS: [[u8; 4]; 1] = [[2, 0, 1, 0]];
 
 /// Button bits as the controller sends them in data bytes 2 and 3, where a
@@ -139,6 +154,34 @@ fn pack(state: State) -> u64 {
     u64::from(state.buttons) | u64::from(u32::from_le_bytes(state.sticks)) << 16
 }
 
+/// What the controller's two motors are doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Motors {
+    /// The small, fast motor: only on or off.
+    pub small: bool,
+    /// The large, slow motor's speed.
+    pub large: u8,
+}
+
+impl Motors {
+    pub const OFF: Motors = Motors { small: false, large: 0 };
+}
+
+/// The motors as the game last set them, read from any thread.
+#[derive(Debug, Default)]
+pub struct Rumble(AtomicU16);
+
+impl Rumble {
+    pub fn set(&self, motors: Motors) {
+        self.0.store(u16::from(motors.small) << 8 | u16::from(motors.large), Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Motors {
+        let v = self.0.load(Ordering::Relaxed);
+        Motors { small: v >> 8 != 0, large: v as u8 }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Port {
     port: u32,
@@ -146,7 +189,7 @@ struct Port {
     frames: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Pad {
     open: Vec<Port>,
     /// Frames written so far, the count the newest one carries.
@@ -155,7 +198,26 @@ pub struct Pad {
     pressure: bool,
     inputs: Vec<Arc<Input>>,
     muted: Option<Arc<AtomicBool>>,
+    /// Which motor each byte of `scePadSetActDirect` drives.
+    align: [u8; packet::ACT_SIZE],
+    rumble: Arc<Rumble>,
     logged: BTreeSet<u32>,
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Pad {
+            open: Vec::new(),
+            count: 0,
+            analog: false,
+            pressure: false,
+            inputs: Vec::new(),
+            muted: None,
+            align: DEFAULT_ALIGN,
+            rumble: Arc::default(),
+            logged: BTreeSet::new(),
+        }
+    }
 }
 
 impl Pad {
@@ -171,6 +233,12 @@ impl Pad {
         self.muted = Some(flag);
     }
 
+    /// Where the motors are reported from now on.
+    pub fn set_rumble(&mut self, rumble: Arc<Rumble>) {
+        rumble.set(self.rumble.get());
+        self.rumble = rumble;
+    }
+
     pub fn call(&mut self, mem: &mut Memory, call: &Call) -> Reply {
         let mut p = mem.read_bytes(call.send, packet::SIZE);
         let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
@@ -181,6 +249,8 @@ impl Pad {
             GET_MODULE_VERSION => put(&mut p, 12, VERSION),
             INIT | END => {
                 self.open.clear();
+                self.align = DEFAULT_ALIGN;
+                self.rumble.set(Motors::OFF);
                 put(&mut p, 12, 1);
             }
             OPEN => {
@@ -192,6 +262,9 @@ impl Pad {
             }
             CLOSE => {
                 self.open.retain(|o| (o.port, o.slot) != (port, slot));
+                if present != 0 {
+                    self.rumble.set(Motors::OFF);
+                }
                 put(&mut p, 12, 1);
             }
             SET_MAIN_MODE => {
@@ -200,7 +273,18 @@ impl Pad {
                 }
                 put(&mut p, 20, present);
             }
-            SET_ACT_DIRECT | SET_ACT_ALIGN => put(&mut p, 20, present),
+            SET_ACT_ALIGN => {
+                if present != 0 {
+                    self.align = act(&p);
+                }
+                put(&mut p, 20, present);
+            }
+            SET_ACT_DIRECT => {
+                if present != 0 {
+                    self.rumble.set(motors(self.align, act(&p)));
+                }
+                put(&mut p, 20, present);
+            }
             GET_BUTTON_MASK => put(&mut p, 12, if present != 0 { PRESSURE_BUTTONS } else { 0 }),
             SET_BUTTON_INFO => {
                 if present != 0 {
@@ -301,6 +385,24 @@ impl Pad {
         f[frame::INFO] = 1;
         f
     }
+}
+
+fn act(p: &[u8]) -> [u8; packet::ACT_SIZE] {
+    p[packet::ACT..packet::ACT + packet::ACT_SIZE].try_into().unwrap()
+}
+
+/// The motors as `direct` drives them through `align`. Should two bytes
+/// drive the same motor, the stronger wins.
+fn motors(align: [u8; packet::ACT_SIZE], direct: [u8; packet::ACT_SIZE]) -> Motors {
+    let mut m = Motors::OFF;
+    for (&motor, &value) in align.iter().zip(&direct) {
+        match motor {
+            SMALL_MOTOR => m.small |= value != 0,
+            LARGE_MOTOR => m.large = m.large.max(value),
+            _ => {}
+        }
+    }
+    m
 }
 
 fn controller(port: u32, slot: u32) -> bool {
@@ -444,6 +546,113 @@ mod tests {
         mem.write_bytes(FRAMES + 0x100, &[0; 256]);
         pad.vblank(&mut mem);
         assert_eq!(mem.read_bytes(FRAMES + 0x100, 256), [0; 256], "closed ports are left alone");
+    }
+
+    /// `scePadSetActAlign` or `scePadSetActDirect` on port 0, slot 0: the result word.
+    fn send_act(pad: &mut Pad, mem: &mut Memory, cmd: u32, bytes: [u8; 6]) -> u32 {
+        let [a, b, c, d, e, f] = bytes;
+        let words = [cmd, 0, 0, u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, 0, 0])];
+        command(pad, mem, &words)[5]
+    }
+
+    #[test]
+    fn act_direct_drives_the_motors_through_the_default_alignment() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        let rumble = Arc::new(Rumble::default());
+        pad.set_rumble(rumble.clone());
+        open(&mut pad, &mut mem, 0, 0, FRAMES);
+        assert_eq!(rumble.get(), Motors::OFF);
+        assert_eq!(send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [1, 0xC0, 0, 0, 0, 0]), 1);
+        assert_eq!(rumble.get(), Motors { small: true, large: 0xC0 });
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0, 0xFF, 0x55, 0, 0, 0]);
+        assert_eq!(rumble.get(), Motors { small: false, large: 0xFF }, "byte 2 drives nothing");
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0; 6]);
+        assert_eq!(rumble.get(), Motors::OFF);
+    }
+
+    #[test]
+    fn act_align_reorders_and_unmaps_the_motors() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        open(&mut pad, &mut mem, 0, 0, FRAMES);
+        assert_eq!(send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [1, 0, 0xFF, 0xFF, 0xFF, 0xFF]), 1);
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0x80, 1, 0, 0, 0, 0]);
+        assert_eq!(pad.rumble.get(), Motors { small: true, large: 0x80 });
+
+        send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [0xFF, 0xFF, 0xFF, 0xFF, 0, 1]);
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0xFF, 0xFF, 0, 0, 0xFF, 0x40]);
+        assert_eq!(pad.rumble.get(), Motors { small: true, large: 0x40 });
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0]);
+        assert_eq!(pad.rumble.get(), Motors::OFF, "unaligned bytes drive nothing");
+
+        send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [0xFF; 6]);
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0xFF; 6]);
+        assert_eq!(pad.rumble.get(), Motors::OFF);
+
+        // Two bytes on one motor: the stronger wins.
+        send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [1, 1, 0, 0, 0xFF, 0xFF]);
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [0x30, 0x90, 0, 1, 0, 0]);
+        assert_eq!(pad.rumble.get(), Motors { small: true, large: 0x90 });
+    }
+
+    #[test]
+    fn act_commands_to_empty_ports_do_nothing() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        open(&mut pad, &mut mem, 1, 0, FRAMES);
+        let words = |command, bytes: u32| [command, 1, 0, bytes, 0];
+        assert_eq!(command(&mut pad, &mut mem, &words(SET_ACT_ALIGN, 0xFFFF_FF01))[5], 0);
+        assert_eq!(command(&mut pad, &mut mem, &words(SET_ACT_DIRECT, 0x0000_FF01))[5], 0);
+        assert_eq!(pad.align, DEFAULT_ALIGN);
+        assert_eq!(pad.rumble.get(), Motors::OFF);
+    }
+
+    #[test]
+    fn close_end_and_init_stop_the_motors() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        let on = Motors { small: true, large: 0xFF };
+        for stop in [[CLOSE, 0, 0], [END, 0, 0], [INIT, 0, 0]] {
+            open(&mut pad, &mut mem, 0, 0, FRAMES);
+            send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [1, 0xFF, 0, 0, 0, 0]);
+            assert_eq!(pad.rumble.get(), on);
+            assert_eq!(command(&mut pad, &mut mem, &stop)[3], 1);
+            assert_eq!(pad.rumble.get(), Motors::OFF, "command {}", stop[0]);
+        }
+
+        // Closing an empty port leaves the controller alone.
+        open(&mut pad, &mut mem, 0, 0, FRAMES);
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [1, 0xFF, 0, 0, 0, 0]);
+        command(&mut pad, &mut mem, &[CLOSE, 1, 0]);
+        assert_eq!(pad.rumble.get(), on);
+    }
+
+    #[test]
+    fn end_and_init_forget_the_alignment() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [0xFF; 6]);
+        command(&mut pad, &mut mem, &[END]);
+        assert_eq!(pad.align, DEFAULT_ALIGN);
+        send_act(&mut pad, &mut mem, SET_ACT_ALIGN, [1, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        command(&mut pad, &mut mem, &[INIT]);
+        assert_eq!(pad.align, DEFAULT_ALIGN);
+    }
+
+    #[test]
+    fn a_new_rumble_starts_from_the_current_motors() {
+        let (mut pad, mut mem) = (Pad::default(), Memory::new());
+        send_act(&mut pad, &mut mem, SET_ACT_DIRECT, [1, 0x20, 0, 0, 0, 0]);
+        let rumble = Arc::new(Rumble::default());
+        pad.set_rumble(rumble.clone());
+        assert_eq!(rumble.get(), Motors { small: true, large: 0x20 });
+    }
+
+    #[test]
+    fn rumble_round_trips_every_motor_state() {
+        let rumble = Rumble::default();
+        for small in [false, true] {
+            for large in [0, 1, 0x7F, 0xFF] {
+                rumble.set(Motors { small, large });
+                assert_eq!(rumble.get(), Motors { small, large });
+            }
+        }
     }
 
     #[test]

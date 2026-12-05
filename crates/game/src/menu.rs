@@ -99,6 +99,7 @@ enum RowKind {
     StickSensitivity,
     InvertStickY,
     StickDeadzone,
+    Rumble,
     Bind(Action),
     ResetControls,
     Volume,
@@ -130,6 +131,7 @@ const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::StickSensitivity,
     RowKind::InvertStickY,
     RowKind::StickDeadzone,
+    RowKind::Rumble,
     RowKind::Section("Key Bindings"),
     RowKind::Bind(Action::MoveForward),
     RowKind::Bind(Action::MoveBack),
@@ -389,6 +391,7 @@ impl OptionsMenu {
             RowKind::ShowFps => self.config.update(|cfg| cfg.display.show_fps = left_side),
             RowKind::InvertMouseY => self.config.update(|cfg| cfg.controls.invert_mouse_y = left_side),
             RowKind::InvertStickY => self.config.update(|cfg| cfg.controls.invert_stick_y = left_side),
+            RowKind::Rumble => self.config.update(|cfg| cfg.controls.rumble = left_side),
             RowKind::MuteInBackground => self.config.update(|cfg| cfg.audio.mute_in_background = left_side),
             RowKind::WindowMode => self.config.update(|cfg| {
                 cfg.display.fullscreen = !left_side;
@@ -583,6 +586,7 @@ impl OptionsMenu {
                     cfg.controls.stick_deadzone = next as f32 / 20.0;
                 });
             }
+            RowKind::Rumble => self.config.update(|cfg| cfg.controls.rumble = !cfg.controls.rumble),
             RowKind::Volume => {
                 self.config.update(|cfg| {
                     cfg.audio.volume = (cfg.audio.volume as i32 + dir * 5).clamp(0, 100) as u32;
@@ -726,6 +730,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::StickSensitivity => "Right Stick Sensitivity",
         RowKind::InvertStickY => "Invert Right Stick Y",
         RowKind::StickDeadzone => "Stick Deadzone",
+        RowKind::Rumble => "Rumble",
         RowKind::Bind(action) => action.label(),
         RowKind::ResetControls => "Reset Controls Defaults",
         RowKind::Volume => "Master Volume",
@@ -773,6 +778,7 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::StickSensitivity => ValueWidget::Gauge(((cfg.controls.stick_sensitivity - 0.5) / 2.0).clamp(0.0, 1.0)),
         RowKind::InvertStickY => ValueWidget::OnOff(cfg.controls.invert_stick_y),
         RowKind::StickDeadzone => ValueWidget::Gauge(((cfg.controls.stick_deadzone - 0.05) / 0.35).clamp(0.0, 1.0)),
+        RowKind::Rumble => ValueWidget::OnOff(cfg.controls.rumble),
         RowKind::Bind(action) => ValueWidget::Key(key_label(cfg.controls.bindings.get(action)).to_owned()),
         RowKind::ResetControls => ValueWidget::Action("Confirm"),
         RowKind::Volume => ValueWidget::Gauge(cfg.audio.volume as f32 / 100.0),
@@ -871,11 +877,14 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         RowKind::StickDeadzone => {
             (format!("[{:.0}%]", cfg.controls.stick_deadzone * 100.0), "Ignores small stick deflections near center.")
         }
+        RowKind::Rumble => {
+            (if cfg.controls.rumble { "[ON]".into() } else { "[OFF]".into() }, "Lets the game vibrate your gamepad.")
+        }
         RowKind::Bind(action) => (
             format!("[{}]", key_label(cfg.controls.bindings.get(action))),
             "Press Enter to assign a new key for this action.",
         ),
-        RowKind::ResetControls => ("[Reset Controls]".into(), "Restores sensitivity and bindings to defaults."),
+        RowKind::ResetControls => ("[Reset Controls]".into(), "Restores all control settings to defaults."),
         RowKind::Volume => (format!("[{}%]", cfg.audio.volume), "Sets the loudness of all game sound and movies."),
         RowKind::MuteInBackground => (
             if cfg.audio.mute_in_background { "[ON]".into() } else { "[OFF]".into() },
@@ -1728,7 +1737,8 @@ mod tests {
         // Switch to Controls tab, navigate down to MoveForward bind, start and commit rebind.
         menu.handle_key(KeyCode::Tab);
         assert_eq!(menu.tab, Tab::Controls);
-        for _ in 0..6 {
+        let bind_row = CONTROLS_ROWS.iter().position(|&r| r == RowKind::Bind(Action::MoveForward)).unwrap();
+        for _ in CONTROLS_ROWS[..bind_row].iter().filter(|&&r| is_selectable(r)) {
             menu.handle_key(KeyCode::ArrowDown);
         }
         menu.handle_key(KeyCode::Enter);
@@ -1868,6 +1878,31 @@ mod tests {
     }
 
     #[test]
+    fn rumble_toggles_from_the_controls_tab_and_resets_on() {
+        let cfg = test_config();
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        menu.open();
+        menu.set_tab(Tab::Controls);
+        let row = CONTROLS_ROWS.iter().position(|&r| r == RowKind::Rumble).unwrap();
+        for _ in 0..row {
+            menu.handle_key(KeyCode::ArrowDown);
+        }
+        assert_eq!(menu.rows()[menu.selected], RowKind::Rumble);
+        assert!(cfg.snapshot().controls.rumble);
+        menu.handle_key(KeyCode::Enter);
+        assert!(!cfg.snapshot().controls.rumble);
+        menu.handle_key(KeyCode::ArrowLeft);
+        assert!(cfg.snapshot().controls.rumble);
+        menu.handle_key(KeyCode::ArrowRight);
+        assert!(!cfg.snapshot().controls.rumble);
+        assert!(!is_dimmed(RowKind::Rumble, &cfg.snapshot()), "rumble works with classic controls too");
+
+        menu.selected = CONTROLS_ROWS.iter().position(|&r| r == RowKind::ResetControls).unwrap();
+        menu.handle_key(KeyCode::Enter);
+        assert!(cfg.snapshot().controls.rumble);
+    }
+
+    #[test]
     fn audio_tab_sets_volume_and_background_mute() {
         use runtime::sif::pad::button;
         let cfg = test_config();
@@ -1919,6 +1954,7 @@ mod tests {
             c.display.vsync = fullscreen;
             c.display.show_fps = fullscreen;
             c.controls.modern = fullscreen;
+            c.controls.rumble = fullscreen;
             configs.push(c);
         }
 

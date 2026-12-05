@@ -370,3 +370,7 @@
 - [x] PC Options Display tab gains Widescreen HUD, Field of View, Anisotropic
   Filtering and VSync rows, saved in `settings.toml`; option descriptions
   word-wrap inside the menu frame
+- [x] Rumble: PADMAN keeps the `scePadSetActAlign` alignment and maps
+  `scePadSetActDirect` onto the small (on/off) and large (0–255) motors, which
+  play on the active gamepad through gilrs force feedback. Stops on pad close,
+  focus loss, the PC Options menu and exit; a Controls tab toggle turns it off

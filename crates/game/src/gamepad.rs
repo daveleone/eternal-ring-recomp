@@ -1,18 +1,27 @@
 //! Gamepads, read through gilrs on a thread of their own. The last one used
 //! drives the controller. With modern controls its sticks also walk and
-//! look around (see `controls`), as the settings tune them.
+//! look around (see `controls`), as the settings tune them, and it rumbles
+//! as the game drives the DualShock 2's motors.
 
 use crate::config::{ControlsConfig, SharedConfig};
-use gilrs::{Axis, Button, Event, EventType, Gamepad, Gilrs};
+use gilrs::ff::{self, BaseEffect, BaseEffectType, Effect, EffectBuilder};
+use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
 use runtime::player::Steering;
-use runtime::sif::pad::{Input, State, button};
-use std::sync::Arc;
+use runtime::sif::pad::{self, Input, Motors, State, button};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Radians per second with the right stick all the way at sensitivity 1: (yaw, pitch).
 const LOOK_SPEED: (f32, f32) = (3.0, 2.0);
 /// How soon a change of settings reaches a stick held still.
 const POLL: Duration = Duration::from_millis(250);
+/// How soon the motors follow the game on a gamepad that can rumble.
+const RUMBLE_POLL: Duration = Duration::from_millis(16);
+/// gilrs's force-feedback tick, with a margin.
+const FF_TICK: Duration = Duration::from_millis(60);
+/// How long [`Rumble::stop`] waits for the gamepad thread to let go.
+const STOP_WAIT: Duration = Duration::from_millis(200);
 
 const BUTTONS: [(Button, u16); 16] = [
     (Button::Select, button::SELECT),
@@ -33,20 +42,102 @@ const BUTTONS: [(Button, u16); 16] = [
     (Button::West, button::SQUARE),
 ];
 
-pub fn spawn(config: Arc<SharedConfig>) -> (Arc<Input>, Arc<Steering>) {
-    let input = Arc::new(Input::default());
-    let steering = Arc::new(Steering::default());
-    let (shared_input, shared_steering) = (input.clone(), steering.clone());
-    let started = std::thread::Builder::new()
-        .name("gamepads".into())
-        .spawn(move || poll(&shared_input, &shared_steering, &config));
+/// What the rest of the game shares with the gamepad thread.
+#[derive(Debug, Clone)]
+pub struct Gamepads {
+    pub input: Arc<Input>,
+    pub steering: Arc<Steering>,
+    pub rumble: Arc<Rumble>,
+}
+
+/// The motors as the game sets them, and what keeps the gamepad still anyway.
+#[derive(Debug)]
+pub struct Rumble {
+    motors: Arc<pad::Rumble>,
+    focused: AtomicBool,
+    menu_open: AtomicBool,
+    quit: AtomicBool,
+    /// Whether a gamepad is vibrating, for [`Rumble::stop`] to wait on.
+    playing: Mutex<bool>,
+    stopped: Condvar,
+}
+
+impl Default for Rumble {
+    fn default() -> Self {
+        Rumble {
+            motors: Arc::default(),
+            focused: AtomicBool::new(true),
+            menu_open: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            playing: Mutex::new(false),
+            stopped: Condvar::new(),
+        }
+    }
+}
+
+impl Rumble {
+    /// Where PADMAN reports the motors.
+    pub fn motors(&self) -> Arc<pad::Rumble> {
+        self.motors.clone()
+    }
+
+    pub fn set_focused(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn set_menu_open(&self, open: bool) {
+        self.menu_open.store(open, Ordering::Relaxed);
+    }
+
+    /// Stops the motors for good and waits a moment for the gamepad to
+    /// settle: some keep vibrating after the process is gone.
+    pub fn stop(&self) {
+        self.quit.store(true, Ordering::Relaxed);
+        let playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
+        if !*playing {
+            return;
+        }
+        let (playing, _) =
+            self.stopped.wait_timeout_while(playing, STOP_WAIT, |p| *p).unwrap_or_else(|e| e.into_inner());
+        drop(playing);
+        // gilrs passes the change on at its next force-feedback tick.
+        std::thread::sleep(FF_TICK);
+    }
+
+    /// What the gamepad should play now.
+    fn wanted(&self, enabled: bool) -> Motors {
+        let allowed = enabled
+            && self.focused.load(Ordering::Relaxed)
+            && !self.menu_open.load(Ordering::Relaxed)
+            && !self.quit.load(Ordering::Relaxed);
+        if allowed { self.motors.get() } else { Motors::OFF }
+    }
+
+    fn set_playing(&self, now: bool) {
+        let mut playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
+        if *playing != now {
+            *playing = now;
+            self.stopped.notify_all();
+        }
+    }
+}
+
+pub fn spawn(config: Arc<SharedConfig>) -> Gamepads {
+    let gamepads = Gamepads {
+        input: Arc::new(Input::default()),
+        steering: Arc::new(Steering::default()),
+        rumble: Arc::new(Rumble::default()),
+    };
+    let shared = gamepads.clone();
+    let started = std::thread::Builder::new().name("gamepads".into()).spawn(move || poll(&shared, &config));
     if let Err(e) = started {
         eprintln!("[pad] no gamepads: {e}");
     }
-    (input, steering)
+    gamepads
 }
 
-fn poll(input: &Input, steering: &Steering, config: &SharedConfig) {
+fn poll(gamepads: &Gamepads, config: &SharedConfig) {
+    let Gamepads { input, steering, rumble } = gamepads;
     let mut gilrs = match Gilrs::new() {
         Ok(gilrs) => gilrs,
         Err(e) => {
@@ -58,9 +149,12 @@ fn poll(input: &Input, steering: &Steering, config: &SharedConfig) {
         eprintln!("[pad] gamepad: {}", gamepad.name());
     }
     let mut active = None;
+    let mut vibration = Vibration::default();
     let (mut generation, mut controls) = (config.generation(), config.snapshot().controls);
     loop {
-        if let Some(Event { id, event, .. }) = gilrs.next_event_blocking(Some(POLL)) {
+        let rumbling = controls.rumble && active.is_some_and(|id| can_rumble(&gilrs, id));
+        let wait = if rumbling || vibration.is_playing() { RUMBLE_POLL } else { POLL };
+        if let Some(Event { id, event, .. }) = gilrs.next_event_blocking(Some(wait)) {
             match event {
                 EventType::Connected => eprintln!("[pad] gamepad connected: {}", gilrs.gamepad(id).name()),
                 EventType::Disconnected => {
@@ -82,7 +176,63 @@ fn poll(input: &Input, steering: &Steering, config: &SharedConfig) {
             input.set(state(gamepad));
             steer(steering, gamepad, &controls);
         }
+        // Only the active gamepad rumbles; switching away stops the last one.
+        let target = active.filter(|&id| can_rumble(&gilrs, id)).map(|id| (id, rumble.wanted(controls.rumble)));
+        vibration.play(&mut gilrs, target);
+        rumble.set_playing(vibration.is_playing());
     }
+}
+
+fn can_rumble(gilrs: &Gilrs, id: GamepadId) -> bool {
+    gilrs.connected_gamepad(id).is_some_and(|g| g.is_ff_supported())
+}
+
+/// The force feedback playing on a gamepad, rebuilt only when it changes.
+#[derive(Default)]
+struct Vibration {
+    playing: Option<(GamepadId, Motors)>,
+    /// Dropping it stops the gamepad.
+    effect: Option<Effect>,
+}
+
+impl Vibration {
+    fn is_playing(&self) -> bool {
+        self.effect.is_some()
+    }
+
+    fn play(&mut self, gilrs: &mut Gilrs, target: Option<(GamepadId, Motors)>) {
+        let target = target.filter(|&(_, motors)| motors != Motors::OFF);
+        if target == self.playing {
+            return;
+        }
+        self.effect = None;
+        self.playing = target;
+        if let Some((id, motors)) = target {
+            match effect(gilrs, id, motors) {
+                Ok(effect) => self.effect = Some(effect),
+                Err(e) => eprintln!("[pad] rumble: {e}"),
+            }
+        }
+    }
+}
+
+fn effect(gilrs: &mut Gilrs, id: GamepadId, motors: Motors) -> Result<Effect, ff::Error> {
+    let (strong, weak) = magnitudes(motors);
+    // The default replay plays without a break, repeated forever.
+    let base = |kind| BaseEffect { kind, ..BaseEffect::default() };
+    let effect = EffectBuilder::new()
+        .add_effect(base(BaseEffectType::Strong { magnitude: strong }))
+        .add_effect(base(BaseEffectType::Weak { magnitude: weak }))
+        .gamepads(&[id])
+        .finish(gilrs)?;
+    effect.play()?;
+    Ok(effect)
+}
+
+/// The large motor is the low, strong rumble; the small one the fast, weak
+/// buzz, which only knows on and off.
+fn magnitudes(motors: Motors) -> (u16, u16) {
+    (u16::from(motors.large) * 0x101, if motors.small { u16::MAX } else { 0 })
 }
 
 /// Left stick walks, right stick looks.
@@ -167,6 +317,60 @@ mod tests {
         assert!(close(look((1.0, 0.0)), (LOOK_SPEED.0, 0.0)));
         assert!(close(look((0.0, -1.0)), (0.0, -LOOK_SPEED.1)));
         assert!(close(look((0.5, 0.0)), (LOOK_SPEED.0 / 4.0, 0.0)));
+    }
+
+    #[test]
+    fn motors_map_to_strong_and_weak_rumble() {
+        assert_eq!(magnitudes(Motors::OFF), (0, 0));
+        assert_eq!(magnitudes(Motors { small: true, large: 0 }), (0, u16::MAX));
+        assert_eq!(magnitudes(Motors { small: false, large: 0xFF }), (u16::MAX, 0));
+        assert_eq!(magnitudes(Motors { small: true, large: 0x80 }), (0x8080, u16::MAX));
+    }
+
+    #[test]
+    fn rumble_stays_still_unless_enabled_focused_and_playing() {
+        let rumble = Rumble::default();
+        let on = Motors { small: true, large: 0xC0 };
+        rumble.motors().set(on);
+        assert_eq!(rumble.wanted(true), on);
+        assert_eq!(rumble.wanted(false), Motors::OFF, "turned off in the settings");
+        rumble.set_focused(false);
+        assert_eq!(rumble.wanted(true), Motors::OFF, "window in the background");
+        rumble.set_focused(true);
+        rumble.set_menu_open(true);
+        assert_eq!(rumble.wanted(true), Motors::OFF, "PC Options open");
+        rumble.set_menu_open(false);
+        assert_eq!(rumble.wanted(true), on);
+        rumble.stop();
+        assert_eq!(rumble.wanted(true), Motors::OFF, "shutting down");
+    }
+
+    #[test]
+    fn stop_waits_for_the_gamepad_to_let_go() {
+        let rumble = Arc::new(Rumble::default());
+        rumble.motors().set(Motors { small: false, large: 0xFF });
+        rumble.set_playing(true);
+        let thread = {
+            let rumble = rumble.clone();
+            std::thread::spawn(move || {
+                while rumble.wanted(true) != Motors::OFF {
+                    std::thread::yield_now();
+                }
+                rumble.set_playing(false);
+            })
+        };
+        let start = std::time::Instant::now();
+        rumble.stop();
+        thread.join().unwrap();
+        assert!(!*rumble.playing.lock().unwrap());
+        assert!(start.elapsed() < STOP_WAIT + FF_TICK * 3);
+    }
+
+    #[test]
+    fn stop_returns_at_once_when_nothing_plays() {
+        let start = std::time::Instant::now();
+        Rumble::default().stop();
+        assert!(start.elapsed() < FF_TICK);
     }
 
     #[test]
