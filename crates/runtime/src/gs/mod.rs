@@ -7,7 +7,7 @@ mod pool;
 mod texture;
 mod transfer;
 
-pub use display::Frame;
+pub use display::{Frame, set_half_offset};
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
