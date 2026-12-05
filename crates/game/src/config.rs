@@ -344,6 +344,30 @@ impl Default for ControlsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Percent.
+    pub volume: u32,
+    /// Silence while another window has the focus.
+    pub mute_in_background: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioConfig { volume: 100, mute_in_background: false }
+    }
+}
+
+impl AudioConfig {
+    /// What samples are scaled by: the volume on a squared curve, which
+    /// sounds even across the slider.
+    pub fn gain(&self) -> f32 {
+        let level = self.volume.min(100) as f32 / 100.0;
+        level * level
+    }
+}
+
 /// Writes `0.2`, not the `0.20000000298023224` a widened `f32` gives.
 fn short_f32<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_f64(value.to_string().parse().unwrap_or(f64::from(*value)))
@@ -364,6 +388,8 @@ pub struct Config {
     pub display: DisplayConfig,
     #[serde(default)]
     pub controls: ControlsConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
 }
 
 impl Config {
@@ -425,6 +451,7 @@ impl Config {
         c.mouse_sensitivity = clamp_f32(c.mouse_sensitivity, &MOUSE_SENSITIVITY, defaults.mouse_sensitivity);
         c.stick_sensitivity = clamp_f32(c.stick_sensitivity, &STICK_SENSITIVITY, defaults.stick_sensitivity);
         c.stick_deadzone = clamp_f32(c.stick_deadzone, &STICK_DEADZONE, defaults.stick_deadzone);
+        self.audio.volume = self.audio.volume.min(100);
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -571,7 +598,16 @@ mod tests {
         config.controls.mouse_sensitivity = 0.2;
         config.controls.invert_stick_y = true;
         config.controls.bindings.set(Action::Cross, KeyCode::Space);
+        config.audio = AudioConfig { volume: 35, mute_in_background: true };
         let text = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            text.contains(
+                "[audio]
+volume = 35
+mute_in_background = true"
+            ),
+            "{text}"
+        );
         assert!(text.contains("aspect = \"21:9\""), "{text}");
         assert!(text.contains("anti_aliasing = \"msaa4x+fxaa\""), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
@@ -637,13 +673,23 @@ mod tests {
     }
 
     #[test]
+    fn volume_follows_a_squared_curve() {
+        let gain = |volume| AudioConfig { volume, mute_in_background: false }.gain();
+        assert_eq!(gain(100), 1.0);
+        assert_eq!(gain(50), 0.25);
+        assert_eq!(gain(0), 0.0);
+    }
+
+    #[test]
     fn values_are_clamped() {
         let mut config = Config::default();
         config.display.res_scale = 0;
         config.controls.mouse_sensitivity = 0.01;
         config.controls.stick_sensitivity = f32::NAN;
         config.controls.stick_deadzone = 0.9;
+        config.audio.volume = 250;
         config.clamp();
+        assert_eq!(config.audio.volume, 100);
         assert_eq!(config.display.res_scale, 1);
         assert_eq!(config.controls.mouse_sensitivity, 0.2);
         assert_eq!(config.controls.stick_sensitivity, 1.0);

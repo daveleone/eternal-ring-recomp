@@ -82,7 +82,7 @@ fn main() -> Result<()> {
     let config = SharedConfig::load(config::default_path());
     let (gamepad, sticks) = gamepad::spawn(config.clone());
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, vec![gamepad], vec![sticks], false, config);
+        return run(None, vec![gamepad], vec![sticks], config);
     }
     let pause_menu = PauseMenuBridge::new();
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
@@ -90,9 +90,18 @@ fn main() -> Result<()> {
     let rt_pause_menu = pause_menu.clone();
     let art = Arc::new(OnceLock::new());
     let rt_art = art.clone();
-    window::run(controls, config.clone(), gamepad.clone(), pause_menu, art, move |on_vblank, frames, gpu| {
-        let frontend = Frontend { on_vblank, frames, gpu, pause_menu: rt_pause_menu, art: ArtLoader::new(rt_art) };
-        run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], true, config)
+    let level = audio::Level::new(config.clone());
+    let rt_level = level.clone();
+    window::run(controls, config.clone(), gamepad.clone(), pause_menu, art, level, move |on_vblank, frames, gpu| {
+        let frontend = Frontend {
+            on_vblank,
+            frames,
+            gpu,
+            pause_menu: rt_pause_menu,
+            art: ArtLoader::new(rt_art),
+            level: rt_level,
+        };
+        run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], config)
     })
 }
 
@@ -102,6 +111,7 @@ struct Frontend {
     gpu: window::GpuContext,
     pause_menu: Arc<PauseMenuBridge>,
     art: ArtLoader,
+    level: Arc<audio::Level>,
 }
 
 /// Applies resolution scale and MSAA changes at vblank, and looks for the
@@ -138,12 +148,11 @@ fn run(
     frontend: Option<Frontend>,
     inputs: Vec<Arc<Input>>,
     steering: Vec<Arc<Steering>>,
-    with_audio: bool,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
-    let (on_vblank, frames, gpu, pause_menu, art) = match frontend {
-        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu), Some(f.art)),
-        None => (None, None, None, None, None),
+    let (on_vblank, frames, gpu, pause_menu, art, level) = match frontend {
+        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu), Some(f.art), Some(f.level)),
+        None => (None, None, None, None, None, None),
     };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
@@ -188,9 +197,9 @@ fn run(
     for s in steering {
         rt.player.connect(s);
     }
-    let (audio_buffer, _audio) = if with_audio {
+    let (audio_buffer, _audio) = if let Some(level) = level {
         let buffer = Arc::new(AudioBuffer::default());
-        let output = audio::open(buffer.clone());
+        let output = audio::open(buffer.clone(), level);
         if output.is_some() {
             rt.sif.set_audio_buffer(buffer.clone());
             (Some(buffer), output)

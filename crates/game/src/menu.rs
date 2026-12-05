@@ -34,8 +34,8 @@ const DESC_H: i32 = 106;
 const TAB_Y: i32 = 74;
 const TAB_H: i32 = 26;
 const TAB_W: i32 = 172;
-const TAB0_X: i32 = 292;
-const TAB1_X: i32 = 496;
+/// Left edges of the tabs, in [`Tab::ALL`] order.
+const TAB_X: [i32; 3] = [190, 394, 598];
 
 const LIST_X: i32 = 68;
 const LIST_Y: i32 = 112;
@@ -60,6 +60,23 @@ const WINDOW_RESOLUTIONS: [(u32, u32); 5] = [(960, 540), (1280, 720), (1600, 900
 pub enum Tab {
     Display,
     Controls,
+    Audio,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Display, Tab::Controls, Tab::Audio];
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Display => "Display",
+            Tab::Controls => "Controls",
+            Tab::Audio => "Audio",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +97,9 @@ enum RowKind {
     StickDeadzone,
     Bind(Action),
     ResetControls,
+    Volume,
+    MuteInBackground,
+    ResetAudio,
     /// A divider with a heading; never selected.
     Section(&'static str),
 }
@@ -119,6 +139,8 @@ const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::Bind(Action::Select),
     RowKind::ResetControls,
 ];
+
+const AUDIO_ROWS: &[RowKind] = &[RowKind::Volume, RowKind::MuteInBackground, RowKind::ResetAudio];
 
 /// Side effects requested by the menu that the window layer applies live.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -198,17 +220,16 @@ impl OptionsMenu {
         }
     }
 
-    pub fn switch_tab(&mut self) {
-        self.set_tab(match self.tab {
-            Tab::Display => Tab::Controls,
-            Tab::Controls => Tab::Display,
-        });
+    /// The next tab, or the one before when `dir` is negative, wrapping around.
+    pub fn switch_tab(&mut self, dir: i32) {
+        self.set_tab(Tab::ALL[cycle_index(self.tab.index(), Tab::ALL.len(), dir)]);
     }
 
     fn rows(&self) -> &'static [RowKind] {
         match self.tab {
             Tab::Display => DISPLAY_ROWS,
             Tab::Controls => CONTROLS_ROWS,
+            Tab::Audio => AUDIO_ROWS,
         }
     }
 
@@ -264,7 +285,7 @@ impl OptionsMenu {
                 MenuEffect::default()
             }
             KeyCode::Tab => {
-                self.switch_tab();
+                self.switch_tab(1);
                 MenuEffect::default()
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -304,7 +325,7 @@ impl OptionsMenu {
         } else if pressed & button::RIGHT != 0 {
             self.handle_key(KeyCode::ArrowRight)
         } else if pressed & (button::L1 | button::R1) != 0 {
-            self.switch_tab();
+            self.switch_tab(if pressed & button::L1 != 0 { -1 } else { 1 });
             MenuEffect::default()
         } else if pressed & button::CROSS != 0 {
             self.activate_selected()
@@ -335,15 +356,11 @@ impl OptionsMenu {
             return MenuEffect::default();
         }
         let (x, y) = (mx as i32, my as i32);
-        if (TAB_Y..TAB_Y + TAB_H).contains(&y) {
-            if (TAB0_X..TAB0_X + TAB_W).contains(&x) {
-                self.set_tab(Tab::Display);
-                return MenuEffect::default();
-            }
-            if (TAB1_X..TAB1_X + TAB_W).contains(&x) {
-                self.set_tab(Tab::Controls);
-                return MenuEffect::default();
-            }
+        if (TAB_Y..TAB_Y + TAB_H).contains(&y)
+            && let Some(i) = TAB_X.iter().position(|&tx| (tx..tx + TAB_W).contains(&x))
+        {
+            self.set_tab(Tab::ALL[i]);
+            return MenuEffect::default();
         }
         if let Some(idx) = self.hit_row(mx, my).filter(|&idx| is_selectable(self.rows()[idx])) {
             self.selected = idx;
@@ -363,6 +380,7 @@ impl OptionsMenu {
             RowKind::ShowFps => self.config.update(|cfg| cfg.display.show_fps = left_side),
             RowKind::InvertMouseY => self.config.update(|cfg| cfg.controls.invert_mouse_y = left_side),
             RowKind::InvertStickY => self.config.update(|cfg| cfg.controls.invert_stick_y = left_side),
+            RowKind::MuteInBackground => self.config.update(|cfg| cfg.audio.mute_in_background = left_side),
             RowKind::WindowMode => self.config.update(|cfg| {
                 cfg.display.fullscreen = !left_side;
                 effect.set_fullscreen = Some(cfg.display.fullscreen);
@@ -433,6 +451,10 @@ impl OptionsMenu {
                 self.config.update(|cfg| {
                     cfg.controls = Default::default();
                 });
+                MenuEffect::default()
+            }
+            RowKind::ResetAudio => {
+                self.config.update(|cfg| cfg.audio = Default::default());
                 MenuEffect::default()
             }
             _ => self.step_selected(1),
@@ -527,7 +549,19 @@ impl OptionsMenu {
                     cfg.controls.stick_deadzone = next as f32 / 20.0;
                 });
             }
-            RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls | RowKind::Section(_) => {}
+            RowKind::Volume => {
+                self.config.update(|cfg| {
+                    cfg.audio.volume = (cfg.audio.volume as i32 + dir * 5).clamp(0, 100) as u32;
+                });
+            }
+            RowKind::MuteInBackground => {
+                self.config.update(|cfg| cfg.audio.mute_in_background = !cfg.audio.mute_in_background);
+            }
+            RowKind::Bind(_)
+            | RowKind::ResetDisplay
+            | RowKind::ResetControls
+            | RowKind::ResetAudio
+            | RowKind::Section(_) => {}
         }
         effect
     }
@@ -608,7 +642,10 @@ impl OptionsMenu {
 }
 
 fn is_steppable(row: RowKind) -> bool {
-    !matches!(row, RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls | RowKind::Section(_))
+    !matches!(
+        row,
+        RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls | RowKind::ResetAudio | RowKind::Section(_)
+    )
 }
 
 fn is_selectable(row: RowKind) -> bool {
@@ -650,6 +687,9 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::StickDeadzone => "Stick Deadzone",
         RowKind::Bind(action) => action.label(),
         RowKind::ResetControls => "Reset Controls Defaults",
+        RowKind::Volume => "Master Volume",
+        RowKind::MuteInBackground => "Mute in Background",
+        RowKind::ResetAudio => "Reset Audio Defaults",
         RowKind::Section(title) => title,
     }
 }
@@ -690,6 +730,9 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::StickDeadzone => ValueWidget::Gauge(((cfg.controls.stick_deadzone - 0.05) / 0.35).clamp(0.0, 1.0)),
         RowKind::Bind(action) => ValueWidget::Key(key_label(cfg.controls.bindings.get(action)).to_owned()),
         RowKind::ResetControls => ValueWidget::Action("Confirm"),
+        RowKind::Volume => ValueWidget::Gauge(cfg.audio.volume as f32 / 100.0),
+        RowKind::MuteInBackground => ValueWidget::OnOff(cfg.audio.mute_in_background),
+        RowKind::ResetAudio => ValueWidget::Action("Confirm"),
         RowKind::Section(_) => ValueWidget::Action(""),
     }
 }
@@ -770,23 +813,32 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
             "Press Enter to assign a new key for this action.",
         ),
         RowKind::ResetControls => ("[Reset Controls]".into(), "Restores sensitivity and bindings to defaults."),
+        RowKind::Volume => (format!("[{}%]", cfg.audio.volume), "Sets the loudness of all game sound and movies."),
+        RowKind::MuteInBackground => (
+            if cfg.audio.mute_in_background { "[ON]".into() } else { "[OFF]".into() },
+            "Silences the game while another window is active.",
+        ),
+        RowKind::ResetAudio => ("[Reset Audio]".into(), "Restores the audio settings to defaults."),
         RowKind::Section(_) => (String::new(), ""),
     }
 }
 
 fn draw_tabs(canvas: &mut Canvas<'_>, active: Tab) {
     let text_y = TAB_Y + 3;
-    let l_col = if active == Tab::Display { [252, 252, 252, 255] } else { [104, 104, 108, 255] };
-    let r_col = if active == Tab::Controls { [252, 252, 252, 255] } else { [104, 104, 108, 255] };
-
-    canvas.draw_text(TAB0_X - 52, TAB_Y + 7, "[L1]", 1, [142, 128, 96, 255]);
-    canvas.draw_text_er_centered(TAB0_X + TAB_W / 2, text_y, "Display", 2, l_col);
-    canvas.draw_text_er_centered(BOX_X + BOX_W / 2, text_y, "|", 0, [96, 84, 58, 255]);
-    canvas.draw_text_er_centered(TAB1_X + TAB_W / 2, text_y, "Controls", 2, r_col);
-    canvas.draw_text(TAB1_X + TAB_W + 14, TAB_Y + 7, "[R1]", 1, [142, 128, 96, 255]);
+    let last = TAB_X[TAB_X.len() - 1];
+    canvas.draw_text(TAB_X[0] - 52, TAB_Y + 7, "[L1]", 1, [142, 128, 96, 255]);
+    canvas.draw_text(last + TAB_W + 14, TAB_Y + 7, "[R1]", 1, [142, 128, 96, 255]);
+    for (i, (tab, x)) in Tab::ALL.into_iter().zip(TAB_X).enumerate() {
+        let col = if tab == active { [252, 252, 252, 255] } else { [104, 104, 108, 255] };
+        canvas.draw_text_er_centered(x + TAB_W / 2, text_y, tab.title(), 2, col);
+        if i > 0 {
+            canvas.draw_text_er_centered(x - (TAB_X[i] - TAB_X[i - 1] - TAB_W) / 2, text_y, "|", 0, [96, 84, 58, 255]);
+        }
+    }
 
     // Subtle antique-gold bar beneath the active tab.
-    let (ux, uw) = if active == Tab::Display { (TAB0_X + 26, TAB_W - 52) } else { (TAB1_X + 22, TAB_W - 44) };
+    let uw = canvas.text_width_er(active.title(), 2) + 12;
+    let ux = TAB_X[active.index()] + (TAB_W - uw) / 2;
     canvas.draw_hline(ux, TAB_Y + TAB_H + 1, uw, [212, 184, 118, 255]);
     canvas.draw_hline(ux + 4, TAB_Y + TAB_H + 2, uw - 8, [120, 98, 56, 220]);
 
@@ -915,10 +967,8 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
         canvas.draw_text_centered(MENU_W as i32 / 2, ty, "PRESS ANY KEY TO BIND     ESC: CANCEL", 2, txt);
         return;
     }
-    let other = match tab {
-        Tab::Display => "CONTROLS",
-        Tab::Controls => "DISPLAY",
-    };
+    let next = Tab::ALL[cycle_index(tab.index(), Tab::ALL.len(), 1)].title().to_uppercase();
+    let other = next.as_str();
 
     if let Some(art) = canvas.art {
         // As the game lays out its own footer: an icon, then its word.
@@ -1690,5 +1740,34 @@ mod tests {
             menu.set_tab(tab);
             assert_ne!(menu.render(), plain.as_slice());
         }
+    }
+
+    #[test]
+    fn audio_tab_sets_volume_and_background_mute() {
+        use runtime::sif::pad::button;
+        let cfg = test_config();
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        menu.open();
+        menu.handle_pad(button::L1);
+        assert_eq!(menu.tab, Tab::Audio, "L1 wraps back to the last tab");
+
+        menu.handle_key(KeyCode::ArrowLeft);
+        menu.handle_key(KeyCode::ArrowLeft);
+        assert_eq!(cfg.snapshot().audio.volume, 90);
+        for _ in 0..30 {
+            menu.handle_key(KeyCode::ArrowRight);
+        }
+        assert_eq!(cfg.snapshot().audio.volume, 100);
+
+        menu.handle_key(KeyCode::ArrowDown);
+        menu.handle_key(KeyCode::Enter);
+        assert!(cfg.snapshot().audio.mute_in_background);
+
+        menu.handle_key(KeyCode::ArrowDown);
+        menu.handle_key(KeyCode::Enter);
+        assert_eq!(cfg.snapshot().audio, Default::default());
+
+        menu.handle_pad(button::R1);
+        assert_eq!(menu.tab, Tab::Display);
     }
 }

@@ -4,6 +4,7 @@
 //! fullscreen, and Tab switches to a view of all of GS memory. The options
 //! can show the game's frame rate in the top-left corner.
 
+use crate::audio::Level;
 use crate::config::SharedConfig;
 use crate::controls::Keyboard;
 use crate::fps::{FlipDetector, FpsMeter};
@@ -83,6 +84,7 @@ pub fn run(
     gamepad: Arc<Input>,
     pause_menu: Arc<PauseMenuBridge>,
     art: Arc<OnceLock<GameArt>>,
+    level: Arc<Level>,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
@@ -102,6 +104,7 @@ pub fn run(
         game: Some(Box::new(game)),
         controls,
         menu,
+        level,
         recapture_on_close: false,
         cursor_pos: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
@@ -161,6 +164,7 @@ struct App {
     game: Option<GameStart>,
     controls: Keyboard,
     menu: OptionsMenu,
+    level: Arc<Level>,
     recapture_on_close: bool,
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
@@ -393,9 +397,12 @@ impl ApplicationHandler<Wake> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.recapture_on_close = false;
-                self.controls.release(&window);
+            WindowEvent::Focused(focused) => {
+                self.level.set_focused(focused);
+                if !focused {
+                    self.recapture_on_close = false;
+                    self.controls.release(&window);
+                }
             }
             WindowEvent::RedrawRequested => {
                 if self.pause_menu.take_open_request() {
