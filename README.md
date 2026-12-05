@@ -10,10 +10,11 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > draws at integer-scaled resolution (`ER_RES_SCALE=1..=4`, default `2`, with
 > `ER_SW_GS=1` software fallback) and progressive output (interlace half-offset
 > disabled), running at ~60 fps in 3D scenes and menus with compiled VU1
-> programs. Keyboard and gamepad input work, and music, sound effects, voice
-> streaming, and hardware reverb are synthesised by an emulated IOP + SPU2
-> through `cpal`. Next: Step 5 PC features (widescreen, modern controls). See
-> [docs/progress.md](docs/progress.md).
+> programs. Widescreen (16:9 Hor+), modern controls (WASD + mouse look,
+> dual-stick gamepad), and an in-game PC Options overlay (`Esc` / `F9`) with
+> persistent settings (`settings.toml`) are included, and music, sound effects,
+> voice streaming, and hardware reverb are synthesised by an emulated IOP + SPU2
+> through `cpal`. See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
