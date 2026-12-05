@@ -280,9 +280,19 @@
   240 a second), and its handler reads "compare reached" from the status.
   cdvdman's reads, for FSIOPSND's voice streaming, come from the disc at
   once. FSIOPSND's init, the sound data going to SPU2 memory in 16 KB
-  pieces and the per-frame commands are all answered. No sound yet: the
-  SPU2's registers are only stored
-- [ ] SPU2: voices, ADPCM, envelopes, mixing, output through cpal
-- [ ] Voice streaming into the SPU2, reverb
+  pieces and the per-frame commands are all answered
+- [x] SPU2: two cores of 24 voices in 2 MB of sound RAM at 48 kHz, clocked
+  every 768 IOP cycles with drift-free wall-clock pacing across vblanks.
+  ADPCM decoding with loop flags and the 512-entry hardware Gaussian
+  interpolation table, ADSR envelopes and voice/master volume sweeps, pitch
+  modulation, noise, IRQA interrupts (IOP IRQ 9), Core 0 into Core 1 routing,
+  DMA transfers between IOP RAM and sound RAM, and host output through cpal
+  via a bounded resampling ring buffer (`crates/game/src/audio.rs`, skipped
+  under `--headless`). The opening scene loads its sound banks and plays
+  MODMIDI/MODHSYN music across both cores
+- [x] Voice streaming into the SPU2 and hardware reverb: split-stereo
+  auto-DMA input FIFO (256-sample left/right halves mixed through BVOL) and
+  per-core 24 kHz Schroeder reverb in sound RAM with a 39-tap symmetric FIR
+  resampler, driven by `VMIXEL`/`VMIXER`, `MMIX`, `EVOL` and `ATTR` bit 7
 ## Step 5: cutscenes, widescreen, frame rate, controls
 - [ ] Movies played with ffmpeg from the movie player's hook

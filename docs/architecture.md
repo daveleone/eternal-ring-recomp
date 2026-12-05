@@ -49,8 +49,8 @@ crates/runtime (Rust) ─┴─► eternal-ring executable
 | `vu` | VU1 microprograms (4 of them) | Compiled by recomp, and run that way while code memory holds them; otherwise an interpreter of instruction pairs decoded as they are loaded. No pipeline; XGKICK feeds GIF path 1 |
 | `gs` | Graphics | Local memory, transfers and a software rasterizer in Rust, which hands batches of primitives to several threads and goes on while they draw. The window (wgpu) is in `crates/game` |
 | `sif` | I/O processor services | Reimplemented: disc reads, controllers, memory card. Keyboard and gamepad (gilrs) input is read in `crates/game`. Module loads and the IOP heap go to `iop` |
-| `iop` | I/O processor, for sound | The game's own sound modules on an R3000A interpreter, linked as the IOP's loader links them; the kernel they call (threads, interrupts, timers, memory, SIF RPC) is written in Rust. Runs 1/60 s of IOP time each vblank, and when the game calls one of its servers |
-| `audio` | Music, sound effects, voice | An SPU2 for the modules on `iop` to drive, output through cpal |
+| `iop` | I/O processor, for sound | The game's own sound modules on an R3000A interpreter, linked as the IOP's loader links them; the kernel they call (threads, interrupts, timers, memory, SIF RPC) is written in Rust. Runs in step with the host clock at each vblank, and when the game calls one of its servers |
+| `audio` | Music, sound effects, voice | 2-core, 48-voice SPU2 (ADPCM, Gaussian interpolation, ADSR, volume sweeps, auto-DMA streaming, 24 kHz hardware reverb) clocked at 48 kHz from `iop`; output through cpal in `crates/game` |
 | `fmv` | .PSS cutscenes | Hooked and played with ffmpeg |
 
 ## Why C output

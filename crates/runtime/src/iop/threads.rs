@@ -9,7 +9,8 @@
 
 use super::cpu::{Cpu, reg};
 use super::heap::Place;
-use super::{INTERRUPT_RETURN, Iop, THREAD_EXIT};
+use super::memory::Memory;
+use super::{INTERRUPT_RETURN, Iop, SPU2_IRQ, THREAD_EXIT};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
@@ -202,15 +203,31 @@ impl Iop {
         self.schedule();
     }
 
-    /// Works out when the transfers that started end. An SPU2 core in
-    /// auto-DMA takes its data as it plays it, a stereo sample of 4 bytes
-    /// at 48 kHz; anything else moves a word a cycle.
+    /// Works out when the transfers that started end, and moves SPU2 DMA data
+    /// between IOP RAM and the SPU2. An SPU2 core in auto-DMA takes its data
+    /// as it plays it, a stereo sample of 4 bytes at 48 kHz; anything else
+    /// moves a word a cycle.
     pub(super) fn start_dma(&mut self) {
         let mut started = self.mem.take_dma_started();
         while started != 0 {
             let ch = started.trailing_zeros();
             started &= started - 1;
-            let words = u64::from(self.mem.dma_bytes(ch)) / 4;
+            let bytes = self.mem.dma_bytes(ch);
+            if let Some(core) = Memory::spu2_core(ch) {
+                let addr = self.mem.dma_addr(ch);
+                if self.mem.dma_to_device(ch) {
+                    let data = self.mem.read_bytes(addr, bytes as usize);
+                    self.mem.spu2.dma_write(core, &data);
+                } else {
+                    let mut data = vec![0; bytes as usize];
+                    self.mem.spu2.dma_read(core, &mut data);
+                    self.mem.write_bytes(addr, &data);
+                }
+                if self.mem.spu2.take_irq() {
+                    self.irq.pending |= 1 << SPU2_IRQ;
+                }
+            }
+            let words = u64::from(bytes) / 4;
             let cycles = match self.mem.spu2_auto_dma(ch) {
                 true => words * super::CLOCK_HZ / SAMPLE_HZ,
                 false => words,
@@ -332,5 +349,28 @@ mod tests {
         iop.now = 100;
         iop.finish_dma();
         assert_eq!((iop.irq.pending, iop.next_event()), (0, None));
+    }
+
+    #[test]
+    fn spu2_dma_moves_data_into_sound_ram_and_reads_it_back() {
+        let mut iop = Iop::default();
+        iop.mem.write_bytes(0x2000, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        // Set core 0 TSA = 0x1000 halfwords, then DMA 8 bytes (2 words) from IOP 0x2000.
+        iop.mem.write::<2>(0x1F90_01A8, 0);
+        iop.mem.write::<2>(0x1F90_01AA, 0x1000);
+        iop.mem.write::<4>(0x1F80_10C0, 0x2000);
+        iop.mem.write::<4>(0x1F80_10C4, 0x0001_0002);
+        iop.mem.write::<4>(0x1F80_10C8, 0x0100_0201);
+        iop.start_dma();
+        assert_eq!(iop.mem.spu2.ram()[0x1000..0x1004], [0x2211, 0x4433, 0x6655, 0x8877]);
+
+        // Reset TSA and DMA read back into IOP 0x3000 (CHCR bit 0 = 0).
+        iop.mem.write::<2>(0x1F90_01A8, 0);
+        iop.mem.write::<2>(0x1F90_01AA, 0x1000);
+        iop.mem.write::<4>(0x1F80_10C0, 0x3000);
+        iop.mem.write::<4>(0x1F80_10C4, 0x0001_0002);
+        iop.mem.write::<4>(0x1F80_10C8, 0x0100_0200);
+        iop.start_dma();
+        assert_eq!(iop.mem.read_bytes(0x3000, 8), [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
     }
 }

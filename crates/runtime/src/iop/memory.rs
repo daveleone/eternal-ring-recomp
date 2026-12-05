@@ -1,10 +1,9 @@
 //! IOP memory: 2 MB of RAM, the 1 KB scratchpad, and hardware registers.
-//! Registers no device handles yet keep what was written to them, a word at
-//! a time, so halves written apart read back together. DMA transfers start
-//! here and end when the IOP says (see `Iop::start_dma`); nothing moves yet.
-//! The SPU2's status says what LIBSD waits for: a core is ready once its
-//! settings (ATTR) change, and its transfer done once its DMA channel ends.
+//! SPU2 registers (0x1F90_0000..0x1F90_0800) go straight to [`Spu2`]; other
+//! hardware registers keep what was written to them, a word at a time, so
+//! halves written apart read back together.
 
+use crate::audio::Spu2;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const RAM_SIZE: usize = 2 << 20;
@@ -15,20 +14,20 @@ const DMA_LOW: u32 = 0x1F80_1080;
 const DMA_HIGH: u32 = 0x1F80_1500;
 const BCR: u32 = 4;
 const CHCR: u32 = 8;
-/// CHCR: the transfer is running.
+/// CHCR: the transfer is running, and direction (1 = RAM to device).
 const START: u32 = 1 << 24;
-/// Each SPU2 core's ATTR, STATX and auto-DMA register, and STATX's bit for
-/// "transfer done".
-const ATTR: [u32; 2] = [0x1F90_019A, 0x1F90_059A];
-const STATX: [u32; 2] = [0x1F90_0344, 0x1F90_0744];
-const ADMA: [u32; 2] = [0x1F90_01B0, 0x1F90_05B0];
-const DMA_DONE: u32 = 0x80;
+const TO_DEVICE: u32 = 1;
+/// SPU2 register window (2 KB); LIBSD's out-of-range writes at 0x1F90_0B60+
+/// fall outside this window and must not alias core 0.
+const SPU2_START: u32 = 0x1F90_0000;
+const SPU2_END: u32 = 0x1F90_0800;
 /// The SPU2 cores' DMA channels.
 const SPU2_DMA: [u32; 2] = [4, 7];
 
 pub struct Memory {
     ram: Box<[u8]>,
     scratch: [u8; SCRATCH_SIZE],
+    pub spu2: Spu2,
     /// Hardware registers by the physical address of their word.
     registers: BTreeMap<u32, u32>,
     /// DMA channels started, as bits.
@@ -41,6 +40,7 @@ impl Default for Memory {
         Memory {
             ram: vec![0; RAM_SIZE].into_boxed_slice(),
             scratch: [0; SCRATCH_SIZE],
+            spu2: Spu2::default(),
             registers: BTreeMap::new(),
             dma_started: 0,
             logged: BTreeSet::new(),
@@ -112,6 +112,21 @@ impl Memory {
         std::mem::take(&mut self.dma_started)
     }
 
+    /// The SPU2 core (0 or 1) that DMA channel `ch` serves, if any.
+    pub fn spu2_core(ch: u32) -> Option<usize> {
+        SPU2_DMA.iter().position(|&c| c == ch)
+    }
+
+    /// IOP RAM address for DMA channel `ch` (MADR).
+    pub fn dma_addr(&self, ch: u32) -> u32 {
+        self.load(dma_registers(ch), 4) & 0x1F_FFFF
+    }
+
+    /// Direction of DMA channel `ch`: true for RAM -> device, false for device -> RAM.
+    pub fn dma_to_device(&self, ch: u32) -> bool {
+        self.load(dma_registers(ch) + CHCR, 4) & TO_DEVICE != 0
+    }
+
     /// What channel `ch` moves: BCR's block size, in words, times its count.
     pub fn dma_bytes(&self, ch: u32) -> u32 {
         let bcr = self.load(dma_registers(ch) + BCR, 4);
@@ -120,7 +135,7 @@ impl Memory {
 
     /// Channel `ch` feeds an SPU2 core that plays what it sends as it comes.
     pub fn spu2_auto_dma(&self, ch: u32) -> bool {
-        SPU2_DMA.iter().position(|&c| c == ch).is_some_and(|core| self.load(ADMA[core], 2) & (1 << core) != 0)
+        Self::spu2_core(ch).is_some_and(|core| self.spu2.is_auto_dma(core))
     }
 
     /// Channel `ch` has not been stopped since it started.
@@ -131,12 +146,15 @@ impl Memory {
     pub fn end_dma(&mut self, ch: u32) {
         let chcr = dma_registers(ch) + CHCR;
         self.store(chcr, 4, self.load(chcr, 4) & !START);
-        if let Some(core) = SPU2_DMA.iter().position(|&c| c == ch) {
-            self.store(STATX[core], 2, self.load(STATX[core], 2) | DMA_DONE);
+        if let Some(core) = Self::spu2_core(ch) {
+            self.spu2.end_dma(core);
         }
     }
 
     fn register(&mut self, r: u32, n: usize, write: Option<u32>) -> u32 {
+        if (SPU2_START..SPU2_END).contains(&r) {
+            return self.spu2_register(r - SPU2_START, n, write);
+        }
         if self.logged.insert(r) {
             let what = if write.is_some() { "written" } else { "read" };
             eprintln!("[iop] hardware register 0x{r:08X} first {what}");
@@ -146,10 +164,32 @@ impl Memory {
         if let Some(ch) = dma_channel(r).filter(|_| v & START != 0) {
             self.dma_started |= 1 << ch;
         }
-        if let Some(core) = ATTR.iter().position(|&a| a == r) {
-            self.store(STATX[core], 2, 0);
-        }
         v
+    }
+
+    fn spu2_register(&mut self, off: u32, n: usize, write: Option<u32>) -> u32 {
+        match (write, n) {
+            (None, 2) => u32::from(self.spu2.read16(off)),
+            (None, 4) => u32::from(self.spu2.read16(off)) | (u32::from(self.spu2.read16(off + 2)) << 16),
+            (None, 1) => (u32::from(self.spu2.read16(off & !1)) >> (8 * (off & 1))) & 0xFF,
+            (Some(v), 2) => {
+                self.spu2.write16(off, v as u16);
+                v
+            }
+            (Some(v), 4) => {
+                self.spu2.write16(off, v as u16);
+                self.spu2.write16(off + 2, (v >> 16) as u16);
+                v
+            }
+            (Some(v), 1) => {
+                let shift = 8 * (off & 1);
+                let cur = self.spu2.read16(off & !1);
+                let next = (cur & !(0xFF << shift)) | (((v & 0xFF) as u16) << shift);
+                self.spu2.write16(off & !1, next);
+                v
+            }
+            _ => 0,
+        }
     }
 
     fn load(&self, r: u32, n: usize) -> u32 {
@@ -231,9 +271,9 @@ mod tests {
     fn spu2_cores_say_when_their_transfer_is_done() {
         let mut mem = Memory::default();
         mem.write::<2>(0x1F90_059A, 0x20);
-        assert_eq!(mem.read::<2>(0x1F90_0744), 0);
+        assert_eq!(mem.read::<2>(0x1F90_0744), 0x20);
         mem.end_dma(7);
-        assert_eq!(mem.read::<2>(0x1F90_0744), 0x80);
+        assert_eq!(mem.read::<2>(0x1F90_0744), 0xA0);
         assert_eq!(mem.read::<2>(0x1F90_0344), 0, "the other core");
         mem.write::<2>(0x1F90_059A, 0);
         assert_eq!(mem.read::<2>(0x1F90_0744), 0);

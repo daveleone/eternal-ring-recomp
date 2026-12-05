@@ -63,9 +63,10 @@ impl Runtime {
     /// Catches the devices up with the host clock, then returns the next
     /// handler to call: the INTC's (INT0) first, then the DMAC's (INT1).
     pub(crate) fn next_interrupt(&mut self, status: u32) -> Option<Handler> {
-        let raised = self.video.update(self.started.elapsed(), &mut self.mem);
+        let now = self.started.elapsed();
+        let raised = self.video.update(now, &mut self.mem);
         if raised & (1 << cause::VBLANK_START) != 0 {
-            self.vblank();
+            self.vblank(now);
         }
         self.intc.stat |= raised;
         if self.intc.busy {
