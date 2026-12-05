@@ -2,16 +2,17 @@
 
 A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC program.
 
-> **Status:** early work. Nothing is playable yet. The recompiler translates all but five
-> of the instructions in the game's functions, and the result compiles and starts running.
-> Startup gets through the IOP and CD/DVD setup, reads the game's data table from
-> `ERDATA.BIN`, initialises VU0 and the graphics library, runs on vertical blanks, finds
-> the memory card and skips the movies (they are not played yet). A window shows what
-> the GS displays, drawn in software: the logos, the title screen and, after New Game,
-> the opening scene, whose sea and coast VU1 draws. That scene runs at about 28 of its 30
-> frames a second for now. The keyboard or a gamepad plays the controller. The game's sound
-> modules run on an emulated IOP and answer its sound calls, but nothing is heard yet. Next:
-> the SPU2, so it plays. See [docs/progress.md](docs/progress.md).
+> **Status:** playable work in progress. The recompiler translates all but five
+> of the instructions in the game's functions, and the result compiles and runs
+> natively. Startup gets through the IOP and CD/DVD setup, reads `ERDATA.BIN`,
+> initialises VU0/VU1 and the graphics library, finds the memory card (`saves/mc0/`),
+> and plays the `.PSS` cutscenes with `ffmpeg`. A `wgpu` window shows the GS
+> output, drawn in software across multiple threads with compiled VU1 programs
+> and progressive output (interlace half-offset disabled), running at a steady
+> 30 fps in heavy 3D scenes and 60 fps on menus. Keyboard and gamepad input work,
+> and music, sound effects, voice streaming, and hardware reverb are synthesised
+> by an emulated IOP + SPU2 through `cpal`. Next: Step 5 PC features (widescreen,
+> modern controls, 60 fps, hardware renderer). See [docs/progress.md](docs/progress.md).
 
 This repository contains **no game code or data**. You build the port from your own
 copy of the game: the tools read your disc image, translate the game's code locally,
@@ -23,6 +24,7 @@ and compile it into a native executable on your machine.
 - **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
 - **Linux:** libudev's development files (`libudev-dev` on Debian and Ubuntu), for gamepads
 - **clang** (LLVM), used to compile the generated C code
+- **ffmpeg** on `PATH` (optional), used to play `.PSS` cutscenes; skipped if absent
 - A disc image of *Eternal Ring* (USA) dumped from your own disc
 
 ## Building
@@ -38,7 +40,7 @@ cargo xtask recomp
 cargo xtask run
 ```
 
-`cargo xtask run --headless` runs without a window, logging only.
+`cargo xtask run --headless` runs without a window, logging only. Set `ER_SKIP_FMV=1` to skip `.PSS` cutscenes.
 
 ## Controls
 
@@ -62,7 +64,7 @@ elsewhere): each save is a directory in it, as on a real card.
 | Path | What it is |
 |---|---|
 | `crates/r5900` | R5900 (PS2 main CPU) instruction decoder and disassembler |
-| `crates/formats` | Readers for ISO 9660, ELF, VU overlay sections, IRX modules, `ERDATA.BIN` |
+| `crates/formats` | Readers for ISO 9660, ELF, VU overlay sections, IRX modules, `ERDATA.BIN`, `.PSS` movies |
 | `crates/recomp` | The recompiler: finds functions and emits C, and turns the VU1 programs into Rust |
 | `crates/vu1-check` | Random VU1 programs, compiled and checked against the interpreter |
 | `crates/runtime` | The PS2 environment the translated code runs in (memory, kernel, graphics, audio, I/O) |

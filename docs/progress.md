@@ -157,7 +157,7 @@
   which is not supported yet (GS to EE transfer, VIF1 to memory). BUSDIR
   (0x12001040) is stored, which silences 1,664 log lines in 30 s
 - [ ] SIF services: LOADFILE, FILEIO
-## Step 3: graphics ← current
+## Step 3: graphics
 - [x] DMA to the GS, GS memory and a window. DMAC registers: D_CTRL, D_STAT
   (its mask bits are the kernel's enabled DMAC handlers) and every
   channel's. GIF (channel 2) and VIF1 (channel 1) transfers run to the end
@@ -225,39 +225,46 @@
   no sooner than the hardware latency after writing them (7, 18 and 4
   instructions at least), so this gives the same results. The opening
   scene now shows its sea, coast and surf, drawn by the program at 0x1000
-- [ ] Speed. The opening scene draws about 30,000 vertices a frame through
-  VU1 and runs at the 30 frames a second the game wants nearly all the
-  time, in the window too (it was 11, then 15, 20, 25 and 29). The window
+- [x] Speed. The opening scene draws about 30,000 vertices a frame through
+  VU1 and holds a steady 29–30 frames a second with SPU2 audio and reverb
+  running (up from 11, then 15, 20, 25 and 28). The window
   reads the picture only when it changed: the GS notes the pages drawing,
   uploads and copies write into, so a vblank between two frames reads
-  nothing. A read takes about 0.9 ms where it took 2, in all 24 ms a
-  second where it took 119. The GS work for one of its frames takes
-  about 15 ms where it took 50: drawing runs on threads of its own, one per
-  core but two, up to 8, while the game goes on. Primitives wait in a batch,
-  sorted into bins of 4 rows; the threads take the bins, fullest first, and
-  each draws its bin's primitives in order, clipped to those rows. No word
-  of a frame or Z buffer holds pixels of two rows, so the picture is the one
-  a single thread draws. A batch goes to the threads when it is full, or
-  when a primitive samples pages it draws into or draws into pages it
-  samples, and starts once the batch before is drawn; each keeps the CLUT
-  entries its primitives were queued with. An upload into pages the batch
-  being drawn samples or draws into does not wait for it: its data is held
-  and written once that batch is drawn, before the next one starts. CLUT
-  loads and the display wait only for batches that touch their pages, or
-  for held data, and help draw them; a primitive that samples what it
-  draws is drawn alone. The game's four VU1 programs are compiled by recomp,
-  and the scene's takes about 7.5 ms a frame where interpreting it takes
-  12.5 (it took 23 before pairs were decoded as they are loaded), leaving
-  out the drawing its XGKICKs start. Each block is the interpreter's code
-  for its pairs, decoded at compile time, so the compiler keeps only what
-  each pair does; VU1 runs it where code memory still holds the program it
-  was compiled from, and interprets anything else (`ER_VU1_INTERPRET=1`
-  interprets everything). The interpreter decodes each instruction pair
-  once, when VIF1 loads it, with its branch target worked out, and FMAC
-  operations work on their four fields without branches. VIF1 unpacks a
-  frame's 2.3 MB in about 0.5 ms where it took 8: UNPACK, MPG and DIRECT
+  nothing, and reuses its GPU upload buffer across frames. A read takes about
+  0.9 ms where it took 2, in all 24 ms a second where it took 119. The GS work
+  for one of its frames takes about 15 ms where it took 50: drawing runs on
+  threads of its own, one per core but two, up to 8, while the game goes on.
+  Primitives wait in a batch, sorted into bins of 4 rows; the threads take the
+  bins, fullest first, and each draws its bin's primitives in order, clipped to
+  those rows. No word of a frame or Z buffer holds pixels of two rows, so the
+  picture is the one a single thread draws. A batch goes to the threads when it
+  is full, or when a primitive samples pages it draws into or draws into pages
+  it samples, and starts once the batch before is drawn; each keeps the CLUT
+  entries its primitives were queued with and deduplicates its `Draw` state in
+  `Batch::draws` instead of rebuilding or cloning it per triangle. Triangles
+  reject failing pixels with early-Z before shading, step attributes
+  incrementally along scanlines, round interpolated channels to nearest (fixing
+  cutout alpha speckles in the sky), and skip `log2` LOD work when min/mag
+  filters match. An upload into pages the batch being drawn samples or draws
+  into does not wait for it: its data is held and written once that batch is
+  drawn, before the next one starts. CLUT loads and the display wait only for
+  batches that touch their pages, or for held data, and help draw them; a
+  primitive that samples what it draws is drawn alone. The game's four VU1
+  programs are compiled by recomp, and the scene's takes about 7.5 ms a frame
+  where interpreting it takes 12.5 (it took 23 before pairs were decoded as
+  they are loaded), leaving out the drawing its XGKICKs start. Each block is
+  the interpreter's code for its pairs, decoded at compile time, so the
+  compiler keeps only what each pair does; VU1 runs it where code memory still
+  holds the program it was compiled from, and interprets anything else
+  (`ER_VU1_INTERPRET=1` interprets everything). The interpreter decodes each
+  instruction pair once, when VIF1 loads it, with its branch target worked out,
+  and FMAC operations work on their four fields without branches. VIF1 unpacks
+  a frame's 2.3 MB in about 0.5 ms where it took 8: UNPACK, MPG and DIRECT
   take as much of their data as a transfer holds at once, not one word at a
-  time, and V4-32 vectors, nearly all of it, are copied as they are
+  time, and V4-32 vectors, nearly all of it, are copied as they are. SPU2 and
+  reverb skip idle off voices, skip ADPCM decoding while a voice's envelope is
+  off, and use a 64-entry bitmask ring buffer with an unrolled 11-tap FIR
+  (bringing IOP/SPU2 cost from 60–105 ms to 24–39 ms per 60 vblanks)
 ## Step 4: audio
 - [x] The sound modules run on an emulated IOP (`runtime::iop`): an R3000A
   interpreter (MIPS I, without load delays), IRX loading at 64 KB
@@ -294,7 +301,7 @@
   auto-DMA input FIFO (256-sample left/right halves mixed through BVOL) and
   per-core 24 kHz Schroeder reverb in sound RAM with a 39-tap symmetric FIR
   resampler, driven by `VMIXEL`/`VMIXER`, `MMIX`, `EVOL` and `ATTR` bit 7
-## Step 5: cutscenes, widescreen, frame rate, controls
+## Step 5: cutscenes, widescreen, frame rate, controls ← current
 - [x] Movies played with ffmpeg from the movie player's hook: `formats::pss`
   parses the `.PSS` MPEG-2 sequence header and streams the `SShd`/`SSbd`
   48 kHz stereo PCM audio out of `private_stream_1` packets, while
@@ -303,3 +310,10 @@
   the host clock. Start, Cross or Circle skips a cutscene; `--headless` and
   `ER_SKIP_FMV=1` skip automatically, and missing `ffmpeg` falls back to
   skipping without failing
+- [x] Progressive output without interlace shake: `sceGsSetHalfOffset`
+  (0x001CFAD8) is hooked (`gs_set_half_offset`) so both fields use the
+  unshifted integer `XYOFFSET` instead of adding `+8` subpixels on odd fields
+- [ ] Widescreen (16:9) aspect ratio and projection fix
+- [ ] Modern controls (WASD + mouse look, dual-stick gamepad)
+- [ ] 60 fps mode
+- [ ] Hardware `wgpu` GS renderer and higher internal resolution
