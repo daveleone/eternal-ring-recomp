@@ -253,7 +253,7 @@ impl ApplicationHandler<Wake> for App {
         }
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
             let window = Arc::new(w);
-            Ok((window.clone(), Gpu::new(window)?))
+            Ok((window.clone(), Gpu::new(window, display.vsync)?))
         });
         match started {
             Ok((window, gpu)) => {
@@ -428,6 +428,7 @@ impl ApplicationHandler<Wake> for App {
                         Presented::Gpu(tex, aspect) => gpu.set_gpu_texture(tex, aspect),
                     }
                 }
+                gpu.set_vsync(display.vsync);
                 let overlay = self.menu.is_open().then(|| self.menu.render());
                 if let Err(e) = gpu.draw(display.anti_aliasing.fxaa(), display.sharp_filter, display.show_fps, overlay)
                 {
@@ -470,6 +471,7 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    present_modes: Vec<wgpu::PresentMode>,
     pipeline: wgpu::RenderPipeline,
     sampler_linear: wgpu::Sampler,
     sampler_nearest: wgpu::Sampler,
@@ -486,7 +488,7 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new(window: Arc<Window>) -> Result<Self> {
+    fn new(window: Arc<Window>, vsync: bool) -> Result<Self> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance.create_surface(window)?;
@@ -501,6 +503,8 @@ impl Gpu {
         // A plain format: the picture's values go to the screen unchanged.
         let caps = surface.get_capabilities(&adapter);
         config.format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
+        config.present_mode = choose_present_mode(&caps.present_modes, vsync);
+        let present_modes = caps.present_modes;
         surface.configure(&device, &config);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -622,6 +626,7 @@ impl Gpu {
             device,
             queue,
             config,
+            present_modes,
             pipeline,
             sampler_linear,
             sampler_nearest,
@@ -645,6 +650,16 @@ impl Gpu {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(FPS_BADGE_W * 4), rows_per_image: None },
             wgpu::Extent3d { width: FPS_BADGE_W, height: FPS_BADGE_H, depth_or_array_layers: 1 },
         );
+    }
+
+    fn set_vsync(&mut self, vsync: bool) {
+        let mode = choose_present_mode(&self.present_modes, vsync);
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            if self.config.width > 0 && self.config.height > 0 {
+                self.surface.configure(&self.device, &self.config);
+            }
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -831,6 +846,20 @@ fn fps_badge_rect(width: f32, height: f32) -> Option<(f32, f32, f32, f32)> {
     (margin + w <= width && margin + h <= height).then_some((margin, margin, w, h))
 }
 
+fn choose_present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
+    if vsync {
+        wgpu::PresentMode::Fifo
+    } else if modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+        wgpu::PresentMode::FifoRelaxed
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
 fn letterbox(width: f32, height: f32, aspect: f32) -> (f32, f32, f32, f32) {
     let (w, h) = if width / height > aspect { (height * aspect, height) } else { (width, width / aspect) };
     ((width - w) / 2.0, (height - h) / 2.0, w, h)
@@ -852,5 +881,15 @@ mod tests {
         assert_eq!(fps_badge_rect(1920.0, 1080.0), Some((16.0, 16.0, 176.0, 44.0)));
         assert_eq!(fps_badge_rect(3840.0, 2160.0), Some((24.0, 24.0, 264.0, 66.0)));
         assert_eq!(fps_badge_rect(80.0, 600.0), None);
+    }
+
+    #[test]
+    fn present_mode_respects_vsync_and_capabilities() {
+        use wgpu::PresentMode::*;
+        assert_eq!(choose_present_mode(&[Fifo, Immediate, Mailbox], true), Fifo);
+        assert_eq!(choose_present_mode(&[Fifo, Immediate, Mailbox], false), Immediate);
+        assert_eq!(choose_present_mode(&[Fifo, Mailbox], false), Mailbox);
+        assert_eq!(choose_present_mode(&[Fifo, FifoRelaxed], false), FifoRelaxed);
+        assert_eq!(choose_present_mode(&[Fifo], false), Fifo);
     }
 }

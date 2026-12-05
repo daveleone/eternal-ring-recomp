@@ -8,7 +8,10 @@ mod pool;
 mod texture;
 mod transfer;
 
-pub use display::{Frame, apply_live_aspect, aspect_x_scale, set_fov, set_half_offset, view_screen_matrix};
+pub use display::{
+    FOV_SCALE_MAX, FOV_SCALE_MIN, Frame, apply_live_aspect, apply_live_projection, aspect_x_scale, set_fov,
+    set_half_offset, view_screen_matrix,
+};
 pub use gpu::DisplayTexture;
 
 use draw::{Draw, Rows, Target, Vertex};
@@ -176,6 +179,20 @@ impl Gs {
         self.flush_gpu_upload();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_msaa(&self.mem, samples);
+        }
+    }
+
+    /// The hardware renderer's anisotropic filtering level; 1 is off.
+    pub fn gpu_anisotropy(&self) -> u16 {
+        self.gpu.as_ref().map_or(1, gpu::GpuGs::anisotropy)
+    }
+
+    /// Sets anisotropic filtering (with mipmapped textures) for bilinear
+    /// draws while running; `level` rounds down to 1 (off), 2, 4, 8 or 16.
+    pub fn set_gpu_anisotropy(&mut self, level: u16) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_anisotropy(level);
         }
     }
 

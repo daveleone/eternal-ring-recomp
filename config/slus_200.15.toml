@@ -111,3 +111,72 @@ before = true
 address = 0x00165580
 runtime = "pause_menu"
 before = true
+
+# Widescreen 2D / HUD aspect correction: text helpers and UI sprite packet
+# builders record their call site so the scratchpad GIF Path 3 send function
+# (`0x00104478`) can rescale classified UI/HUD X coordinates without touching
+# EE-projected 3D effects or screen-space post-processing.
+[[hook]]
+address = 0x00177858
+runtime = "ui_text_enter"
+before = true
+
+[[hook]]
+address = 0x00178028
+runtime = "ui_text_enter"
+before = true
+
+[[hook]]
+address = 0x00108518
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x00108A18
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x00109398
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x00177098
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x00178700
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x0017AA60
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x0017AB90
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x0017ADC0
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x0017B000
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x0017B380
+runtime = "ui_emitter_enter"
+before = true
+
+[[hook]]
+address = 0x00104478
+runtime = "ui_send_packet"
+before = true

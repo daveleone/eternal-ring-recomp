@@ -87,15 +87,108 @@ impl AspectPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Anisotropy {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    X2,
+    #[serde(rename = "4x")]
+    X4,
+    #[serde(rename = "8x")]
+    X8,
+    #[serde(rename = "16x")]
+    X16,
+}
+
+impl Anisotropy {
+    pub const ALL: [Anisotropy; 5] = [Self::Off, Self::X2, Self::X4, Self::X8, Self::X16];
+
+    pub fn level(self) -> u16 {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+            Self::X8 => 8,
+            Self::X16 => 16,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::X2 => "2x",
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+            Self::X16 => "16x",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "1" | "off" | "none" | "false" => Some(Self::Off),
+            "2" | "2x" => Some(Self::X2),
+            "4" | "4x" => Some(Self::X4),
+            "8" | "8x" => Some(Self::X8),
+            "16" | "16x" => Some(Self::X16),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HudAspectPreset {
+    #[serde(rename = "anchored")]
+    Anchored,
+    #[serde(rename = "centered")]
+    Centered,
+    #[serde(rename = "stretched")]
+    Stretched,
+}
+
+impl HudAspectPreset {
+    pub const ALL: [HudAspectPreset; 3] = [Self::Anchored, Self::Centered, Self::Stretched];
+
+    pub fn runtime_mode(self) -> runtime::widescreen_ui::HudAspect {
+        match self {
+            Self::Anchored => runtime::widescreen_ui::HudAspect::Anchored,
+            Self::Centered => runtime::widescreen_ui::HudAspect::Centered,
+            Self::Stretched => runtime::widescreen_ui::HudAspect::Stretched,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anchored => "Anchored",
+            Self::Centered => "4:3 Safe",
+            Self::Stretched => "Stretched",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "anchored" | "widescreen" | "edge" => Some(Self::Anchored),
+            "centered" | "4:3" | "safe" => Some(Self::Centered),
+            "stretched" | "off" | "0" => Some(Self::Stretched),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayConfig {
     pub fullscreen: bool,
     pub window_width: u32,
     pub window_height: u32,
     pub aspect: AspectPreset,
+    pub hud_aspect: HudAspectPreset,
+    #[serde(serialize_with = "short_f32")]
+    pub fov_scale: f32,
     pub res_scale: u32,
     pub anti_aliasing: AntiAliasing,
+    pub anisotropy: Anisotropy,
     pub sharp_filter: bool,
+    pub vsync: bool,
     pub show_fps: bool,
 }
 
@@ -106,9 +199,13 @@ impl Default for DisplayConfig {
             window_width: 1280,
             window_height: 720,
             aspect: AspectPreset::Ratio16x9,
+            hud_aspect: HudAspectPreset::Anchored,
+            fov_scale: 1.0,
             res_scale: 2,
             anti_aliasing: AntiAliasing::Off,
+            anisotropy: Anisotropy::Off,
             sharp_filter: false,
+            vsync: true,
             show_fps: false,
         }
     }
@@ -374,6 +471,7 @@ fn short_f32<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Erro
 }
 
 pub const RES_SCALE: std::ops::RangeInclusive<u32> = 1..=4;
+pub const FOV_SCALE: std::ops::RangeInclusive<f32> = runtime::gs::FOV_SCALE_MIN..=runtime::gs::FOV_SCALE_MAX;
 pub const MOUSE_SENSITIVITY: std::ops::RangeInclusive<f32> = 0.2..=3.0;
 pub const STICK_SENSITIVITY: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 pub const STICK_DEADZONE: std::ops::RangeInclusive<f32> = 0.05..=0.40;
@@ -430,6 +528,22 @@ impl Config {
         if let Some(scale) = var("ER_RES_SCALE").and_then(|s| s.trim().parse::<u32>().ok()) {
             self.display.res_scale = scale;
         }
+        if let Some(fov) = var("ER_FOV").and_then(|s| s.trim().parse::<f32>().ok()) {
+            self.display.fov_scale = fov;
+        }
+        if let Some(hud) = var("ER_HUD_ASPECT").as_deref().and_then(HudAspectPreset::parse) {
+            self.display.hud_aspect = hud;
+        }
+        if let Some(af) = var("ER_ANISOTROPY").as_deref().and_then(Anisotropy::parse) {
+            self.display.anisotropy = af;
+        }
+        if let Some(vsync) = var("ER_VSYNC") {
+            match vsync.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => self.display.vsync = false,
+                "1" | "true" | "on" | "yes" => self.display.vsync = true,
+                _ => {}
+            }
+        }
         match var("ER_CLASSIC_CONTROLS").as_deref().map(str::trim) {
             Some("1") => self.controls.modern = false,
             Some("0") => self.controls.modern = true,
@@ -443,8 +557,9 @@ impl Config {
     }
 
     pub fn clamp(&mut self) {
-        let d = &mut self.display;
+        let (d, d_defaults) = (&mut self.display, DisplayConfig::default());
         d.res_scale = d.res_scale.clamp(*RES_SCALE.start(), *RES_SCALE.end());
+        d.fov_scale = clamp_f32(d.fov_scale, &FOV_SCALE, d_defaults.fov_scale);
         d.window_width = d.window_width.clamp(320, 16384);
         d.window_height = d.window_height.clamp(240, 16384);
         let (c, defaults) = (&mut self.controls, ControlsConfig::default());
@@ -508,6 +623,8 @@ pub struct SharedConfig {
     path: Option<PathBuf>,
     generation: AtomicU64,
     aspect: Arc<AtomicU32>,
+    fov: Arc<AtomicU32>,
+    hud_aspect: Arc<AtomicU32>,
 }
 
 impl SharedConfig {
@@ -526,9 +643,20 @@ impl SharedConfig {
 
     fn with(mut config: Config, aspect_override: Option<f32>, path: Option<PathBuf>) -> Arc<Self> {
         config.clamp();
+        let fov_bits = config.display.fov_scale.to_bits();
+        let hud_mode = config.display.hud_aspect.runtime_mode() as u32;
         let state = State { config, aspect_override };
         let aspect = Arc::new(AtomicU32::new(state.effective_aspect().to_bits()));
-        Arc::new(SharedConfig { state: RwLock::new(state), path, generation: AtomicU64::new(0), aspect })
+        let fov = Arc::new(AtomicU32::new(fov_bits));
+        let hud_aspect = Arc::new(AtomicU32::new(hud_mode));
+        Arc::new(SharedConfig {
+            state: RwLock::new(state),
+            path,
+            generation: AtomicU64::new(0),
+            aspect,
+            fov,
+            hud_aspect,
+        })
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {
@@ -549,6 +677,16 @@ impl SharedConfig {
         self.aspect.clone()
     }
 
+    /// The FOV scale as `f32` bits, kept current for `Runtime::set_fov_source`.
+    pub fn fov_source(&self) -> Arc<AtomicU32> {
+        self.fov.clone()
+    }
+
+    /// The HUD aspect mode discriminant, kept current for `Runtime::set_hud_aspect_source`.
+    pub fn hud_aspect_source(&self) -> Arc<AtomicU32> {
+        self.hud_aspect.clone()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -563,6 +701,8 @@ impl SharedConfig {
             state.aspect_override = None;
         }
         self.aspect.store(state.effective_aspect().to_bits(), Ordering::Relaxed);
+        self.fov.store(state.config.display.fov_scale.to_bits(), Ordering::Relaxed);
+        self.hud_aspect.store(state.config.display.hud_aspect.runtime_mode() as u32, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(path) = &self.path
             && let Err(e) = state.config.save(path)
@@ -593,7 +733,11 @@ mod tests {
         let mut config = Config::default();
         config.display.fullscreen = true;
         config.display.aspect = AspectPreset::Ratio21x9;
+        config.display.hud_aspect = HudAspectPreset::Centered;
+        config.display.fov_scale = 1.2;
         config.display.anti_aliasing = AntiAliasing::Msaa4xFxaa;
+        config.display.anisotropy = Anisotropy::X8;
+        config.display.vsync = false;
         config.display.res_scale = 3;
         config.controls.mouse_sensitivity = 0.2;
         config.controls.invert_stick_y = true;
@@ -609,7 +753,11 @@ mute_in_background = true"
             "{text}"
         );
         assert!(text.contains("aspect = \"21:9\""), "{text}");
+        assert!(text.contains("hud_aspect = \"centered\""), "{text}");
+        assert!(text.contains("fov_scale = 1.2\n"), "{text}");
         assert!(text.contains("anti_aliasing = \"msaa4x+fxaa\""), "{text}");
+        assert!(text.contains("anisotropy = \"8x\""), "{text}");
+        assert!(text.contains("vsync = false\n"), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
         assert!(text.contains("cross = \"Space\""), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
@@ -651,12 +799,20 @@ mute_in_background = true"
         let mut config = Config::default();
         let custom = config.apply_env(env(&[
             ("ER_ASPECT", "4:3"),
+            ("ER_HUD_ASPECT", "stretched"),
+            ("ER_FOV", "1.25"),
+            ("ER_ANISOTROPY", "16x"),
+            ("ER_VSYNC", "off"),
             ("ER_RES_SCALE", "3"),
             ("ER_CLASSIC_CONTROLS", "1"),
             ("ER_MOUSE_SENSITIVITY", "9"),
         ]));
         assert_eq!(custom, None);
         assert_eq!(config.display.aspect, AspectPreset::Ratio4x3);
+        assert_eq!(config.display.hud_aspect, HudAspectPreset::Stretched);
+        assert_eq!(config.display.fov_scale, 1.25);
+        assert_eq!(config.display.anisotropy, Anisotropy::X16);
+        assert!(!config.display.vsync);
         assert_eq!(config.display.res_scale, 3);
         assert!(!config.controls.modern);
         assert_eq!(config.controls.mouse_sensitivity, 3.0);
@@ -684,6 +840,7 @@ mute_in_background = true"
     fn values_are_clamped() {
         let mut config = Config::default();
         config.display.res_scale = 0;
+        config.display.fov_scale = 9.0;
         config.controls.mouse_sensitivity = 0.01;
         config.controls.stick_sensitivity = f32::NAN;
         config.controls.stick_deadzone = 0.9;
@@ -691,6 +848,7 @@ mute_in_background = true"
         config.clamp();
         assert_eq!(config.audio.volume, 100);
         assert_eq!(config.display.res_scale, 1);
+        assert_eq!(config.display.fov_scale, *FOV_SCALE.end());
         assert_eq!(config.controls.mouse_sensitivity, 0.2);
         assert_eq!(config.controls.stick_sensitivity, 1.0);
         assert_eq!(config.controls.stick_deadzone, 0.4);

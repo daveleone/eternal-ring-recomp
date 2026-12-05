@@ -42,6 +42,10 @@ impl Memory {
         self.scratchpad.as_mut_ptr()
     }
 
+    pub fn scratchpad_mut(&mut self) -> &mut [u8] {
+        &mut self.scratchpad
+    }
+
     /// Copy a segment into RAM and zero the rest of its in-memory size (.bss).
     pub fn load(&mut self, addr: u32, data: &[u8], mem_size: u32) -> Result<()> {
         let start = (addr & 0x1FFF_FFFF) as usize;

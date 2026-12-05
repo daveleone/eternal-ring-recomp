@@ -10,7 +10,7 @@
 //! ON/OFF, gauges and footer prompts are drawn with the game's own font and
 //! sprites; until then, and in tests, the built-in drawing stands in.
 
-use crate::config::{Action, AntiAliasing, AspectPreset, Config, SharedConfig, key_label};
+use crate::config::{Action, Anisotropy, AntiAliasing, AspectPreset, Config, HudAspectPreset, SharedConfig, key_label};
 use crate::game_art::{self, GameArt, Image, Sprite};
 use crate::menu_font::{GLYPH_H, GLYPH_W, glyph};
 use std::sync::{Arc, OnceLock};
@@ -84,9 +84,13 @@ enum RowKind {
     WindowMode,
     WindowResolution,
     AspectRatio,
+    HudAspect,
+    FieldOfView,
     InternalScale,
     AntiAliasing,
+    AnisotropicFiltering,
     SharpFilter,
+    Vsync,
     ShowFps,
     ResetDisplay,
     ControlScheme,
@@ -108,9 +112,13 @@ const DISPLAY_ROWS: &[RowKind] = &[
     RowKind::WindowMode,
     RowKind::WindowResolution,
     RowKind::AspectRatio,
+    RowKind::HudAspect,
+    RowKind::FieldOfView,
     RowKind::InternalScale,
     RowKind::AntiAliasing,
+    RowKind::AnisotropicFiltering,
     RowKind::SharpFilter,
+    RowKind::Vsync,
     RowKind::ShowFps,
     RowKind::ResetDisplay,
 ];
@@ -377,6 +385,7 @@ impl OptionsMenu {
         let mut effect = MenuEffect::default();
         let left_side = x < VAL_MID_X;
         match row {
+            RowKind::Vsync => self.config.update(|cfg| cfg.display.vsync = left_side),
             RowKind::ShowFps => self.config.update(|cfg| cfg.display.show_fps = left_side),
             RowKind::InvertMouseY => self.config.update(|cfg| cfg.controls.invert_mouse_y = left_side),
             RowKind::InvertStickY => self.config.update(|cfg| cfg.controls.invert_stick_y = left_side),
@@ -493,6 +502,19 @@ impl OptionsMenu {
                     cfg.display.aspect = AspectPreset::ALL[next];
                 });
             }
+            RowKind::HudAspect => {
+                self.config.update(|cfg| {
+                    let cur = HudAspectPreset::ALL.iter().position(|&h| h == cfg.display.hud_aspect).unwrap_or(0);
+                    let next = cycle_index(cur, HudAspectPreset::ALL.len(), dir);
+                    cfg.display.hud_aspect = HudAspectPreset::ALL[next];
+                });
+            }
+            RowKind::FieldOfView => {
+                self.config.update(|cfg| {
+                    let pct = ((cfg.display.fov_scale * 20.0).round() as i32 + dir).clamp(15, 27);
+                    cfg.display.fov_scale = pct as f32 / 20.0;
+                });
+            }
             RowKind::InternalScale => {
                 self.config.update(|cfg| {
                     let next = (cfg.display.res_scale as i32 + dir).clamp(1, 4) as u32;
@@ -506,9 +528,21 @@ impl OptionsMenu {
                     cfg.display.anti_aliasing = AntiAliasing::ALL[next];
                 });
             }
+            RowKind::AnisotropicFiltering => {
+                self.config.update(|cfg| {
+                    let cur = Anisotropy::ALL.iter().position(|&a| a == cfg.display.anisotropy).unwrap_or(0);
+                    let next = cycle_index(cur, Anisotropy::ALL.len(), dir);
+                    cfg.display.anisotropy = Anisotropy::ALL[next];
+                });
+            }
             RowKind::SharpFilter => {
                 self.config.update(|cfg| {
                     cfg.display.sharp_filter = !cfg.display.sharp_filter;
+                });
+            }
+            RowKind::Vsync => {
+                self.config.update(|cfg| {
+                    cfg.display.vsync = !cfg.display.vsync;
                 });
             }
             RowKind::ShowFps => {
@@ -585,7 +619,9 @@ impl OptionsMenu {
             art: self.art.get(),
             tick: self.frame,
         };
-        if from_pause {
+        let widescreen_pillars_shifted =
+            cfg.display.hud_aspect != HudAspectPreset::Stretched && cfg.display.aspect != AspectPreset::Ratio4x3;
+        if from_pause && !widescreen_pillars_shifted {
             canvas.clear();
         } else {
             canvas.fill_backdrop();
@@ -632,7 +668,7 @@ impl OptionsMenu {
             row_description(cur_row, &cfg)
         };
         canvas.draw_text_er(BOX_X + 28, DESC_Y + 18, &tag, 2, [242, 232, 74, 255]);
-        canvas.draw_text_er(BOX_X + 28, DESC_Y + 56, desc, 1, [238, 238, 238, 255]);
+        canvas.draw_text_er_wrapped(BOX_X + 28, DESC_Y + 56, BOX_W - 56, desc, 1, [238, 238, 238, 255]);
 
         // Bottom PlayStation-styled footer prompt strip.
         draw_footer(&mut canvas, tab, rebinding.is_some());
@@ -655,6 +691,7 @@ fn is_selectable(row: RowKind) -> bool {
 fn is_dimmed(row: RowKind, cfg: &Config) -> bool {
     match row {
         RowKind::WindowResolution => cfg.display.fullscreen,
+        RowKind::HudAspect => cfg.display.aspect == AspectPreset::Ratio4x3,
         RowKind::MouseSensitivity
         | RowKind::InvertMouseY
         | RowKind::StickSensitivity
@@ -674,9 +711,13 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::WindowMode => "Window Mode",
         RowKind::WindowResolution => "Window Resolution",
         RowKind::AspectRatio => "Aspect Ratio",
+        RowKind::HudAspect => "Widescreen HUD",
+        RowKind::FieldOfView => "Field of View",
         RowKind::InternalScale => "Internal Resolution",
         RowKind::AntiAliasing => "Anti-Aliasing",
+        RowKind::AnisotropicFiltering => "Anisotropic Filtering",
         RowKind::SharpFilter => "Scaling Filter",
+        RowKind::Vsync => "VSync",
         RowKind::ShowFps => "FPS Counter",
         RowKind::ResetDisplay => "Reset Display Defaults",
         RowKind::ControlScheme => "Control Scheme",
@@ -714,12 +755,16 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
             }
         }
         RowKind::AspectRatio => ValueWidget::Stepper(cfg.display.aspect.label().into()),
+        RowKind::HudAspect => ValueWidget::Stepper(cfg.display.hud_aspect.label().into()),
+        RowKind::FieldOfView => ValueWidget::Gauge(((cfg.display.fov_scale - 0.75) / 0.60).clamp(0.0, 1.0)),
         RowKind::InternalScale => {
             let s = cfg.display.res_scale;
             ValueWidget::Stepper(format!("{s}x  ({}x{})", 640 * s, 224 * s))
         }
         RowKind::AntiAliasing => ValueWidget::Stepper(cfg.display.anti_aliasing.label().into()),
+        RowKind::AnisotropicFiltering => ValueWidget::Stepper(cfg.display.anisotropy.label().into()),
         RowKind::SharpFilter => ValueWidget::Pair("Smooth", "Sharp", cfg.display.sharp_filter),
+        RowKind::Vsync => ValueWidget::OnOff(cfg.display.vsync),
         RowKind::ShowFps => ValueWidget::OnOff(cfg.display.show_fps),
         RowKind::ResetDisplay => ValueWidget::Action("Confirm"),
         RowKind::ControlScheme => ValueWidget::Pair("Classic", "Modern", cfg.controls.modern),
@@ -759,6 +804,17 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         RowKind::AspectRatio => {
             (format!("[{}]", cfg.display.aspect.label()), "Adjusts horizontal field of view and aspect.")
         }
+        RowKind::HudAspect => (
+            format!("[{}]", cfg.display.hud_aspect.label()),
+            match cfg.display.hud_aspect {
+                HudAspectPreset::Anchored => "Keeps 2D UI aspect-correct; anchors HUD to edges.",
+                HudAspectPreset::Centered => "Keeps 2D menus and HUD in the centered 4:3 area.",
+                HudAspectPreset::Stretched => "Stretches 2D UI to fill the widescreen frame.",
+            },
+        ),
+        RowKind::FieldOfView => {
+            (format!("[{:.0}%]", cfg.display.fov_scale * 100.0), "Adjusts the 3D camera field of view (100% base).")
+        }
         RowKind::InternalScale => {
             let s = cfg.display.res_scale;
             (format!("[{s}x ({}x{})]", 640 * s, 224 * s), "Changes the internal 3D rendering resolution.")
@@ -772,6 +828,9 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
                 AntiAliasing::Msaa4xFxaa => "Combines 4x hardware MSAA with FXAA.",
             },
         ),
+        RowKind::AnisotropicFiltering => {
+            (format!("[{}]", cfg.display.anisotropy.label()), "Sharpens angled floors and walls with mipmaps.")
+        }
         RowKind::SharpFilter => {
             if cfg.display.sharp_filter {
                 ("[Sharp]".into(), "Uses nearest-neighbor scaling for crisp pixels.")
@@ -779,6 +838,10 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
                 ("[Smooth]".into(), "Uses bilinear filtering when scaling the frame.")
             }
         }
+        RowKind::Vsync => (
+            if cfg.display.vsync { "[ON]".into() } else { "[OFF]".into() },
+            "Syncs window frames with your monitor refresh.",
+        ),
         RowKind::ShowFps => (
             if cfg.display.show_fps { "[ON]".into() } else { "[OFF]".into() },
             "Shows the live frame rate in the top-left corner.",
@@ -1492,6 +1555,34 @@ impl Canvas<'_> {
         self.draw_text_er(cx - w / 2, y, text, spacing, c);
     }
 
+    /// Draws `text` inside `max_width`, wrapping at word boundaries onto a
+    /// second line (nudged slightly up) if a single line would overflow.
+    fn draw_text_er_wrapped(&mut self, x: i32, y: i32, max_width: i32, text: &str, spacing: i32, c: [u8; 4]) {
+        if self.text_width_er(text, spacing) <= max_width {
+            self.draw_text_er(x, y, text, spacing, c);
+            return;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            let candidate = if cur.is_empty() { word.to_owned() } else { format!("{cur} {word}") };
+            if !cur.is_empty() && self.text_width_er(&candidate, spacing) > max_width {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+            } else {
+                cur = candidate;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        let start_y = y - 10;
+        let pitch = 24;
+        for (i, line) in lines.iter().take(2).enumerate() {
+            self.draw_text_er(x, start_y + (i as i32) * pitch, line, spacing, c);
+        }
+    }
+
     /// Standard 1x 8×12 text for compact labels (footer, MIN/MAX, FPS badge).
     fn draw_text(&mut self, mut x: i32, y: i32, text: &str, spacing: i32, c: [u8; 4]) {
         if let Some(art) = self.art {
@@ -1626,10 +1717,11 @@ mod tests {
         assert_eq!(eff.set_fullscreen, Some(true));
         assert!(cfg.snapshot().display.fullscreen);
 
-        // Move down to InternalScale (row 3) and step up from 2x to 3x.
-        menu.handle_key(KeyCode::ArrowDown);
-        menu.handle_key(KeyCode::ArrowDown);
-        menu.handle_key(KeyCode::ArrowDown);
+        // Move down to InternalScale and step up from 2x to 3x.
+        let scale_row = DISPLAY_ROWS.iter().position(|&r| r == RowKind::InternalScale).unwrap();
+        for _ in 0..scale_row {
+            menu.handle_key(KeyCode::ArrowDown);
+        }
         menu.handle_key(KeyCode::ArrowRight);
         assert_eq!(cfg.snapshot().display.res_scale, 3);
 
@@ -1696,6 +1788,37 @@ mod tests {
     }
 
     #[test]
+    fn fov_anisotropy_and_vsync_adjust_from_display_tab() {
+        let cfg = test_config();
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        menu.open();
+
+        let goto = |menu: &mut OptionsMenu, target: RowKind| {
+            menu.selected = 0;
+            menu.scroll = 0;
+            let row = DISPLAY_ROWS.iter().position(|&r| r == target).unwrap();
+            for _ in 0..row {
+                menu.handle_key(KeyCode::ArrowDown);
+            }
+        };
+
+        goto(&mut menu, RowKind::FieldOfView);
+        menu.handle_key(KeyCode::ArrowRight);
+        menu.handle_key(KeyCode::ArrowRight);
+        assert!((cfg.snapshot().display.fov_scale - 1.10).abs() < 1e-5);
+
+        goto(&mut menu, RowKind::AnisotropicFiltering);
+        menu.handle_key(KeyCode::ArrowRight);
+        menu.handle_key(KeyCode::ArrowRight);
+        assert_eq!(cfg.snapshot().display.anisotropy, Anisotropy::X4);
+
+        goto(&mut menu, RowKind::Vsync);
+        assert!(cfg.snapshot().display.vsync);
+        menu.handle_key(KeyCode::Enter);
+        assert!(!cfg.snapshot().display.vsync);
+    }
+
+    #[test]
     fn fps_badge_has_a_frame_and_text() {
         let mut pixels = vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize];
         render_fps_badge(&mut pixels, Some(59.6));
@@ -1706,7 +1829,9 @@ mod tests {
 
     #[test]
     fn pause_menu_mode_keeps_outer_margin_transparent() {
-        let cfg = test_config();
+        let mut init = Config::default();
+        init.display.hud_aspect = HudAspectPreset::Stretched;
+        let cfg = SharedConfig::new(init);
         let mut menu = OptionsMenu::new(cfg, Arc::default());
         menu.open_from_pause_menu();
         assert!(menu.from_pause_menu);
@@ -1769,5 +1894,50 @@ mod tests {
 
         menu.handle_pad(button::R1);
         assert_eq!(menu.tab, Tab::Display);
+    }
+
+    #[test]
+    fn all_row_descriptions_fit_inside_the_description_box() {
+        let art = GameArt::read(&game_art::fake::fake_game()).unwrap();
+        let mut pixels = vec![0; (MENU_W * MENU_H * 4) as usize];
+        let max_w = BOX_W - 56;
+        let mut configs = vec![Config::default()];
+        for preset in HudAspectPreset::ALL {
+            let mut c = Config::default();
+            c.display.hud_aspect = preset;
+            configs.push(c);
+        }
+        for aa in AntiAliasing::ALL {
+            let mut c = Config::default();
+            c.display.anti_aliasing = aa;
+            configs.push(c);
+        }
+        for fullscreen in [false, true] {
+            let mut c = Config::default();
+            c.display.fullscreen = fullscreen;
+            c.display.sharp_filter = fullscreen;
+            c.display.vsync = fullscreen;
+            c.display.show_fps = fullscreen;
+            c.controls.modern = fullscreen;
+            configs.push(c);
+        }
+
+        for art_opt in [None, Some(&art)] {
+            let canvas =
+                Canvas { width: MENU_W as i32, height: MENU_H as i32, pixels: &mut pixels, art: art_opt, tick: 0 };
+            for rows in [DISPLAY_ROWS, CONTROLS_ROWS, AUDIO_ROWS] {
+                for &row in rows {
+                    for cfg in &configs {
+                        let (_, desc) = row_description(row, cfg);
+                        let w = canvas.text_width_er(desc, 1);
+                        assert!(
+                            w <= max_w,
+                            "description {desc:?} width {w} exceeds {max_w} (art={})",
+                            art_opt.is_some()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
