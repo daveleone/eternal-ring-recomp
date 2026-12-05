@@ -156,7 +156,7 @@
   scene on the boat. Both transitions read the screen back from the GS,
   which is not supported yet (GS to EE transfer, VIF1 to memory). BUSDIR
   (0x12001040) is stored, which silences 1,664 log lines in 30 s
-- [ ] SIF services: LOADFILE, FILEIO
+- [x] SIF LOADFILE (loads sound IRX modules into IOP RAM in Step 4; FILEIO remains stubbed since `.PSS` playback is hooked directly)
 ## Step 3: graphics
 - [x] DMA to the GS, GS memory and a window. DMAC registers: D_CTRL, D_STAT
   (its mask bits are the kernel's enabled DMAC handlers) and every
@@ -301,7 +301,7 @@
   auto-DMA input FIFO (256-sample left/right halves mixed through BVOL) and
   per-core 24 kHz Schroeder reverb in sound RAM with a 39-tap symmetric FIR
   resampler, driven by `VMIXEL`/`VMIXER`, `MMIX`, `EVOL` and `ATTR` bit 7
-## Step 5: cutscenes, widescreen, frame rate, controls ← current
+## Step 5: cutscenes, widescreen, frame rate, controls
 - [x] Movies played with ffmpeg from the movie player's hook: `formats::pss`
   parses the `.PSS` MPEG-2 sequence header and streams the `SShd`/`SSbd`
   48 kHz stereo PCM audio out of `private_stream_1` packets, while
@@ -338,10 +338,12 @@
   active key config while captured mouse look and right-stick turn the camera
   smoothly in radians during active gameplay (`ER_CLASSIC_CONTROLS=1` or F2
   switches back to classic bindings, `ER_MOUSE_SENSITIVITY` tunes mouse look)
-- [x] Native-styled PC Options overlay menu (`F9` / `Esc`) and persistent config
-  (`settings.toml` / `ER_CONFIG`): Eternal Ring-styled bronze/gold/midnight-teal
-  menu supporting live borderless fullscreen (`F11` / `Alt+Enter`), window
-  resolution, aspect ratio (`16:9` / `16:10` / `21:9` / `4:3`), internal GS
-  scaling (`1×–4×`), anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`),
-  scaling filter, sensitivity / invert Y / deadzone tuning, and full key remapping
-  with keyboard, mouse, and gamepad navigation
+- [x] Native-styled PC Options overlay menu (`F9` / `Esc`, also accessible from
+  the in-game pause menu) and persistent config (`settings.toml` / `ER_CONFIG`):
+  rendered using the game's own font and menu art once loaded, supporting live
+  borderless fullscreen (`F11` / `Alt+Enter`), window resolution, aspect ratio
+  (`16:9` / `16:10` / `21:9` / `4:3`), internal GS scaling (`1×–4×`),
+  anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`), scaling filter,
+  FPS counter, sensitivity / invert Y / deadzone tuning, full key remapping,
+  and an Audio tab (master volume, mute in background) with keyboard, mouse,
+  and gamepad navigation
