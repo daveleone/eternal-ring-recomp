@@ -3,7 +3,9 @@
 //! Draws primitives into per-framebuffer `Rgba8Unorm` render targets (with
 //! optional integer resolution scaling `1×..=4×` and 4× MSAA) and
 //! `Depth32Float` depth buffers, decoding textures lazily from [`LocalMemory`] + [`Clut`] into a
-//! page-generation-tracked GPU texture cache.
+//! page-generation-tracked GPU texture cache. With anisotropic filtering on,
+//! decoded textures also get a mip chain and bilinear draws that wrap the way
+//! hardware samplers do use them.
 
 use super::display::Shown;
 use super::draw::Vertex;
@@ -53,6 +55,8 @@ const FLAG_COLCLAMP: u32 = 1 << 7;
 const FLAG_TFX_SHIFT: u32 = 8;
 const FLAG_ATST_SHIFT: u32 = 10;
 const FLAG_PREMUL_SHIFT: u32 = 13;
+/// Sample with the hardware anisotropic sampler instead of PS2 bilinear.
+const FLAG_HW_SAMPLE: u32 = 1 << 16;
 
 const PREMUL_NONE: u32 = 0;
 const PREMUL_SRC_ALPHA: u32 = 1;
@@ -238,6 +242,11 @@ pub struct GpuGs {
     blit_pipeline_msaa: Option<wgpu::RenderPipeline>,
     blit_nearest: wgpu::Sampler,
     blit_linear: wgpu::Sampler,
+    /// 1 (off), 2, 4, 8 or 16.
+    anisotropy: u16,
+    sampler_bgl: wgpu::BindGroupLayout,
+    /// Anisotropic samplers indexed by [`sampler_index`].
+    sampler_bgs: [wgpu::BindGroup; 4],
     dummy_tex_bg: wgpu::BindGroup,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     rts: HashMap<RtKey, RenderTarget>,
@@ -294,16 +303,26 @@ impl GpuGs {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             }],
         });
+        let sampler_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gs_sampler_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            }],
+        });
+        let sampler_bgs = make_sampler_bgs(&device, &sampler_bgl, 1);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gs_pipeline_layout"),
-            bind_group_layouts: &[Some(&uniform_bgl), Some(&tex_bgl)],
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&tex_bgl), Some(&sampler_bgl)],
             immediate_size: 0,
         });
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -401,6 +420,9 @@ impl GpuGs {
             blit_pipeline_msaa: None,
             blit_nearest,
             blit_linear,
+            anisotropy: 1,
+            sampler_bgl,
+            sampler_bgs,
             dummy_tex_bg,
             pipelines: HashMap::new(),
             rts: HashMap::new(),
@@ -440,6 +462,28 @@ impl GpuGs {
             self.drop_targets(mem);
             self.scale = scale;
         }
+    }
+
+    pub fn anisotropy(&self) -> u16 {
+        self.anisotropy
+    }
+
+    /// Rounds `level` down to 1, 2, 4, 8 or 16; 1 turns anisotropic filtering
+    /// off. Turning it on or off rebuilds decoded textures (with or without
+    /// mips) from VRAM on their next use; render targets are untouched.
+    pub fn set_anisotropy(&mut self, level: u16) {
+        let level = 1u16 << level.clamp(1, 16).ilog2();
+        if level == self.anisotropy {
+            return;
+        }
+        self.flush();
+        if (level > 1) != (self.anisotropy > 1) {
+            self.tex_cache.clear();
+            self.last_tex = None;
+        }
+        self.anisotropy = level;
+        self.sampler_bgs = make_sampler_bgs(&self.device, &self.sampler_bgl, level);
+        self.fast_draw = None;
     }
 
     /// 4 samples, or 1 for anything else.
@@ -832,6 +876,10 @@ impl GpuGs {
                     self.ensure_texture(mem, clut, cache_key, csa_blocks * 16, tex_pages);
                     self.last_tex = Some((cache_key, self.gen_clock));
                 }
+                // REGION_CLAMP/REGION_REPEAT have no sampler equivalent; they stay exact.
+                if self.anisotropy > 1 && bilinear && wu[0] < 2 && wv[0] < 2 {
+                    flags_bits |= FLAG_HW_SAMPLE;
+                }
                 (
                     TexSource::Cached(cache_key),
                     tw as f32,
@@ -1091,6 +1139,7 @@ impl GpuGs {
                 let mut cur_pipeline: Option<PipelineKey> = None;
                 let mut cur_scissor: Option<[u32; 4]> = None;
                 let mut cur_blend_const: Option<u64> = None;
+                let mut cur_sampler: Option<usize> = None;
 
                 for draw in &self.pending[i..end] {
                     if cur_pipeline != Some(draw.pipeline) {
@@ -1115,6 +1164,11 @@ impl GpuGs {
                         TexSource::Feedback(bg) => bg,
                     };
                     pass.set_bind_group(1, tex_bg, &[]);
+                    let si = sampler_index(&draw.params);
+                    if cur_sampler != Some(si) {
+                        pass.set_bind_group(2, &self.sampler_bgs[si], &[]);
+                        cur_sampler = Some(si);
+                    }
                     pass.draw(draw.vertex_start..draw.vertex_end, 0..1);
                 }
             }
@@ -1571,6 +1625,10 @@ impl GpuGs {
                 size,
             );
             entry.built_gen = cur_gen;
+            if entry.texture.mip_level_count() > 1 {
+                let texture = entry.texture.clone();
+                self.generate_mips(&texture);
+            }
             return;
         }
 
@@ -1587,14 +1645,19 @@ impl GpuGs {
 
         decode_texture(mem, clut, &key, csa, &mut self.decode_buf);
         let size = wgpu::Extent3d { width: key.decode_w, height: key.decode_h, depth_or_array_layers: 1 };
+        let (mip_level_count, usage) = if self.anisotropy > 1 {
+            (size.max_mips(wgpu::TextureDimension::D2), wgpu::TextureUsages::RENDER_ATTACHMENT)
+        } else {
+            (1, wgpu::TextureUsages::empty())
+        };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gs_cached_tex"),
             size,
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | usage,
             view_formats: &[],
         });
         self.queue.write_texture(
@@ -1603,6 +1666,9 @@ impl GpuGs {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
             size,
         );
+        if mip_level_count > 1 {
+            self.generate_mips(&texture);
+        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gs_cached_tex_bg"),
@@ -1611,6 +1677,53 @@ impl GpuGs {
         });
         self.tex_cache
             .insert(key, CachedTexture { texture, bind_group, pages, built_gen: cur_gen, last_used: self.frame_clock });
+    }
+
+    /// Fills mip levels 1.. of `texture` by repeatedly halving level 0 with a
+    /// linear blit.
+    fn generate_mips(&self, texture: &wgpu::Texture) {
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_mip_gen") });
+        let level_view = |level: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let mut src = level_view(0);
+        for level in 1..texture.mip_level_count() {
+            let dst = level_view(level);
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gs_mip_bg"),
+                layout: &self.blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_linear) },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("gs_mip_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dst,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blit_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            src = dst;
+        }
+        self.queue.submit([encoder.finish()]);
     }
 
     fn ensure_pipeline(&mut self, key: PipelineKey) {
@@ -1703,6 +1816,34 @@ fn make_blit_pipeline(
         }),
         multiview_mask: None,
         cache: None,
+    })
+}
+
+/// Which of the four `(Repeat|ClampToEdge)²` samplers a draw's wrap modes use.
+fn sampler_index(params: &DrawParams) -> usize {
+    usize::from(params.wrap_u[0] == 1) | usize::from(params.wrap_v[0] == 1) << 1
+}
+
+fn make_sampler_bgs(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, anisotropy: u16) -> [wgpu::BindGroup; 4] {
+    std::array::from_fn(|i| {
+        let mode = |clamp: bool| {
+            if clamp { wgpu::AddressMode::ClampToEdge } else { wgpu::AddressMode::Repeat }
+        };
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gs_aniso_sampler"),
+            address_mode_u: mode(i & 1 != 0),
+            address_mode_v: mode(i & 2 != 0),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: anisotropy,
+            ..Default::default()
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs_sampler_bg"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&sampler) }],
+        })
     })
 }
 
@@ -2124,6 +2265,7 @@ struct DrawParams {
 
 @group(0) @binding(0) var<uniform> params: DrawParams;
 @group(1) @binding(0) var src_tex: texture_2d<f32>;
+@group(2) @binding(0) var hw_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec4<f32>,
@@ -2222,10 +2364,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = in.tex - (dpdx(in.tex) + dpdy(in.tex)) * corner;
     let fog = in.fog - (dpdx(in.fog) + dpdy(in.fog)) * corner;
     var col = clamp(floor(color + 0.5), vec4<f32>(0.0), vec4<f32>(255.0));
+    // Normalised coordinates for the hardware sampler; their derivatives are
+    // taken here, in uniform control flow, and passed to textureSampleGrad.
+    let uv_hw = (tex.xy / tex.z) * params.viewport.w / vec2<f32>(max(params.tex_dim.xy, vec2<i32>(1)));
+    let uv_dx = dpdx(uv_hw);
+    let uv_dy = dpdy(uv_hw);
 
     if (flags & 1u) != 0u {
         let uv = tex.xy / tex.z;
-        let texel = sample_tex(uv);
+        var texel: vec4<f32>;
+        if (flags & 65536u) != 0u {
+            texel = floor(textureSampleGrad(src_tex, hw_sampler, uv_hw, uv_dx, uv_dy) * 255.0 + 0.5);
+        } else {
+            texel = sample_tex(uv);
+        }
         let tfx = (flags >> 8u) & 3u;
         let tcc = (flags & 8u) != 0u;
         let af = col.a;
@@ -2694,5 +2846,146 @@ mod tests {
         assert_picture(&mut hw, true);
         hw.set_gpu_msaa(2);
         assert_eq!(hw.gpu_msaa(), 1);
+    }
+
+    #[test]
+    fn anisotropy_setting_rounds_and_survives_live_toggles() {
+        let mut sw = Gs::default();
+        sw.set_gpu_anisotropy(16);
+        assert_eq!(sw.gpu_anisotropy(), 1, "no GPU, no anisotropic filtering");
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        assert_eq!(hw.gpu_anisotropy(), 1, "off by default");
+        for (asked, got) in
+            [(0, 1), (1, 1), (2, 2), (3, 2), (4, 4), (7, 4), (8, 8), (12, 8), (16, 16), (17, 16), (u16::MAX, 16)]
+        {
+            hw.set_gpu_anisotropy(asked);
+            assert_eq!(hw.gpu_anisotropy(), got, "asked for {asked}");
+        }
+        hw.set_gpu_anisotropy(1);
+        setup_64x64(&mut hw);
+        for level in [8, 16, 1] {
+            // Drawn, uploaded and not yet read back: the change must keep both.
+            draw_left_half_red(&mut hw);
+            upload_strip(&mut hw);
+            hw.set_gpu_anisotropy(level);
+            assert_eq!(hw.gpu_anisotropy(), level);
+            assert_picture(&mut hw, true);
+        }
+    }
+
+    /// A 16x16 black and white checkerboard at block 128, white where x + y is even.
+    fn upload_checkerboard(gs: &mut Gs) {
+        gs.write(reg::BITBLTBUF, (128u64 << 32) | (1u64 << 48));
+        gs.write(reg::TRXPOS, 0);
+        gs.write(reg::TRXREG, 16 | (16u64 << 32));
+        gs.write(reg::TRXDIR, 0);
+        for y in 0..16u64 {
+            let texel = |x: u64| if (x + y).is_multiple_of(2) { 0x80FF_FFFFu64 } else { 0x8000_0000 };
+            for x in (0..16).step_by(2) {
+                gs.write(reg::HWREG, texel(x) | (texel(x + 1) << 32));
+            }
+        }
+    }
+
+    /// The checkerboard as a decal UV sprite `size` pixels square at `(x, y)`,
+    /// spanning `texels` texels from the first texel centre.
+    fn draw_checker(gs: &mut Gs, (x, y): (u64, u64), size: u64, texels: u64, clamp: u64, bilinear: bool) {
+        gs.write(reg::TEX0_1, 128 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35));
+        gs.write(reg::TEX1_1, if bilinear { (1 << 5) | (1 << 6) } else { 0 });
+        gs.write(reg::CLAMP_1, clamp);
+        gs.write(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+        gs.write(reg::UV, 8 | (8 << 16));
+        gs.write(reg::XYZ2, (x << 4) | ((y << 4) << 16));
+        let end = texels * 16 + 8;
+        gs.write(reg::UV, end | (end << 16));
+        gs.write(reg::XYZ2, ((x + size) << 4) | (((y + size) << 4) << 16));
+    }
+
+    const REPEAT_MIN: (u64, u64) = (0, 0);
+    const CLAMP_MIN: (u64, u64) = (16, 0);
+    const REGION_CLAMP_MIN: (u64, u64) = (32, 0);
+    const POINT_MIN: (u64, u64) = (48, 0);
+    const ONE_TO_ONE: (u64, u64) = (0, 16);
+
+    fn checker_scene(gs: &mut Gs) {
+        setup_64x64(gs);
+        upload_checkerboard(gs);
+        let clamp = 1 | (1 << 2);
+        let region_clamp = 2 | (2 << 2) | (15 << 14) | (15 << 34);
+        // Each pixel steps 4 texels: level 0 aliases to white, level 2 is grey.
+        draw_checker(gs, REPEAT_MIN, 8, 32, 0, true);
+        draw_checker(gs, CLAMP_MIN, 4, 16, clamp, true);
+        draw_checker(gs, REGION_CLAMP_MIN, 4, 16, region_clamp, true);
+        draw_checker(gs, POINT_MIN, 4, 16, 0, false);
+        draw_checker(gs, ONE_TO_ONE, 16, 16, 0, true);
+    }
+
+    fn cached_mip_levels(gs: &Gs) -> Vec<u32> {
+        gs.gpu.as_ref().unwrap().tex_cache.values().map(|t| t.texture.mip_level_count()).collect()
+    }
+
+    fn region(frame: &[u32], (x0, y0): (u64, u64), size: u64) -> Vec<u32> {
+        let (x0, y0, size) = (x0 as usize, y0 as usize, size as usize);
+        (y0..y0 + size).flat_map(|y| (x0..x0 + size).map(move |x| frame[y * 64 + x] & 0xFF_FFFF)).collect()
+    }
+
+    fn assert_aliased(frame: &[u32], at: (u64, u64), size: u64, what: &str) {
+        for px in region(frame, at, size) {
+            let r = px & 0xFF;
+            assert!(r >= 200 || r <= 55, "{what}: 0x{px:06X} should be a raw black or white texel");
+        }
+    }
+
+    fn assert_grey(frame: &[u32], at: (u64, u64), size: u64, what: &str) {
+        for px in region(frame, at, size) {
+            for c in [px & 0xFF, (px >> 8) & 0xFF, (px >> 16) & 0xFF] {
+                assert!((100..=156).contains(&c), "{what}: 0x{px:06X} should be the mipmapped grey");
+            }
+        }
+    }
+
+    #[test]
+    fn anisotropic_filtering_mipmaps_hardware_wraps_and_keeps_the_rest_exact() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+        let mut frames = Vec::new();
+        for level in [1u16, 8, 16, 1] {
+            let had_mips = cached_mip_levels(&hw).iter().any(|&n| n > 1);
+            hw.set_gpu_anisotropy(level);
+            if had_mips != (level > 1) {
+                assert!(cached_mip_levels(&hw).is_empty(), "textures rebuild when mips come or go");
+            }
+            checker_scene(&mut hw);
+            let frame = hw.display().unwrap().pixels;
+            let levels = cached_mip_levels(&hw);
+            assert!(!levels.is_empty());
+            let want = if level > 1 { 5 } else { 1 };
+            assert!(levels.iter().all(|&n| n == want), "level {level}: mip levels {levels:?}");
+
+            if level > 1 {
+                assert_grey(&frame, REPEAT_MIN, 8, "REPEAT minified");
+                assert_grey(&frame, CLAMP_MIN, 4, "CLAMP minified");
+            } else {
+                assert_aliased(&frame, REPEAT_MIN, 8, "REPEAT minified, AF off");
+                assert_aliased(&frame, CLAMP_MIN, 4, "CLAMP minified, AF off");
+            }
+            assert_aliased(&frame, POINT_MIN, 4, "point filtered");
+            assert_aliased(&frame, ONE_TO_ONE, 16, "bilinear 1:1");
+            frames.push(frame);
+        }
+        let off = &frames[0];
+        for on in &frames[1..3] {
+            for (at, what) in [(REGION_CLAMP_MIN, "REGION_CLAMP"), (POINT_MIN, "point filtered")] {
+                assert_eq!(region(on, at, 4), region(off, at, 4), "{what} stays exact PS2 sampling");
+            }
+        }
+        assert!(frames[3] == frames[0], "turning AF back off restores the exact picture");
     }
 }

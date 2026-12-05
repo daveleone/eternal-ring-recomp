@@ -182,6 +182,20 @@ impl Gs {
         }
     }
 
+    /// The hardware renderer's anisotropic filtering level; 1 is off.
+    pub fn gpu_anisotropy(&self) -> u16 {
+        self.gpu.as_ref().map_or(1, gpu::GpuGs::anisotropy)
+    }
+
+    /// Sets anisotropic filtering (with mipmapped textures) for bilinear
+    /// draws while running; `level` rounds down to 1 (off), 2, 4, 8 or 16.
+    pub fn set_gpu_anisotropy(&mut self, level: u16) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_anisotropy(level);
+        }
+    }
+
     fn flush_gpu_upload(&mut self) {
         if self.gpu_upload_pending {
             self.gpu_upload_pending = false;
