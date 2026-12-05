@@ -17,8 +17,8 @@ use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const TITLE: &str = "Eternal Ring";
-/// What a TV showed: the picture stretched to 4:3 whatever its size.
-const DISPLAY_ASPECT: f32 = 4.0 / 3.0;
+/// Pre-rendered `.PSS` movies are encoded for 4:3 displays.
+const FMV_ASPECT: f32 = 4.0 / 3.0;
 
 /// Shared `wgpu` handles created with the window so the GS can render on the
 /// same GPU device and present without CPU readbacks.
@@ -50,7 +50,7 @@ pub struct FrameSender {
 
 impl FrameSender {
     pub fn present(&self, frame: Frame) {
-        *self.screen.frame.lock().unwrap() = Some(Presented::Cpu(frame, DISPLAY_ASPECT));
+        *self.screen.frame.lock().unwrap() = Some(Presented::Cpu(frame, FMV_ASPECT));
         self.screen.dirty.store(true, Ordering::Relaxed);
         let _ = self.proxy.send_event(Wake::Frame);
     }
@@ -65,18 +65,28 @@ type GameStart = Box<dyn FnOnce(VblankHook, FrameSender, GpuContext) -> Result<(
 
 pub fn run(
     keyboard: Arc<Input>,
+    aspect: f32,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
-    let mut app =
-        App { screen, proxy, game: Some(Box::new(game)), keyboard, held: 0, window: None, gpu: None, outcome: Ok(()) };
+    let mut app = App {
+        screen,
+        proxy,
+        aspect,
+        game: Some(Box::new(game)),
+        keyboard,
+        held: 0,
+        window: None,
+        gpu: None,
+        outcome: Ok(()),
+    };
     event_loop.run_app(&mut app)?;
     app.outcome
 }
 
-fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&mut Gs) + Send + 'static {
+fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>, aspect: f32) -> impl FnMut(&mut Gs) + Send + 'static {
     let mut was_memory_view = false;
     move |gs: &mut Gs| {
         let memory_view = screen.memory_view.load(Ordering::Relaxed);
@@ -84,11 +94,11 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
         let picture = if memory_view {
             Some(Presented::Cpu(gs.memory_view(), 1.0))
         } else if gs.has_gpu() {
-            gs.display_texture().map(|tex| Presented::Gpu(tex, DISPLAY_ASPECT))
+            gs.display_texture().map(|tex| Presented::Gpu(tex, aspect))
         } else {
             // Coming back from the memory view or a cutscene, the picture is needed even unchanged.
             let frame = if was_memory_view || forced { gs.display() } else { gs.display_if_changed() };
-            frame.map(|f| Presented::Cpu(f, DISPLAY_ASPECT))
+            frame.map(|f| Presented::Cpu(f, aspect))
         };
         was_memory_view = memory_view;
         if let Some(picture) = picture {
@@ -101,6 +111,7 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
 struct App {
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
+    aspect: f32,
     game: Option<GameStart>,
     keyboard: Arc<Input>,
     held: u16,
@@ -114,7 +125,10 @@ impl ApplicationHandler<Wake> for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes().with_title(TITLE).with_inner_size(LogicalSize::new(960, 720));
+        let init_h = 720.0;
+        let init_w = (init_h * self.aspect).round();
+        let attributes =
+            Window::default_attributes().with_title(TITLE).with_inner_size(LogicalSize::new(init_w, init_h));
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
             let window = Arc::new(w);
             Ok((window.clone(), Gpu::new(window)?))
@@ -122,7 +136,7 @@ impl ApplicationHandler<Wake> for App {
         match started {
             Ok((window, gpu)) => {
                 if let Some(game) = self.game.take() {
-                    let hook = vblank_hook(self.screen.clone(), self.proxy.clone());
+                    let hook = vblank_hook(self.screen.clone(), self.proxy.clone(), self.aspect);
                     let sender = FrameSender { screen: self.screen.clone(), proxy: self.proxy.clone() };
                     let ctx = GpuContext { device: gpu.device.clone(), queue: gpu.queue.clone() };
                     let proxy = self.proxy.clone();

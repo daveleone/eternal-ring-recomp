@@ -159,6 +159,49 @@ pub fn set_half_offset(ctx: &mut Ctx, rt: &mut Runtime) {
     rt.mem.write64(draw.wrapping_add(32), (ofy << 32) | ofx);
 }
 
+/// Horizontal projection scale factor relative to the original 4:3 display
+/// (`0.75` at 16:9 for Hor+ widescreen, `1.0` at 4:3).
+pub fn aspect_x_scale(aspect: f32) -> f32 {
+    (4.0 / 3.0) / aspect.clamp(0.5, 4.0)
+}
+
+/// Replaces libvu0's `sceVu0ViewScreenMatrix(m, scrz, ax, ay, cx, cy, zmin, zmax, nearz, farz)`.
+///
+/// Scales horizontal `ax` by `(4/3) / aspect_ratio` so 3D rendering expands
+/// horizontally (Hor+) with true aspect proportions on widescreen displays.
+pub fn view_screen_matrix(ctx: &mut Ctx, rt: &mut Runtime) {
+    let dst = ctx.arg(0);
+    let scrz = ctx.fpr[12];
+    let ax = ctx.fpr[13] * aspect_x_scale(rt.aspect_ratio());
+    let ay = ctx.fpr[14];
+    let cx = ctx.fpr[15];
+    let cy = ctx.fpr[16];
+    let zmin = ctx.fpr[17];
+    let zmax = ctx.fpr[18];
+    let nearz = ctx.fpr[19];
+    let sp = ctx.gpr[crate::ctx::reg::SP].lo as u32;
+    let farz = f32::from_bits(rt.mem.read32(sp));
+
+    let denom = farz - nearz;
+    let az = farz * nearz * (zmax - zmin) / denom;
+    let cz = (-zmax * nearz + zmin * farz) / denom;
+    let mat: [f32; 16] = [ax * scrz, 0.0, 0.0, 0.0, 0.0, ay * scrz, 0.0, 0.0, cx, cy, cz, 1.0, 0.0, 0.0, az, 0.0];
+    for (i, v) in mat.iter().enumerate() {
+        rt.mem.write32(dst.wrapping_add((i * 4) as u32), v.to_bits());
+    }
+}
+
+/// Replaces the game's dynamic FOV callback (`0x001BF260`), which writes the
+/// primary `ViewScreen` matrix (`0x001FF100`) directly with `(fov, 0.5 * fov)`.
+pub fn set_fov(ctx: &mut Ctx, rt: &mut Runtime) {
+    const VIEW_SCREEN: u32 = 0x001F_F100;
+    let arg = ctx.arg(0);
+    let fov = f32::from_bits(rt.mem.read32(arg.wrapping_add(8)));
+    rt.mem.write32(VIEW_SCREEN, (fov * aspect_x_scale(rt.aspect_ratio())).to_bits());
+    rt.mem.write32(arg, 0);
+    rt.mem.write32(VIEW_SCREEN + 20, (fov * 0.5).to_bits());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +310,56 @@ mod tests {
             let ofy = (xyoffset >> 32) & 0xFFFF;
             assert_eq!((ofx, ofy), ((2048 - 320) << 4, (2048 - 112) << 4), "field {field}");
         }
+    }
+
+    #[test]
+    fn view_screen_matrix_scales_x_for_widescreen() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        let dst = 0x001F_F100u32;
+        let sp = 0x0020_0000u32;
+        let run = |rt: &mut Runtime| -> [f32; 16] {
+            rt.mem.write32(sp, 65536.0f32.to_bits());
+            let mut ctx = Ctx::new();
+            ctx.gpr[crate::ctx::reg::A0].lo = u64::from(dst);
+            ctx.gpr[crate::ctx::reg::SP].lo = u64::from(sp);
+            ctx.fpr[12] = 512.0;
+            ctx.fpr[13] = 1.0;
+            ctx.fpr[14] = 0.5;
+            ctx.fpr[15] = 2048.0;
+            ctx.fpr[16] = 2048.0;
+            ctx.fpr[17] = 0.0;
+            ctx.fpr[18] = 16_777_215.0;
+            ctx.fpr[19] = 1.0;
+            view_screen_matrix(&mut ctx, rt);
+            std::array::from_fn(|i| f32::from_bits(rt.mem.read32(dst + (i * 4) as u32)))
+        };
+
+        let m43 = run(&mut rt);
+        assert_eq!(m43[0], 512.0);
+        assert_eq!(m43[5], 256.0);
+        assert_eq!((m43[8], m43[9], m43[11]), (2048.0, 2048.0, 1.0));
+
+        rt.set_aspect_ratio(16.0 / 9.0);
+        let m169 = run(&mut rt);
+        assert!((m169[0] - 384.0).abs() < 1e-4, "16:9 x scale should be 0.75 * 512, got {}", m169[0]);
+        assert_eq!(m169[5], m43[5]);
+        assert_eq!(m169[8..], m43[8..]);
+    }
+
+    #[test]
+    fn set_fov_hook_preserves_widescreen_aspect() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        rt.set_aspect_ratio(16.0 / 9.0);
+        let arg = 0x0021_0000u32;
+        rt.mem.write32(arg, 1);
+        rt.mem.write32(arg + 8, 600.0f32.to_bits());
+        let mut ctx = Ctx::new();
+        ctx.gpr[crate::ctx::reg::A0].lo = u64::from(arg);
+        set_fov(&mut ctx, &mut rt);
+        assert_eq!(rt.mem.read32(arg), 0);
+        let sx = f32::from_bits(rt.mem.read32(0x001F_F100));
+        let sy = f32::from_bits(rt.mem.read32(0x001F_F114));
+        assert!((sx - 450.0).abs() < 1e-4);
+        assert!((sy - 300.0).abs() < 1e-4);
     }
 }
