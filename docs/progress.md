@@ -379,3 +379,5 @@
   (0x00110418) cullers to widen their 4:3 screen-space bounds, near-camera
   bypass radii and behind-camera tolerances symmetrically for Hor+ widescreen
   and higher FOV so edge geometry does not pop out
+- [x] FPS counter moves to the top-right corner, drawn as a small PC Options
+  box in the game's own font, scaling with the window like the menu

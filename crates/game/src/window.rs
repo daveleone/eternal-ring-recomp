@@ -91,10 +91,11 @@ pub fn run(
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
-    let menu = OptionsMenu::new(config.clone(), art);
+    let menu = OptionsMenu::new(config.clone(), art.clone());
     let mut app = App {
         fps: FpsMeter::new(Instant::now(), 0),
         fps_shown: None,
+        art,
         fps_pixels: vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize],
         screen,
         proxy,
@@ -154,8 +155,9 @@ fn vblank_hook(
 
 struct App {
     fps: FpsMeter,
-    /// What the badge says now, in whole frames per second.
-    fps_shown: Option<Option<u32>>,
+    /// What the badge says now, in whole frames per second, and whether in the game's font.
+    fps_shown: Option<(Option<u32>, bool)>,
+    art: Arc<OnceLock<GameArt>>,
     fps_pixels: Vec<u8>,
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
@@ -222,11 +224,12 @@ impl App {
     /// Redraws the badge only when the number on it changes.
     fn update_fps_badge(&mut self) {
         let fps = self.fps.sample(Instant::now(), self.screen.flips.load(Ordering::Relaxed));
-        let shown = fps.map(|f| f.round() as u32);
+        let art = self.art.get();
+        let shown = (fps.map(|f| f.round() as u32), art.is_some());
         if self.fps_shown != Some(shown)
             && let Some(gpu) = &self.gpu
         {
-            render_fps_badge(&mut self.fps_pixels, fps);
+            render_fps_badge(&mut self.fps_pixels, fps, art);
             gpu.set_fps_badge(&self.fps_pixels);
             self.fps_shown = Some(shown);
         }
@@ -620,13 +623,13 @@ impl Gpu {
             view_formats: &[],
         });
         let fps_view = fps_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        // Nearest: the badge is shown at whole multiples of its size.
+        // Linear, like the menu: the badge scales with the window as the menu does.
         let fps_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fps_badge"),
             layout: &overlay_pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&fps_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_nearest) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
             ],
         });
 
@@ -815,8 +818,8 @@ impl Gpu {
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            if show_fps && let Some((x, y, w, h)) = fps_badge_rect(self.config.width as f32, self.config.height as f32)
-            {
+            if show_fps {
+                let (x, y, w, h) = fps_badge_rect(self.config.width as f32, self.config.height as f32);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_pipeline(&self.overlay_pipeline);
                 pass.set_bind_group(0, &self.fps_bg, &[]);
@@ -847,12 +850,12 @@ fn write_present_params(queue: &wgpu::Queue, buf: &wgpu::Buffer, uv: [f32; 4], t
     queue.write_buffer(buf, 0, &bytes);
 }
 
-/// Top-left, at a whole multiple of its size that grows with the window; none
-/// when the window is too small to hold it.
-fn fps_badge_rect(width: f32, height: f32) -> Option<(f32, f32, f32, f32)> {
-    let scale = (height / 720.0).round().max(1.0);
-    let (margin, w, h) = (8.0 * scale, FPS_BADGE_W as f32 * scale, FPS_BADGE_H as f32 * scale);
-    (margin + w <= width && margin + h <= height).then_some((margin, margin, w, h))
+/// Top-right, growing with the window as the menu does: one badge pixel per
+/// screen pixel at 1920 × 1080.
+fn fps_badge_rect(width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let scale = (width / MENU_W as f32).min(height / MENU_H as f32) / 2.0;
+    let (margin, w, h) = (12.0 * scale, FPS_BADGE_W as f32 * scale, FPS_BADGE_H as f32 * scale);
+    (width - margin - w, margin, w, h)
 }
 
 fn choose_present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
@@ -886,10 +889,15 @@ mod tests {
 
     #[test]
     fn fps_badge_grows_with_the_window_and_stays_inside_it() {
-        assert_eq!(fps_badge_rect(1280.0, 720.0), Some((8.0, 8.0, 88.0, 22.0)));
-        assert_eq!(fps_badge_rect(1920.0, 1080.0), Some((16.0, 16.0, 176.0, 44.0)));
-        assert_eq!(fps_badge_rect(3840.0, 2160.0), Some((24.0, 24.0, 264.0, 66.0)));
-        assert_eq!(fps_badge_rect(80.0, 600.0), None);
+        assert_eq!(fps_badge_rect(1920.0, 1080.0), (1772.0, 12.0, 136.0, 44.0));
+        assert_eq!(fps_badge_rect(3840.0, 2160.0), (3544.0, 24.0, 272.0, 88.0));
+        // Ultrawide: sized by the height, still in the right corner.
+        assert_eq!(fps_badge_rect(2560.0, 1080.0), (2412.0, 12.0, 136.0, 44.0));
+        // Narrow: sized by the width, so it always fits.
+        for (width, height) in [(1280.0, 720.0), (320.0, 240.0), (400.0, 1200.0)] {
+            let (x, y, w, h) = fps_badge_rect(width, height);
+            assert!(x > 0.0 && (x + w + y - width).abs() < 1e-3 && y + h < height, "{width}x{height}");
+        }
     }
 
     #[test]
