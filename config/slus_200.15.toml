@@ -104,3 +104,10 @@ runtime = "gs_set_fov"
 address = 0x00119FE0
 runtime = "player_update"
 before = true
+
+# Pause menu frame update: adds `PC Options` to the `Settings` submenu and
+# holds the ornate background frame while the native PC Options overlay is open.
+[[hook]]
+address = 0x00165580
+runtime = "pause_menu"
+before = true

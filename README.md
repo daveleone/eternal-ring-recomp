@@ -67,6 +67,17 @@ menus behave as before. Keys go by position, so other layouts get the same shape
 F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
 classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 
+Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
+resolution, aspect ratio, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
+scaling filter, FPS counter; Controls: scheme, mouse/stick sensitivity, invert Y,
+deadzone, key remapping; Audio: master volume, mute in background). The menu
+draws with the game's own font and menu art once the game has loaded them. F1 releases mouse capture without opening the menu, and
+F11 or Alt+Enter toggles borderless fullscreen.
+
+Settings live in `settings.toml` at the top of the checkout, or wherever `ER_CONFIG`
+points, and are saved whenever they change. The environment variables above override
+it for one run.
+
 Tab switches the window between the picture and all of GS memory.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it

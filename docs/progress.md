@@ -338,3 +338,10 @@
   active key config while captured mouse look and right-stick turn the camera
   smoothly in radians during active gameplay (`ER_CLASSIC_CONTROLS=1` or F2
   switches back to classic bindings, `ER_MOUSE_SENSITIVITY` tunes mouse look)
+- [x] Native-styled PC Options overlay menu (`F9` / `Esc`) and persistent config
+  (`settings.toml` / `ER_CONFIG`): Eternal Ring-styled bronze/gold/midnight-teal
+  menu supporting live borderless fullscreen (`F11` / `Alt+Enter`), window
+  resolution, aspect ratio (`16:9` / `16:10` / `21:9` / `4:3`), internal GS
+  scaling (`1×–4×`), anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`),
+  scaling filter, sensitivity / invert Y / deadzone tuning, and full key remapping
+  with keyboard, mouse, and gamepad navigation

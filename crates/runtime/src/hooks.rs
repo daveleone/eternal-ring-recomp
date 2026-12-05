@@ -2,7 +2,7 @@
 //! of these; the recompiler then emits a stub that calls `rt_hook`, or with
 //! `before = true` calls it on entry to the translated function.
 
-use crate::{Ctx, Runtime, fmv, gs, player, sif, tty};
+use crate::{Ctx, Runtime, fmv, gs, pause_menu, player, sif, tty};
 
 /// Runs in place of the game's function; the game's caller resumes when it
 /// returns. Arguments and results are in `Ctx`, as for the original. A hook
@@ -19,6 +19,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("gs_view_screen_matrix", gs::view_screen_matrix),
     ("gs_set_fov", gs::set_fov),
     ("player_update", player::update),
+    ("pause_menu", pause_menu::tick),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {
