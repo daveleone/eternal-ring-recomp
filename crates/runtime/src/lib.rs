@@ -65,6 +65,7 @@ pub struct Callback {
 }
 
 pub type VblankHook = Box<dyn FnMut(&mut gs::Gs)>;
+pub type FmvHook = Box<dyn FnMut(&str)>;
 
 pub struct Runtime {
     pub mem: Memory,
@@ -82,6 +83,7 @@ pub struct Runtime {
     pub gs: gs::Gs,
     pub tty: tty::Tty,
     on_vblank: Option<VblankHook>,
+    on_fmv: Option<FmvHook>,
     /// Queued by hooks; run when the hook returns.
     callbacks: VecDeque<Callback>,
     /// The kernel's threads, as coroutines.
@@ -120,6 +122,7 @@ impl Runtime {
             gs: gs::Gs::default(),
             tty: tty::Tty::default(),
             on_vblank: None,
+            on_fmv: None,
             callbacks: VecDeque::new(),
             fibers: fibers::Fibers::default(),
             started: Instant::now(),
@@ -130,6 +133,20 @@ impl Runtime {
 
     pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs) + 'static) {
         self.on_vblank = Some(Box::new(hook));
+    }
+
+    pub fn on_fmv(&mut self, hook: impl FnMut(&str) + 'static) {
+        self.on_fmv = Some(Box::new(hook));
+    }
+
+    pub(crate) fn play_fmv(&mut self, name: &str) {
+        if let Some(hook) = &mut self.on_fmv {
+            hook(name);
+            self.last_iop_sync = None;
+            self.iop_cycle_rem = 0;
+        } else {
+            eprintln!("[fmv] {name}: skipped");
+        }
     }
 
     fn vblank(&mut self, now: Duration) {

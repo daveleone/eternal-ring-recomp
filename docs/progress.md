@@ -295,4 +295,11 @@
   per-core 24 kHz Schroeder reverb in sound RAM with a 39-tap symmetric FIR
   resampler, driven by `VMIXEL`/`VMIXER`, `MMIX`, `EVOL` and `ATTR` bit 7
 ## Step 5: cutscenes, widescreen, frame rate, controls
-- [ ] Movies played with ffmpeg from the movie player's hook
+- [x] Movies played with ffmpeg from the movie player's hook: `formats::pss`
+  parses the `.PSS` MPEG-2 sequence header and streams the `SShd`/`SSbd`
+  48 kHz stereo PCM audio out of `private_stream_1` packets, while
+  `crates/game/src/fmv.rs` decodes the MPEG-2 video via `ffmpeg` into the
+  window and feeds audio through the shared `cpal` ring buffer, synced to
+  the host clock. Start, Cross or Circle skips a cutscene; `--headless` and
+  `ER_SKIP_FMV=1` skip automatically, and missing `ffmpeg` falls back to
+  skipping without failing

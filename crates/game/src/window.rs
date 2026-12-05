@@ -23,6 +23,24 @@ const DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 struct Screen {
     frame: Mutex<Option<(Frame, f32)>>,
     memory_view: AtomicBool,
+    /// Set when an external source (such as FMV playback) replaces the display,
+    /// forcing the next vblank to refresh even if GS memory has not changed.
+    dirty: AtomicBool,
+}
+
+/// Thread-safe handle for pushing rendered frames (e.g. cutscenes) to the window.
+#[derive(Clone)]
+pub struct FrameSender {
+    screen: Arc<Screen>,
+    proxy: EventLoopProxy<Wake>,
+}
+
+impl FrameSender {
+    pub fn present(&self, frame: Frame) {
+        *self.screen.frame.lock().unwrap() = Some((frame, DISPLAY_ASPECT));
+        self.screen.dirty.store(true, Ordering::Relaxed);
+        let _ = self.proxy.send_event(Wake::Frame);
+    }
 }
 
 enum Wake {
@@ -30,15 +48,19 @@ enum Wake {
     Exited(Result<(), String>),
 }
 
-pub fn run(keyboard: Arc<Input>, game: impl FnOnce(VblankHook) -> Result<()> + Send + 'static) -> Result<()> {
+pub fn run(
+    keyboard: Arc<Input>,
+    game: impl FnOnce(VblankHook, FrameSender) -> Result<()> + Send + 'static,
+) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
     let hook = vblank_hook(screen.clone(), proxy.clone());
+    let sender = FrameSender { screen: screen.clone(), proxy: proxy.clone() };
     std::thread::Builder::new()
         .name("game".into())
         .spawn(move || {
-            let result = game(Box::new(hook)).map_err(|e| format!("{e:#}"));
+            let result = game(Box::new(hook), sender).map_err(|e| format!("{e:#}"));
             let _ = proxy.send_event(Wake::Exited(result));
         })
         .context("starting the game thread")?;
@@ -52,11 +74,12 @@ fn vblank_hook(screen: Arc<Screen>, proxy: EventLoopProxy<Wake>) -> impl FnMut(&
     let mut was_memory_view = false;
     move |gs: &mut Gs| {
         let memory_view = screen.memory_view.load(Ordering::Relaxed);
+        let forced = screen.dirty.swap(false, Ordering::Relaxed);
         let picture = if memory_view {
             Some((gs.memory_view(), 1.0))
         } else {
-            // Coming back from the memory view, the picture is needed even unchanged.
-            let frame = if was_memory_view { gs.display() } else { gs.display_if_changed() };
+            // Coming back from the memory view or a cutscene, the picture is needed even unchanged.
+            let frame = if was_memory_view || forced { gs.display() } else { gs.display_if_changed() };
             frame.map(|f| (f, DISPLAY_ASPECT))
         };
         was_memory_view = memory_view;

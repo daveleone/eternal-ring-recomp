@@ -62,6 +62,15 @@ impl AudioBuffer {
         self.len() == 0
     }
 
+    pub fn clear(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.ring.clear();
+        s.prev = [0.0; 2];
+        s.curr = [0.0; 2];
+        s.frac = 0.0;
+        s.primed = false;
+    }
+
     pub fn fill_f32(&self, out: &mut [f32], channels: usize, sample_rate: u32) {
         self.fill(out, channels, sample_rate, |sample| sample);
     }
@@ -217,5 +226,16 @@ mod tests {
         let mut tail = [0.0f32; 2];
         buf.fill_f32(&mut tail, 2, 48_000);
         assert!(tail[0] > 0.0 && tail[0] < 0.5);
+    }
+
+    #[test]
+    fn clear_empties_pending_frames() {
+        let buf = AudioBuffer::default();
+        buf.push(&[[16384, -16384], [8192, -8192]]);
+        buf.clear();
+        assert!(buf.is_empty());
+        let mut out = [1.0f32; 2];
+        buf.fill_f32(&mut out, 2, 48_000);
+        assert_eq!(out, [0.0, 0.0]);
     }
 }
