@@ -53,11 +53,27 @@ pub struct JumpTable {
 pub struct Hook {
     pub address: u32,
     pub runtime: String,
+    /// Run the runtime's function first, then the game's own, instead of replacing it.
+    #[serde(default)]
+    pub before: bool,
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_games_config_parses() {
+        let config =
+            Config::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/slus_200.15.toml")).unwrap();
+        assert!(config.hook.iter().any(|h| h.runtime == "player_update" && h.before));
+        assert!(config.hook.iter().any(|h| h.runtime == "sif_call_rpc" && !h.before));
     }
 }

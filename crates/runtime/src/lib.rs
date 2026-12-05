@@ -18,6 +18,7 @@ pub mod intc;
 pub mod iop;
 pub mod kernel;
 pub mod mem;
+pub mod player;
 mod registers;
 pub mod sif;
 pub mod tty;
@@ -82,6 +83,7 @@ pub struct Runtime {
     pub vu1: vu::Vu1,
     pub gs: gs::Gs,
     pub tty: tty::Tty,
+    pub player: player::Player,
     on_vblank: Option<VblankHook>,
     on_fmv: Option<FmvHook>,
     /// Queued by hooks; run when the hook returns.
@@ -123,6 +125,7 @@ impl Runtime {
             vu1: vu::Vu1::default(),
             gs: gs::Gs::default(),
             tty: tty::Tty::default(),
+            player: player::Player::default(),
             on_vblank: None,
             on_fmv: None,
             callbacks: VecDeque::new(),

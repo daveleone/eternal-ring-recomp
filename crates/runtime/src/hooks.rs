@@ -1,10 +1,12 @@
 //! Game functions the runtime replaces. `[[hook]]` in the config names one
-//! of these; the recompiler then emits a stub that calls `rt_hook`.
+//! of these; the recompiler then emits a stub that calls `rt_hook`, or with
+//! `before = true` calls it on entry to the translated function.
 
-use crate::{Ctx, Runtime, fmv, gs, sif, tty};
+use crate::{Ctx, Runtime, fmv, gs, player, sif, tty};
 
 /// Runs in place of the game's function; the game's caller resumes when it
-/// returns. Arguments and results are in `Ctx`, as for the original.
+/// returns. Arguments and results are in `Ctx`, as for the original. A hook
+/// run `before` the function leaves its arguments alone.
 pub type Hook = fn(&mut Ctx, &mut Runtime);
 
 const HOOKS: &[(&str, Hook)] = &[
@@ -16,6 +18,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("gs_set_half_offset", gs::set_half_offset),
     ("gs_view_screen_matrix", gs::view_screen_matrix),
     ("gs_set_fov", gs::set_fov),
+    ("player_update", player::update),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {

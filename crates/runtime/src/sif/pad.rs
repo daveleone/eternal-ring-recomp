@@ -95,7 +95,7 @@ pub mod button {
 }
 
 /// The buttons whose pressure follows the sticks in pressure mode, in order.
-const PRESSURE_ORDER: [u16; 12] = {
+pub(crate) const PRESSURE_ORDER: [u16; 12] = {
     use button::*;
     [RIGHT, LEFT, UP, DOWN, TRIANGLE, CIRCLE, CROSS, SQUARE, L1, R1, L2, R2]
 };

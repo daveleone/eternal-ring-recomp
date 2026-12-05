@@ -46,14 +46,26 @@ cargo xtask run
 ## Controls
 
 A DualShock 2 in the first controller port. Any gamepad works through [gilrs](https://crates.io/crates/gilrs);
-the last one used drives the controller. On the keyboard (by key position, so other
-layouts get the same shape):
+the last one used drives the controller, its buttons as on a DualShock 2.
 
-| PS2 | Key | PS2 | Key |
-|---|---|---|---|
-| D-pad | arrow keys | L1 / R1 | Q / W |
-| Cross / Circle | Z / X | L2 / R2 | 1 / 2 |
-| Square / Triangle | A / S | Start / Select | Enter / Backspace |
+Modern controls are on by default. The left stick, or WASD, walks and strafes; the
+right stick, or the mouse, looks around smoothly. Click the window to capture the
+mouse; Esc or F1 lets it go. They work only while you control the player, so
+menus behave as before. Keys go by position, so other layouts get the same shape:
+
+| PS2 | Modern | Classic |
+|---|---|---|
+| D-pad | arrow keys | arrow keys |
+| Cross (attack, examine) | Z, E, Space, left click | Z |
+| Square (magic) | F, right click | A |
+| Circle | X, R | X |
+| Triangle | Q | S |
+| L1 / R1 | 3 / 4 | Q / W |
+| L2 / R2 | 1 / 2 | 1 / 2 |
+| Start / Select | Enter / Backspace | Enter / Backspace |
+
+F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
+classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 
 Tab switches the window between the picture and all of GS memory.
 

@@ -14,10 +14,11 @@ use std::ops::Range;
 
 const RA: usize = 31;
 
-pub(super) fn emit(out: &mut String, program: &Program, f: &Function, stats: &mut Stats) {
+/// `hook_before`: the index of a hook to call on entry.
+pub(super) fn emit(out: &mut String, program: &Program, f: &Function, hook_before: Option<usize>, stats: &mut Stats) {
     let range = f.start..f.end;
     let labels = labels(program, &range);
-    FunctionWriter { program, f, range, labels, out, stats }.function();
+    FunctionWriter { program, f, range, labels, out, stats }.function(hook_before);
 }
 
 fn labels(program: &Program, range: &Range<u32>) -> BTreeSet<u32> {
@@ -56,11 +57,15 @@ struct FunctionWriter<'a> {
 }
 
 impl FunctionWriter<'_> {
-    fn function(&mut self) {
+    fn function(&mut self, hook_before: Option<usize>) {
         if let Some(name) = &self.f.name {
             self.line(0, format!("// {name}"));
         }
         self.line(0, format!("void f_{:08X}(Ctx *ctx) {{", self.f.start));
+        // Before the first label, so a loop back to the start does not run it again.
+        if let Some(i) = hook_before {
+            self.line(1, format!("rt_hook(ctx, {i}u);"));
+        }
 
         let mut addr = self.range.start;
         let mut falls_through = true;

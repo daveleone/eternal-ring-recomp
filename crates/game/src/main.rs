@@ -1,10 +1,12 @@
 mod audio;
+mod controls;
 mod fmv;
 mod gamepad;
 mod window;
 
 use anyhow::{Context, Result, bail};
 use runtime::audio::buffer::AudioBuffer;
+use runtime::player::Steering;
 use runtime::sif::pad::Input;
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
@@ -96,13 +98,15 @@ fn main() -> Result<()> {
         );
     }
     let aspect = configured_aspect();
-    let gamepad = gamepad::spawn();
+    let settings = controls::Settings::from_env();
+    let (gamepad, sticks) = gamepad::spawn(settings.clone());
     if std::env::args().skip(1).any(|a| a == "--headless") {
-        return run(None, None, None, vec![gamepad], false, aspect);
+        return run(None, None, None, vec![gamepad], vec![sticks], false, aspect);
     }
-    let keyboard = Arc::new(Input::default());
-    window::run(keyboard.clone(), aspect, move |hook, frames, gpu| {
-        run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], true, aspect)
+    let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
+    let controls = controls::Keyboard::new(settings, keyboard.clone(), mouse.clone());
+    window::run(controls, aspect, move |hook, frames, gpu| {
+        run(Some(hook), Some(frames), Some(gpu), vec![keyboard, gamepad], vec![mouse, sticks], true, aspect)
     })
 }
 
@@ -111,6 +115,7 @@ fn run(
     frames: Option<FrameSender>,
     gpu: Option<window::GpuContext>,
     inputs: Vec<Arc<Input>>,
+    steering: Vec<Arc<Steering>>,
     with_audio: bool,
     aspect: f32,
 ) -> Result<()> {
@@ -149,6 +154,9 @@ fn run(
     rt.sif.mc.insert(runtime::sif::mc::Card::open(&save_dir.join("mc0"))?);
     for input in &inputs {
         rt.sif.pad.connect(input.clone());
+    }
+    for s in steering {
+        rt.player.connect(s);
     }
     let (audio_buffer, _audio) = if with_audio {
         let buffer = Arc::new(AudioBuffer::default());
