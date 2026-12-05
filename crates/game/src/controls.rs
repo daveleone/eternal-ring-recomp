@@ -1,20 +1,26 @@
-//! Modern controls, on unless the settings say classic; F2 switches. The
-//! bound keys walk and strafe and the mouse looks around once the window
-//! holds it (click it; Esc or F1 lets go). On a gamepad the left stick walks
-//! and the right stick looks. They steer the player directly
-//! (`runtime::player`); buttons still go through the pad, so arrows, Enter, Z
-//! and X work in menus as before unless rebound.
+//! Modern PC controls, on unless the settings say classic; F2 switches.
+//! WASD moves and strafes in 3D gameplay (and navigates in-game menus), mouse
+//! motion looks around once the window captures the cursor (click during
+//! gameplay; Esc or F1 releases), Left Click attacks (Triangle), Right Click
+//! casts magic (Square), Mouse Wheel or Q cycles Magic Rings (Circle), E
+//! interacts/confirms (Cross), F uses the quick item (Select), and Tab opens
+//! the inventory/camp menu (Start). On a gamepad the left stick walks and the
+//! right stick looks.
 
-use crate::config::{Action, ControlsConfig, SharedConfig, key_label};
+use crate::config::{Action, ControlsConfig, InputCode, MouseBtn, SharedConfig, input_label};
 use runtime::player::Steering;
+use runtime::prompts::ActiveInput;
 use runtime::sif::pad::{Input, State, button};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 use winit::window::{CursorGrabMode, Window};
 
 /// Radians of look per mouse count at sensitivity 1.
 const MOUSE_RADIANS: f32 = 0.0012;
+/// Minimum raw mouse motion before switching prompt icons back to KB/M.
+const MOUSE_WAKE_THRESHOLD: f64 = 4.0;
 
 pub const CLASSIC_KEYS: &str = "arrows, Z cross, X circle, A square, S triangle, Q L1, W R1, 1 L2, 2 R2, \
                                 Enter Start, Backspace Select";
@@ -25,6 +31,17 @@ enum Walk {
     Left,
     Back,
     Right,
+}
+
+impl Walk {
+    fn dpad_bit(self) -> u16 {
+        match self {
+            Walk::Forward => button::UP,
+            Walk::Back => button::DOWN,
+            Walk::Left => button::LEFT,
+            Walk::Right => button::RIGHT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +98,9 @@ fn menu_binding(code: KeyCode) -> Option<u16> {
         KeyCode::ArrowDown => button::DOWN,
         KeyCode::ArrowLeft => button::LEFT,
         KeyCode::ArrowRight => button::RIGHT,
-        KeyCode::KeyZ | KeyCode::Space => button::CROSS,
-        KeyCode::KeyX => button::CIRCLE,
-        KeyCode::Enter => button::START,
-        KeyCode::Backspace => button::SELECT,
+        KeyCode::Enter | KeyCode::Space | KeyCode::KeyZ => button::CROSS,
+        KeyCode::Backspace | KeyCode::KeyX => button::CIRCLE,
+        KeyCode::KeyI => button::START,
         _ => return None,
     })
 }
@@ -96,12 +112,11 @@ fn binding(code: KeyCode, controls: &ControlsConfig) -> Option<Binding> {
     controls.bindings.action_for(code).map(action_binding).or_else(|| menu_binding(code).map(Binding::Button))
 }
 
-fn mouse_button(button: MouseButton) -> Option<u16> {
-    match button {
-        MouseButton::Left => Some(button::CROSS),
-        MouseButton::Right => Some(button::SQUARE),
-        _ => None,
+fn mouse_binding(btn: MouseBtn, controls: &ControlsConfig) -> Option<Binding> {
+    if !controls.modern {
+        return None;
     }
+    controls.bindings.action_for(InputCode::Mouse(btn)).map(action_binding)
 }
 
 /// (yaw, pitch) in radians for a raw mouse movement; up looks up.
@@ -121,25 +136,25 @@ pub fn describe(controls: &ControlsConfig) -> String {
     if !controls.modern {
         return format!("classic controls: {CLASSIC_KEYS}. F2 switches");
     }
-    let key = |action| key_label(controls.bindings.get(action));
+    let bind = |action| input_label(controls.bindings.get(action));
     format!(
-        "modern controls: {}{}{}{} walk, mouse look (click to capture, Esc releases), left click or {} cross, \
-         right click or {} square, {} circle, {} triangle, {} L1, {} R1, {} L2, {} R2, {} Start, {} Select, \
-         arrows, Z/Space cross, X circle. F2 switches",
-        key(Action::MoveForward),
-        key(Action::StrafeLeft),
-        key(Action::MoveBack),
-        key(Action::StrafeRight),
-        key(Action::Cross),
-        key(Action::Square),
-        key(Action::Circle),
-        key(Action::Triangle),
-        key(Action::L1),
-        key(Action::R1),
-        key(Action::L2),
-        key(Action::R2),
-        key(Action::Start),
-        key(Action::Select),
+        "modern controls: {}{}{}{} move, mouse look (click in-game to capture, Esc/F1 releases), {} attack, \
+         {} cast magic, {} interact/walk, {} or scroll cycle magic ring, {} quick item, {} inventory/menu, \
+         {}/{} L1/R1, {}/{} L2/R2. F2 switches",
+        bind(Action::MoveForward),
+        bind(Action::StrafeLeft),
+        bind(Action::MoveBack),
+        bind(Action::StrafeRight),
+        bind(Action::Triangle),
+        bind(Action::Square),
+        bind(Action::Cross),
+        bind(Action::Circle),
+        bind(Action::Select),
+        bind(Action::Start),
+        bind(Action::L1),
+        bind(Action::R1),
+        bind(Action::L2),
+        bind(Action::R2),
     )
 }
 
@@ -151,14 +166,23 @@ pub struct Keyboard {
     generation: u64,
     pad: Arc<Input>,
     steering: Arc<Steering>,
+    in_gameplay: Arc<AtomicBool>,
+    active_input: Arc<ActiveInput>,
     keys: u16,
     mouse: u16,
+    menu_walk: u16,
     walking: Vec<Walk>,
     captured: bool,
 }
 
 impl Keyboard {
-    pub fn new(config: Arc<SharedConfig>, pad: Arc<Input>, steering: Arc<Steering>) -> Self {
+    pub fn new(
+        config: Arc<SharedConfig>,
+        pad: Arc<Input>,
+        steering: Arc<Steering>,
+        in_gameplay: Arc<AtomicBool>,
+        active_input: Arc<ActiveInput>,
+    ) -> Self {
         let generation = config.generation();
         let controls = config.snapshot().controls;
         Keyboard {
@@ -167,8 +191,11 @@ impl Keyboard {
             generation,
             pad,
             steering,
+            in_gameplay,
+            active_input,
             keys: 0,
             mouse: 0,
+            menu_walk: 0,
             walking: Vec::new(),
             captured: false,
         }
@@ -187,9 +214,16 @@ impl Keyboard {
         }
     }
 
+    fn in_gameplay(&self) -> bool {
+        self.in_gameplay.load(Ordering::Relaxed)
+    }
+
     /// Returns false for keys the controls leave to the window.
     pub fn key(&mut self, window: &Window, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         self.refresh();
+        if pressed {
+            self.active_input.report_keyboard_mouse();
+        }
         match code {
             KeyCode::F2 if pressed && !repeat => {
                 self.config.update(|c| c.controls.modern = !c.controls.modern);
@@ -202,40 +236,72 @@ impl Keyboard {
                     self.keys = if pressed { self.keys | bit } else { self.keys & !bit };
                     self.send_buttons();
                 }
-                Some(Binding::Walk(walk)) => {
-                    self.walking.retain(|&w| w != walk);
-                    if pressed {
-                        self.walking.push(walk);
-                    }
-                    let (forward, right) = walk_axes(&self.walking);
-                    self.steering.set_walk(forward, right);
-                }
+                Some(Binding::Walk(walk)) => self.apply_walk(walk, pressed),
                 None => return false,
             },
         }
         true
     }
 
+    fn apply_walk(&mut self, walk: Walk, pressed: bool) {
+        self.walking.retain(|&w| w != walk);
+        let dpad = walk.dpad_bit();
+        if pressed {
+            if self.in_gameplay() {
+                self.walking.push(walk);
+                self.menu_walk &= !dpad;
+            } else {
+                self.menu_walk |= dpad;
+            }
+        } else {
+            self.menu_walk &= !dpad;
+        }
+        let (forward, right) = walk_axes(&self.walking);
+        self.steering.set_walk(forward, right);
+        self.send_buttons();
+    }
+
     pub fn mouse_button(&mut self, window: &Window, button: MouseButton, pressed: bool) {
         self.refresh();
+        if pressed {
+            self.active_input.report_keyboard_mouse();
+        }
         if !self.controls.modern {
             return;
         }
-        if !self.captured {
-            // The click that captures the mouse is not an attack.
-            if pressed && button == MouseButton::Left {
-                self.set_captured(window, true);
-            }
+        let Some(btn) = MouseBtn::from_winit(button) else {
             return;
+        };
+        if !self.captured {
+            if self.in_gameplay() {
+                // The click that captures the mouse during gameplay does not trigger an attack.
+                if pressed && btn == MouseBtn::Left {
+                    self.set_captured(window, true);
+                }
+                return;
+            }
+            // Outside 3D gameplay (Title screen, menus), never trap the cursor on click.
+            // Ignore Left Click if bound to Cross so focusing the window won't accidentally confirm.
+            if btn == MouseBtn::Left && self.controls.bindings.action_for(InputCode::Mouse(btn)) == Some(Action::Cross)
+            {
+                return;
+            }
         }
-        if let Some(bit) = mouse_button(button) {
-            self.mouse = if pressed { self.mouse | bit } else { self.mouse & !bit };
-            self.send_buttons();
+        match mouse_binding(btn, &self.controls) {
+            Some(Binding::Button(bit)) => {
+                self.mouse = if pressed { self.mouse | bit } else { self.mouse & !bit };
+                self.send_buttons();
+            }
+            Some(Binding::Walk(walk)) => self.apply_walk(walk, pressed),
+            None => {}
         }
     }
 
     /// Raw mouse movement, in counts.
     pub fn mouse_moved(&mut self, dx: f64, dy: f64) {
+        if dx.abs() + dy.abs() >= MOUSE_WAKE_THRESHOLD {
+            self.active_input.report_keyboard_mouse();
+        }
         if self.captured {
             self.refresh();
             let (yaw, pitch) = mouse_look(dx, dy, &self.controls);
@@ -243,9 +309,22 @@ impl Keyboard {
         }
     }
 
+    /// Mouse wheel scroll during gameplay cycles equipped Magic Rings.
+    pub fn mouse_wheel(&mut self, delta_lines: i32) {
+        if delta_lines == 0 {
+            return;
+        }
+        self.active_input.report_keyboard_mouse();
+        self.refresh();
+        if self.controls.modern && self.in_gameplay() {
+            // Scroll down (`delta < 0`) = next ring (+1); scroll up (`delta > 0`) = previous (-1).
+            self.steering.cycle_ring(-delta_lines.signum());
+        }
+    }
+
     /// Lets go of everything: keys let go of elsewhere would stay held.
     pub fn release(&mut self, window: &Window) {
-        (self.keys, self.mouse) = (0, 0);
+        (self.keys, self.mouse, self.menu_walk) = (0, 0, 0);
         self.walking.clear();
         self.send_buttons();
         self.steering.stop();
@@ -256,8 +335,13 @@ impl Keyboard {
         self.captured
     }
 
+    pub fn active_input(&self) -> Arc<ActiveInput> {
+        self.active_input.clone()
+    }
+
     fn send_buttons(&self) {
-        self.pad.set(State { buttons: self.keys | self.mouse, ..State::default() });
+        let menu_dpad = if self.in_gameplay() { 0 } else { self.menu_walk };
+        self.pad.set(State { buttons: self.keys | self.mouse | menu_dpad, ..State::default() });
     }
 
     pub fn set_captured(&mut self, window: &Window, captured: bool) {
@@ -302,44 +386,74 @@ mod tests {
         assert_eq!(classic(KeyCode::ArrowUp), Some(Binding::Button(button::UP)));
         assert_eq!(classic(KeyCode::KeyD), None);
         assert_eq!(classic(KeyCode::KeyE), None);
+        assert_eq!(mouse_binding(MouseBtn::Left, &controls), None);
     }
 
     #[test]
-    fn modern_keys_walk_and_keep_the_menu_keys() {
+    fn modern_keys_match_modern_first_person_rpg_expectations() {
         let controls = modern();
         let modern = |code| binding(code, &controls);
         assert_eq!(modern(KeyCode::KeyW), Some(Binding::Walk(Walk::Forward)));
         assert_eq!(modern(KeyCode::KeyA), Some(Binding::Walk(Walk::Left)));
         assert_eq!(modern(KeyCode::KeyS), Some(Binding::Walk(Walk::Back)));
         assert_eq!(modern(KeyCode::KeyD), Some(Binding::Walk(Walk::Right)));
+        assert_eq!(mouse_binding(MouseBtn::Left, &controls), Some(Binding::Button(button::TRIANGLE)));
+        assert_eq!(mouse_binding(MouseBtn::Right, &controls), Some(Binding::Button(button::SQUARE)));
         assert_eq!(modern(KeyCode::KeyE), Some(Binding::Button(button::CROSS)));
+        assert_eq!(modern(KeyCode::KeyQ), Some(Binding::Button(button::CIRCLE)));
+        assert_eq!(modern(KeyCode::KeyF), Some(Binding::Button(button::SELECT)));
+        assert_eq!(modern(KeyCode::Tab), Some(Binding::Button(button::START)));
+        assert_eq!(modern(KeyCode::KeyI), Some(Binding::Button(button::START)));
+        assert_eq!(modern(KeyCode::Digit1), Some(Binding::Button(button::L1)));
+        assert_eq!(modern(KeyCode::Digit2), Some(Binding::Button(button::R1)));
+        assert_eq!(modern(KeyCode::Enter), Some(Binding::Button(button::CROSS)));
         assert_eq!(modern(KeyCode::Space), Some(Binding::Button(button::CROSS)));
-        assert_eq!(modern(KeyCode::KeyF), Some(Binding::Button(button::SQUARE)));
-        assert_eq!(modern(KeyCode::Digit3), Some(Binding::Button(button::L1)));
-        let classic = ControlsConfig { modern: false, ..ControlsConfig::default() };
-        for code in [KeyCode::ArrowUp, KeyCode::ArrowLeft, KeyCode::Enter, KeyCode::KeyZ, KeyCode::KeyX] {
-            assert_eq!(modern(code), binding(code, &classic), "{code:?}");
-        }
-        // Left to the window: Tab shows GS memory.
-        assert_eq!(modern(KeyCode::Tab), None);
-        assert_eq!(mouse_button(MouseButton::Left), Some(button::CROSS));
-        assert_eq!(mouse_button(MouseButton::Right), Some(button::SQUARE));
+        assert_eq!(modern(KeyCode::Backspace), Some(Binding::Button(button::CIRCLE)));
+        assert_eq!(modern(KeyCode::ArrowUp), Some(Binding::Button(button::UP)));
+        assert_eq!(modern(KeyCode::ArrowLeft), Some(Binding::Button(button::LEFT)));
     }
 
     #[test]
-    fn remapped_keys_take_over() {
+    fn remapped_keys_and_mouse_buttons_take_over() {
         let mut controls = modern();
         controls.bindings.set(Action::MoveForward, KeyCode::ArrowUp);
         controls.bindings.set(Action::Cross, KeyCode::KeyX);
         controls.bindings.set(Action::Start, KeyCode::KeyP);
+        controls.bindings.set(Action::Triangle, KeyCode::KeyV);
         let modern = |code| binding(code, &controls);
         assert_eq!(modern(KeyCode::ArrowUp), Some(Binding::Walk(Walk::Forward)));
         assert_eq!(modern(KeyCode::KeyW), None, "nothing is bound to the old key");
         assert_eq!(modern(KeyCode::KeyX), Some(Binding::Button(button::CROSS)));
         assert_eq!(modern(KeyCode::KeyE), None);
         assert_eq!(modern(KeyCode::KeyP), Some(Binding::Button(button::START)));
-        assert_eq!(modern(KeyCode::Enter), Some(Binding::Button(button::START)), "menu key still works");
+        assert_eq!(modern(KeyCode::KeyV), Some(Binding::Button(button::TRIANGLE)));
+        assert_eq!(mouse_binding(MouseBtn::Left, &controls), None);
+        assert_eq!(modern(KeyCode::Enter), Some(Binding::Button(button::CROSS)), "menu confirm still works");
         assert_eq!(modern(KeyCode::ArrowDown), Some(Binding::Button(button::DOWN)));
+    }
+
+    #[test]
+    fn wasd_drives_dpad_in_menus_and_steering_in_gameplay() {
+        let config = SharedConfig::new(Config::default());
+        let pad = Arc::new(Input::default());
+        let steering = Arc::new(Steering::default());
+        let in_gameplay = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(ActiveInput::default());
+        let mut kb = Keyboard::new(config, pad.clone(), steering, in_gameplay.clone(), active);
+
+        // Outside gameplay (menus): Walk::Forward presses D-pad UP.
+        kb.apply_walk(Walk::Forward, true);
+        assert_eq!(pad.get().buttons, button::UP);
+        kb.apply_walk(Walk::Forward, false);
+        assert_eq!(pad.get().buttons, 0);
+
+        // In gameplay: Walk::Forward steers without holding D-pad UP on the pad.
+        in_gameplay.store(true, Ordering::Relaxed);
+        kb.apply_walk(Walk::Forward, true);
+        assert_eq!(pad.get().buttons, 0);
+        assert_eq!(walk_axes(&kb.walking), (1.0, 0.0));
+        kb.apply_walk(Walk::Forward, false);
+        assert_eq!(walk_axes(&kb.walking), (0.0, 0.0));
     }
 
     #[test]
@@ -365,7 +479,8 @@ mod tests {
     #[test]
     fn keyboard_picks_up_setting_changes() {
         let config = SharedConfig::new(Config::default());
-        let mut keyboard = Keyboard::new(config.clone(), Arc::default(), Arc::default());
+        let mut keyboard =
+            Keyboard::new(config.clone(), Arc::default(), Arc::default(), Arc::default(), Arc::default());
         assert!(keyboard.describe().starts_with("modern controls: WASD"));
         config.update(|c| {
             c.controls.bindings.set(Action::MoveForward, KeyCode::KeyI);

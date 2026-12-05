@@ -10,10 +10,18 @@
 //! ON/OFF, gauges and footer prompts are drawn with the game's own font and
 //! sprites; until then, and in tests, the built-in drawing stands in.
 
-use crate::config::{Action, Anisotropy, AntiAliasing, AspectPreset, Config, HudAspectPreset, SharedConfig, key_label};
+use crate::config::{
+    Action, Anisotropy, AntiAliasing, AspectPreset, Config, HudAspectPreset, InputCode, MouseBtn, PromptStyle,
+    SharedConfig, input_label,
+};
 use crate::game_art::{self, GameArt, Image, Sprite};
 use crate::menu_font::{GLYPH_H, GLYPH_W, glyph};
+use runtime::prompts::{
+    self, ACCENT_CIRCLE, ACCENT_CROSS, ACCENT_NEUTRAL, ACCENT_SELECT, ACCENT_SQUARE, ACCENT_TRIANGLE, ActiveInput,
+    ICON_SIZE, InputDevice, MouseIcon,
+};
 use std::sync::{Arc, OnceLock};
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 pub const MENU_W: u32 = 960;
@@ -94,6 +102,7 @@ enum RowKind {
     ShowFps,
     ResetDisplay,
     ControlScheme,
+    ButtonPrompts,
     MouseSensitivity,
     InvertMouseY,
     StickSensitivity,
@@ -126,6 +135,7 @@ const DISPLAY_ROWS: &[RowKind] = &[
 
 const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::ControlScheme,
+    RowKind::ButtonPrompts,
     RowKind::MouseSensitivity,
     RowKind::InvertMouseY,
     RowKind::StickSensitivity,
@@ -137,16 +147,16 @@ const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::Bind(Action::MoveBack),
     RowKind::Bind(Action::StrafeLeft),
     RowKind::Bind(Action::StrafeRight),
-    RowKind::Bind(Action::Cross),
-    RowKind::Bind(Action::Square),
-    RowKind::Bind(Action::Circle),
     RowKind::Bind(Action::Triangle),
+    RowKind::Bind(Action::Square),
+    RowKind::Bind(Action::Cross),
+    RowKind::Bind(Action::Circle),
+    RowKind::Bind(Action::Select),
+    RowKind::Bind(Action::Start),
     RowKind::Bind(Action::L1),
     RowKind::Bind(Action::R1),
     RowKind::Bind(Action::L2),
     RowKind::Bind(Action::R2),
-    RowKind::Bind(Action::Start),
-    RowKind::Bind(Action::Select),
     RowKind::ResetControls,
 ];
 
@@ -163,6 +173,8 @@ pub struct OptionsMenu {
     config: Arc<SharedConfig>,
     /// The game's font and sprites, once it has loaded them.
     art: Arc<OnceLock<GameArt>>,
+    /// Tracks whether the player last used Keyboard/Mouse or a Gamepad.
+    active_input: Arc<ActiveInput>,
     open: bool,
     from_pause_menu: bool,
     tab: Tab,
@@ -175,10 +187,11 @@ pub struct OptionsMenu {
 }
 
 impl OptionsMenu {
-    pub fn new(config: Arc<SharedConfig>, art: Arc<OnceLock<GameArt>>) -> Self {
+    pub fn new(config: Arc<SharedConfig>, art: Arc<OnceLock<GameArt>>, active_input: Arc<ActiveInput>) -> Self {
         OptionsMenu {
             config,
             art,
+            active_input,
             open: false,
             from_pause_menu: false,
             tab: Tab::Display,
@@ -308,12 +321,25 @@ impl OptionsMenu {
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => self.step_selected(-1),
             KeyCode::ArrowRight | KeyCode::KeyD => self.step_selected(1),
-            KeyCode::Enter | KeyCode::Space | KeyCode::KeyZ => self.activate_selected(),
-            KeyCode::KeyX => {
+            KeyCode::Enter | KeyCode::Space | KeyCode::KeyE | KeyCode::KeyZ => self.activate_selected(),
+            KeyCode::Backspace | KeyCode::KeyX => {
                 self.close();
                 MenuEffect::default()
             }
             _ => MenuEffect::default(),
+        }
+    }
+
+    /// Binds a mouse button while waiting for a new binding.
+    pub fn handle_mouse_rebind(&mut self, button: MouseButton) {
+        if let Some(action) = self.rebinding
+            && let Some(btn) = MouseBtn::from_winit(button)
+        {
+            let mut bound = false;
+            self.config.update(|cfg| bound = cfg.controls.bindings.set(action, btn));
+            if bound {
+                self.rebinding = None;
+            }
         }
     }
 
@@ -558,6 +584,13 @@ impl OptionsMenu {
                     cfg.controls.modern = !cfg.controls.modern;
                 });
             }
+            RowKind::ButtonPrompts => {
+                self.config.update(|cfg| {
+                    let cur = PromptStyle::ALL.iter().position(|&p| p == cfg.controls.button_prompts).unwrap_or(0);
+                    let next = cycle_index(cur, PromptStyle::ALL.len(), dir);
+                    cfg.controls.button_prompts = PromptStyle::ALL[next];
+                });
+            }
             RowKind::MouseSensitivity => {
                 self.config.update(|cfg| {
                     let next = ((cfg.controls.mouse_sensitivity * 10.0).round() as i32 + dir).clamp(2, 30);
@@ -615,6 +648,7 @@ impl OptionsMenu {
         let selected = self.selected;
         let rebinding = self.rebinding;
         let from_pause = self.from_pause_menu;
+        let device = self.active_input.effective(cfg.controls.button_prompts.runtime_mode());
 
         let mut canvas = Canvas {
             width: MENU_W as i32,
@@ -638,7 +672,7 @@ impl OptionsMenu {
         canvas.draw_notched_box(BOX_X, TOP_Y, BOX_W, TOP_H, 238);
 
         // Minimal inline section tabs at top of the options box.
-        draw_tabs(&mut canvas, tab);
+        draw_tabs(&mut canvas, tab, device);
 
         // Option rows.
         let end = (scroll + VISIBLE_ROWS).min(rows.len());
@@ -667,15 +701,15 @@ impl OptionsMenu {
         canvas.draw_notched_box(BOX_X, DESC_Y, BOX_W, DESC_H, 238);
         let cur_row = rows[selected];
         let (tag, desc) = if rebinding.is_some() {
-            ("[PRESS ANY KEY]".to_owned(), "Press the key you want to bind, or Esc to cancel.")
+            ("[PRESS INPUT]".to_owned(), "Press a key or mouse button, or Esc to cancel.")
         } else {
             row_description(cur_row, &cfg)
         };
         canvas.draw_text_er(BOX_X + 28, DESC_Y + 18, &tag, 2, [242, 232, 74, 255]);
         canvas.draw_text_er_wrapped(BOX_X + 28, DESC_Y + 56, BOX_W - 56, desc, 1, [238, 238, 238, 255]);
 
-        // Bottom PlayStation-styled footer prompt strip.
-        draw_footer(&mut canvas, tab, rebinding.is_some());
+        // Bottom footer prompt strip adapting to Keyboard/Mouse vs. Controller.
+        draw_footer(&mut canvas, tab, rebinding.is_some(), device);
 
         &self.pixels
     }
@@ -725,6 +759,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::ShowFps => "FPS Counter",
         RowKind::ResetDisplay => "Reset Display Defaults",
         RowKind::ControlScheme => "Control Scheme",
+        RowKind::ButtonPrompts => "Button Prompts",
         RowKind::MouseSensitivity => "Mouse Sensitivity",
         RowKind::InvertMouseY => "Invert Mouse Y",
         RowKind::StickSensitivity => "Right Stick Sensitivity",
@@ -745,7 +780,7 @@ enum ValueWidget {
     Pair(&'static str, &'static str, bool),
     Gauge(f32),
     Stepper(String),
-    Key(String),
+    Input(InputCode, Action),
     Action(&'static str),
 }
 
@@ -773,13 +808,14 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::ShowFps => ValueWidget::OnOff(cfg.display.show_fps),
         RowKind::ResetDisplay => ValueWidget::Action("Confirm"),
         RowKind::ControlScheme => ValueWidget::Pair("Classic", "Modern", cfg.controls.modern),
+        RowKind::ButtonPrompts => ValueWidget::Stepper(cfg.controls.button_prompts.label().into()),
         RowKind::MouseSensitivity => ValueWidget::Gauge(((cfg.controls.mouse_sensitivity - 0.2) / 2.8).clamp(0.0, 1.0)),
         RowKind::InvertMouseY => ValueWidget::OnOff(cfg.controls.invert_mouse_y),
         RowKind::StickSensitivity => ValueWidget::Gauge(((cfg.controls.stick_sensitivity - 0.5) / 2.0).clamp(0.0, 1.0)),
         RowKind::InvertStickY => ValueWidget::OnOff(cfg.controls.invert_stick_y),
         RowKind::StickDeadzone => ValueWidget::Gauge(((cfg.controls.stick_deadzone - 0.05) / 0.35).clamp(0.0, 1.0)),
         RowKind::Rumble => ValueWidget::OnOff(cfg.controls.rumble),
-        RowKind::Bind(action) => ValueWidget::Key(key_label(cfg.controls.bindings.get(action)).to_owned()),
+        RowKind::Bind(action) => ValueWidget::Input(cfg.controls.bindings.get(action), action),
         RowKind::ResetControls => ValueWidget::Action("Confirm"),
         RowKind::Volume => ValueWidget::Gauge(cfg.audio.volume as f32 / 100.0),
         RowKind::MuteInBackground => ValueWidget::OnOff(cfg.audio.mute_in_background),
@@ -850,16 +886,24 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         ),
         RowKind::ShowFps => (
             if cfg.display.show_fps { "[ON]".into() } else { "[OFF]".into() },
-            "Shows the live frame rate in the top-left corner.",
+            "Shows the live frame rate in the top-right corner.",
         ),
         RowKind::ResetDisplay => ("[Reset Display]".into(), "Restores all display settings to defaults."),
         RowKind::ControlScheme => {
             if cfg.controls.modern {
-                ("[Modern]".into(), "WASD movement, mouse look, and dual-stick camera.")
+                ("[Modern]".into(), "WASD, mouse look, LMB attack, RMB magic, dual-stick.")
             } else {
                 ("[Classic]".into(), "Original PS2 tank and shoulder controls.")
             }
         }
+        RowKind::ButtonPrompts => (
+            format!("[{}]", cfg.controls.button_prompts.label()),
+            match cfg.controls.button_prompts {
+                PromptStyle::Auto => "Switches icons automatically on keyboard or pad use.",
+                PromptStyle::KeyboardMouse => "Always displays Keyboard and Mouse button icons.",
+                PromptStyle::Gamepad => "Always displays PlayStation controller button icons.",
+            },
+        ),
         RowKind::MouseSensitivity => {
             (format!("[{:.1}x]", cfg.controls.mouse_sensitivity), "Adjusts mouse camera speed in Modern Controls.")
         }
@@ -881,8 +925,22 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
             (if cfg.controls.rumble { "[ON]".into() } else { "[OFF]".into() }, "Lets the game vibrate your gamepad.")
         }
         RowKind::Bind(action) => (
-            format!("[{}]", key_label(cfg.controls.bindings.get(action))),
-            "Press Enter to assign a new key for this action.",
+            format!("[{}]", input_label(cfg.controls.bindings.get(action))),
+            match action {
+                Action::MoveForward | Action::MoveBack | Action::StrafeLeft | Action::StrafeRight => {
+                    "Move/strafe in-game and navigate menus. Press Enter."
+                }
+                Action::Triangle => "Sword attack / menu detail (Triangle). Press Enter.",
+                Action::Square => "Cast equipped Magic Ring (Square). Press Enter.",
+                Action::Cross => "Interact, confirm, or hold to walk slowly (Cross).",
+                Action::Circle => "Cycle Magic Ring (or Wheel) / Cancel menu (Circle).",
+                Action::Select => "Use equipped Quick Item (Select). Press Enter.",
+                Action::Start => "Open inventory, rings, and camp menu (Start).",
+                Action::L1 => "Previous menu tab/page (L1). Press Enter to rebind.",
+                Action::R1 => "Next menu tab/page (R1). Press Enter to rebind.",
+                Action::L2 => "Look up / page up (L2). Press Enter to rebind.",
+                Action::R2 => "Look down / page down (R2). Press Enter to rebind.",
+            },
         ),
         RowKind::ResetControls => ("[Reset Controls]".into(), "Restores all control settings to defaults."),
         RowKind::Volume => (format!("[{}%]", cfg.audio.volume), "Sets the loudness of all game sound and movies."),
@@ -895,11 +953,19 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
     }
 }
 
-fn draw_tabs(canvas: &mut Canvas<'_>, active: Tab) {
+fn draw_tabs(canvas: &mut Canvas<'_>, active: Tab, device: InputDevice) {
     let text_y = TAB_Y + 3;
     let last = TAB_X[TAB_X.len() - 1];
-    canvas.draw_text(TAB_X[0] - 52, TAB_Y + 7, "[L1]", 1, [142, 128, 96, 255]);
-    canvas.draw_text(last + TAB_W + 14, TAB_Y + 7, "[R1]", 1, [142, 128, 96, 255]);
+    match device {
+        InputDevice::Gamepad => {
+            canvas.draw_text(TAB_X[0] - 52, TAB_Y + 7, "[L1]", 1, [142, 128, 96, 255]);
+            canvas.draw_text(last + TAB_W + 14, TAB_Y + 7, "[R1]", 1, [142, 128, 96, 255]);
+        }
+        InputDevice::KeyboardMouse => {
+            let tab_icon = prompts::render_keycap("TAB", ACCENT_NEUTRAL);
+            canvas.draw_rgba_icon(&tab_icon, last + TAB_W + 14, TAB_Y + 1, 24, 24, [255; 4]);
+        }
+    }
     for (i, (tab, x)) in Tab::ALL.into_iter().zip(TAB_X).enumerate() {
         let col = if tab == active { [252, 252, 252, 255] } else { [104, 104, 108, 255] };
         canvas.draw_text_er_centered(x + TAB_W / 2, text_y, tab.title(), 2, col);
@@ -996,7 +1062,8 @@ fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selecte
             let display = if selected && !dimmed { format!("< {text} >") } else { text };
             canvas.draw_text_er_centered(VAL_MID_X, text_y, &display, 1, active_white);
         }
-        ValueWidget::Key(text) => {
+        ValueWidget::Input(code, action) => {
+            let text = input_label(code);
             let col = if dimmed {
                 [108, 108, 112, 255]
             } else if selected {
@@ -1004,7 +1071,22 @@ fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selecte
             } else {
                 [232, 232, 236, 255]
             };
-            canvas.draw_text_er_centered(VAL_MID_X, text_y, &text, 2, col);
+            let accent = match action {
+                Action::Cross => ACCENT_CROSS,
+                Action::Circle => ACCENT_CIRCLE,
+                Action::Triangle => ACCENT_TRIANGLE,
+                Action::Square => ACCENT_SQUARE,
+                Action::Select => ACCENT_SELECT,
+                _ => ACCENT_NEUTRAL,
+            };
+            let icon = prompts::render_prompt_icon(&code.to_prompt_icon(), accent);
+            let tint = if dimmed { [128, 128, 132, 180] } else { [255; 4] };
+            let text_w = canvas.text_width_er(&text, 2);
+            let icon_w = 24;
+            let gap = 10;
+            let start_x = VAL_MID_X - (icon_w + gap + text_w) / 2;
+            canvas.draw_rgba_icon(&icon, start_x, y + 2, icon_w, 24, tint);
+            canvas.draw_text_er(start_x + icon_w + gap, text_y, &text, 2, col);
         }
         ValueWidget::Action(text) => {
             let col = if selected { [244, 232, 108, 255] } else { [146, 134, 102, 255] };
@@ -1026,7 +1108,7 @@ fn draw_section(canvas: &mut Canvas<'_>, y: i32, title: &str) {
     canvas.draw_text_er_centered(cx, y + 4, title, 2, [202, 182, 128, 255]);
 }
 
-fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
+fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool, device: InputDevice) {
     let fy = 492;
     let fh = 32;
     canvas.fill_vgrad(BOX_X + 40, fy, BOX_W - 80, fh, [24, 22, 18, 210], [10, 10, 10, 228]);
@@ -1036,11 +1118,49 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
     let ty = fy + (fh - GLYPH_H as i32) / 2;
     let txt = [212, 210, 206, 255];
     if rebinding {
-        canvas.draw_text_centered(MENU_W as i32 / 2, ty, "PRESS ANY KEY TO BIND     ESC: CANCEL", 2, txt);
+        let hint = match device {
+            InputDevice::Gamepad => "PRESS KEY OR MOUSE BUTTON     O: CANCEL",
+            InputDevice::KeyboardMouse => "PRESS KEY OR MOUSE BUTTON     ESC: CANCEL",
+        };
+        canvas.draw_text_centered(MENU_W as i32 / 2, ty, hint, 2, txt);
         return;
     }
     let next = Tab::ALL[cycle_index(tab.index(), Tab::ALL.len(), 1)].title().to_uppercase();
     let other = next.as_str();
+
+    if device == InputDevice::KeyboardMouse {
+        let icon_y = fy + 2;
+        let icon_w = 28;
+        let icon_h = 28;
+        let white = [255; 4];
+        let label_col = [192, 192, 192, 208];
+        let nav = prompts::render_dpad_ud(Some(['W', 'S']));
+        let confirm = prompts::render_mouse(MouseIcon::Left, ACCENT_CROSS);
+        let back = prompts::render_keycap("ESC", ACCENT_CIRCLE);
+        let tab_key = prompts::render_keycap("TAB", ACCENT_NEUTRAL);
+
+        if let Some(art) = canvas.art {
+            for (x, icon, word) in [(146, &nav, 32.0), (284, &confirm, 128.0), (434, &back, 144.0)] {
+                canvas.draw_rgba_icon(icon, x, icon_y, icon_w, icon_h, white);
+                canvas.draw_sprite(Sprite::Labels, [0.0, word, 128.0, 16.0], x + 34, fy + 7, label_col);
+            }
+            canvas.draw_rgba_icon(&tab_key, 594, icon_y, icon_w, icon_h, white);
+            canvas.draw_game_text(art, 628, fy + 6, other, 0.8, label_col);
+        } else {
+            canvas.draw_rgba_icon(&nav, 140, icon_y, icon_w, icon_h, white);
+            canvas.draw_text(174, ty, "SELECT", 2, txt);
+
+            canvas.draw_rgba_icon(&confirm, 286, icon_y, icon_w, icon_h, white);
+            canvas.draw_text(320, ty, "CHANGE", 2, txt);
+
+            canvas.draw_rgba_icon(&back, 438, icon_y, icon_w, icon_h, white);
+            canvas.draw_text(472, ty, "RETURN", 2, txt);
+
+            canvas.draw_rgba_icon(&tab_key, 596, icon_y, icon_w, icon_h, white);
+            canvas.draw_text(630, ty, other, 2, [186, 178, 154, 255]);
+        }
+        return;
+    }
 
     if let Some(art) = canvas.art {
         // As the game lays out its own footer: an icon, then its word.
@@ -1069,7 +1189,7 @@ fn draw_footer(canvas: &mut Canvas<'_>, tab: Tab, rebinding: bool) {
     canvas.draw_text(462, ty, "RETURN", 2, txt);
 
     // Tab toggle prompt
-    canvas.draw_text(596, ty, &format!("[TAB / L1 R1]  {other}"), 1, [186, 178, 154, 255]);
+    canvas.draw_text(596, ty, &format!("[L1 R1]  {other}"), 1, [186, 178, 154, 255]);
 }
 
 /// The FPS badge, in the menu's pixels: room for `999 FPS` in the game's font.
@@ -1187,6 +1307,17 @@ impl Canvas<'_> {
             let dst = [x as f32, y as f32, src[2] * ART_SX, src[3] * ART_SY];
             self.blit(art.sprite(sprite), src, dst, tint);
         }
+    }
+
+    /// Draws a 24×24 procedural prompt icon scaled cleanly to `w × h`.
+    fn draw_rgba_icon(&mut self, pixels: &[[u8; 4]], x: i32, y: i32, w: i32, h: i32, tint: [u8; 4]) {
+        let image = Image { width: ICON_SIZE as u32, height: ICON_SIZE as u32, pixels: pixels.to_vec() };
+        self.blit(
+            &image,
+            [0.0, 0.0, ICON_SIZE as f32, ICON_SIZE as f32],
+            [x as f32, y as f32, w as f32, h as f32],
+            tint,
+        );
     }
 
     /// One line in the game's font, `scale` times its usual size; returns its
@@ -1720,10 +1851,14 @@ mod tests {
         SharedConfig::new(Config::default())
     }
 
+    fn test_menu(cfg: Arc<SharedConfig>) -> OptionsMenu {
+        OptionsMenu::new(cfg, Arc::default(), Arc::default())
+    }
+
     #[test]
     fn keyboard_navigation_steps_options_and_switches_tabs() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
         assert!(menu.is_open());
 
@@ -1751,7 +1886,14 @@ mod tests {
         assert!(menu.is_rebinding());
         menu.handle_key(KeyCode::KeyI);
         assert!(!menu.is_rebinding());
-        assert_eq!(cfg.snapshot().controls.bindings.get(Action::MoveForward), KeyCode::KeyI);
+        assert_eq!(cfg.snapshot().controls.bindings.get(Action::MoveForward), InputCode::Key(KeyCode::KeyI));
+
+        // Mouse button rebinding works too.
+        menu.handle_key(KeyCode::Enter);
+        assert!(menu.is_rebinding());
+        menu.handle_mouse_rebind(MouseButton::Middle);
+        assert!(!menu.is_rebinding());
+        assert_eq!(cfg.snapshot().controls.bindings.get(Action::MoveForward), InputCode::Mouse(MouseBtn::Middle));
 
         // Esc closes the menu when not rebinding.
         menu.handle_key(KeyCode::Escape);
@@ -1761,7 +1903,7 @@ mod tests {
     #[test]
     fn navigation_steps_over_the_key_bindings_divider() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
         menu.set_tab(Tab::Controls);
         let divider = CONTROLS_ROWS.iter().position(|&r| !is_selectable(r)).unwrap();
@@ -1791,7 +1933,7 @@ mod tests {
     #[test]
     fn fps_counter_toggles_from_the_display_tab() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
         let row = DISPLAY_ROWS.iter().position(|&r| r == RowKind::ShowFps).unwrap();
         for _ in 0..row {
@@ -1806,7 +1948,7 @@ mod tests {
     #[test]
     fn fov_anisotropy_and_vsync_adjust_from_display_tab() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
 
         let goto = |menu: &mut OptionsMenu, target: RowKind| {
@@ -1872,7 +2014,7 @@ mod tests {
         let mut init = Config::default();
         init.display.hud_aspect = HudAspectPreset::Stretched;
         let cfg = SharedConfig::new(init);
-        let mut menu = OptionsMenu::new(cfg, Arc::default());
+        let mut menu = test_menu(cfg);
         menu.open_from_pause_menu();
         assert!(menu.from_pause_menu);
         let buf = menu.render();
@@ -1886,7 +2028,7 @@ mod tests {
     #[test]
     fn rendering_produces_opaque_panel_pixels() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg, Arc::default());
+        let mut menu = test_menu(cfg);
         menu.open();
         let buf = menu.render();
         assert_eq!(buf.len(), (MENU_W * MENU_H * 4) as usize);
@@ -1895,9 +2037,28 @@ mod tests {
     }
 
     #[test]
+    fn menu_prompts_switch_between_kbm_and_gamepad_automatically() {
+        let cfg = test_config();
+        let active = Arc::new(ActiveInput::default());
+        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default(), active.clone());
+        menu.open();
+        let kbm_frame = menu.render().to_vec();
+
+        active.report_gamepad();
+        let pad_frame = menu.render().to_vec();
+        assert_ne!(kbm_frame, pad_frame, "switching to gamepad changes tab/footer prompts");
+
+        // Forcing KB & Mouse overrides auto gamepad detection.
+        cfg.update(|c| c.controls.button_prompts = PromptStyle::KeyboardMouse);
+        menu.frame = 0;
+        let forced_kbm = menu.render().to_vec();
+        assert_eq!(forced_kbm, kbm_frame);
+    }
+
+    #[test]
     fn draws_with_the_games_art_once_it_is_loaded() {
         let art = Arc::new(OnceLock::new());
-        let mut menu = OptionsMenu::new(test_config(), art.clone());
+        let mut menu = OptionsMenu::new(test_config(), art.clone(), Arc::default());
         menu.open();
         let plain = menu.render().to_vec();
         let _ = art.set(GameArt::read(&game_art::fake::fake_game()).unwrap());
@@ -1910,7 +2071,7 @@ mod tests {
     #[test]
     fn rumble_toggles_from_the_controls_tab_and_resets_on() {
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
         menu.set_tab(Tab::Controls);
         let row = CONTROLS_ROWS.iter().position(|&r| r == RowKind::Rumble).unwrap();
@@ -1936,7 +2097,7 @@ mod tests {
     fn audio_tab_sets_volume_and_background_mute() {
         use runtime::sif::pad::button;
         let cfg = test_config();
-        let mut menu = OptionsMenu::new(cfg.clone(), Arc::default());
+        let mut menu = test_menu(cfg.clone());
         menu.open();
         menu.handle_pad(button::L1);
         assert_eq!(menu.tab, Tab::Audio, "L1 wraps back to the last tab");
@@ -1975,6 +2136,11 @@ mod tests {
         for aa in AntiAliasing::ALL {
             let mut c = Config::default();
             c.display.anti_aliasing = aa;
+            configs.push(c);
+        }
+        for style in PromptStyle::ALL {
+            let mut c = Config::default();
+            c.controls.button_prompts = style;
             configs.push(c);
         }
         for fullscreen in [false, true] {

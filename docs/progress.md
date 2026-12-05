@@ -381,3 +381,15 @@
   and higher FOV so edge geometry does not pop out
 - [x] FPS counter moves to the top-right corner, drawn as a small PC Options
   box in the game's own font, scaling with the window like the menu
+- [x] Modern PC controls overhaul and dynamic Keyboard/Mouse vs. Controller
+  button prompts (`crates/runtime/src/prompts.rs`, `player.rs`, `controls.rs`,
+  `config.rs`, `menu.rs`): remaps defaults to match Eternal Ring's actual
+  actions (`LMB` sword attack / Triangle, `RMB` cast magic / Square, `Mouse
+  Wheel` & `Q` cycle Magic Rings / Circle, `E` interact/walk / Cross, `F` quick
+  item / Select, `Tab` inventory / Start, moving GS memory view to `F8`), lets
+  `WASD` navigate in-game menus when not in 3D gameplay, adds mouse button
+  remapping, and automatically swaps both PC Options prompts and Eternal Ring's
+  in-game button sprite sheet (`Sprite::Buttons`, index 41 in EE RAM) between
+  procedural KB/M keycap/mouse icons and the original PlayStation sprites based
+  on the last-used input device (with an `Auto / KB & Mouse / Controller`
+  setting in PC Options)

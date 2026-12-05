@@ -18,10 +18,12 @@ use runtime::gs::Gs;
 use runtime::mem::Memory;
 use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
+use runtime::prompts::{ActiveInput, PromptSpriteSwapper};
 use runtime::sif::pad::{Input, Rumble};
 use runtime::{FuncEntry, HookEntry, Runtime, VblankHook};
 use std::ffi::CStr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use window::FrameSender;
 
@@ -80,17 +82,26 @@ fn main() -> Result<()> {
         );
     }
     let config = SharedConfig::load(config::default_path());
-    let gamepads = gamepad::spawn(config.clone());
+    let active_input = Arc::new(ActiveInput::default());
+    let gamepads = gamepad::spawn(config.clone(), active_input.clone());
     let (gamepad, sticks, rumble) = (gamepads.input.clone(), gamepads.steering.clone(), gamepads.rumble.motors());
     if std::env::args().skip(1).any(|a| a == "--headless") {
         return run(None, vec![gamepad], vec![sticks], rumble, config);
     }
     let pause_menu = PauseMenuBridge::new();
+    let in_gameplay = Arc::new(AtomicBool::new(false));
     let (keyboard, mouse) = (Arc::new(Input::default()), Arc::new(Steering::default()));
-    let controls = controls::Keyboard::new(config.clone(), keyboard.clone(), mouse.clone());
+    let controls = controls::Keyboard::new(
+        config.clone(),
+        keyboard.clone(),
+        mouse.clone(),
+        in_gameplay.clone(),
+        active_input.clone(),
+    );
     let rt_pause_menu = pause_menu.clone();
     let art = Arc::new(OnceLock::new());
     let rt_art = art.clone();
+    let rt_active_input = active_input.clone();
     let level = audio::Level::new(config.clone());
     let rt_level = level.clone();
     let outcome = window::run(
@@ -106,7 +117,10 @@ fn main() -> Result<()> {
                 frames,
                 gpu,
                 pause_menu: rt_pause_menu,
-                art: ArtLoader::new(rt_art),
+                art: ArtLoader::new(rt_art.clone()),
+                art_slot: rt_art,
+                active_input: rt_active_input,
+                in_gameplay,
                 level: rt_level,
             };
             run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], rumble, config)
@@ -122,25 +136,37 @@ struct Frontend {
     gpu: window::GpuContext,
     pause_menu: Arc<PauseMenuBridge>,
     art: ArtLoader,
+    art_slot: Arc<OnceLock<game_art::GameArt>>,
+    active_input: Arc<ActiveInput>,
+    in_gameplay: Arc<AtomicBool>,
     level: Arc<audio::Level>,
 }
 
-/// Applies resolution scale, MSAA, and anisotropy changes at vblank, and looks
-/// for the game's menu art, before the window's hook.
+/// Applies resolution scale, MSAA, and anisotropy changes at vblank, captures
+/// the game's original menu art, and keeps in-game button prompt sprites synced
+/// with the active input device (Keyboard/Mouse vs. Gamepad).
 fn live_display(
     config: Arc<SharedConfig>,
     mut hook: Option<VblankHook>,
     mut art: Option<ArtLoader>,
-) -> impl FnMut(&mut Gs, &Memory) + 'static {
+    art_slot: Option<Arc<OnceLock<game_art::GameArt>>>,
+    active_input: Option<Arc<ActiveInput>>,
+) -> impl FnMut(&mut Gs, &mut Memory) + 'static {
     let mut applied = None;
-    move |gs: &mut Gs, mem: &Memory| {
+    let mut prompt_swapper = PromptSpriteSwapper::default();
+    let mut controls = config.snapshot().controls;
+    let mut prompt_bindings = controls.bindings.prompt_bindings(controls.modern);
+    move |gs: &mut Gs, mem: &mut Memory| {
         if let Some(art) = &mut art {
             art.poll(mem);
         }
         let generation = config.generation();
         if applied != Some(generation) {
             applied = Some(generation);
-            let display = config.snapshot().display;
+            let snap = config.snapshot();
+            let display = snap.display;
+            controls = snap.controls;
+            prompt_bindings = controls.bindings.prompt_bindings(controls.modern);
             if gs.has_gpu()
                 && (gs.gpu_scale(), gs.gpu_msaa(), gs.gpu_anisotropy())
                     != (display.res_scale, display.anti_aliasing.msaa_samples(), display.anisotropy.level())
@@ -156,6 +182,13 @@ fn live_display(
                 );
             }
         }
+        // Only swap in-game button sprites after `GameArt` has captured the pristine PS2 sheet.
+        if let (Some(slot), Some(active)) = (&art_slot, &active_input)
+            && slot.get().is_some()
+        {
+            let device = active.effective(controls.button_prompts.runtime_mode());
+            prompt_swapper.sync(mem, device, &prompt_bindings);
+        }
         if let Some(hook) = &mut hook {
             hook(gs);
         }
@@ -169,9 +202,19 @@ fn run(
     rumble: Arc<Rumble>,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
-    let (on_vblank, frames, gpu, pause_menu, art, level) = match frontend {
-        Some(f) => (Some(f.on_vblank), Some(f.frames), Some(f.gpu), Some(f.pause_menu), Some(f.art), Some(f.level)),
-        None => (None, None, None, None, None, None),
+    let (on_vblank, frames, gpu, pause_menu, art, art_slot, active_input, in_gameplay, level) = match frontend {
+        Some(f) => (
+            Some(f.on_vblank),
+            Some(f.frames),
+            Some(f.gpu),
+            Some(f.pause_menu),
+            Some(f.art),
+            Some(f.art_slot),
+            Some(f.active_input),
+            Some(f.in_gameplay),
+            Some(f.level),
+        ),
+        None => (None, None, None, None, None, None, None, None, None),
     };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
@@ -193,6 +236,9 @@ fn run(
     rt.set_hud_aspect_source(config.hud_aspect_source());
     if let Some(pause_menu) = pause_menu {
         rt.set_pause_menu(pause_menu);
+    }
+    if let Some(in_gameplay) = in_gameplay {
+        rt.player.set_in_gameplay(in_gameplay);
     }
     #[cfg(has_vu1_code)]
     if std::env::var_os("ER_VU1_INTERPRET").is_none() {
@@ -240,6 +286,6 @@ fn run(
     if let Some(frames) = frames {
         rt.on_fmv(fmv::player(game_dir, frames, audio_buffer, inputs));
     }
-    rt.on_vblank(live_display(config, on_vblank, art));
+    rt.on_vblank(live_display(config, on_vblank, art, art_slot, active_input));
     rt.run(elf.entry)
 }

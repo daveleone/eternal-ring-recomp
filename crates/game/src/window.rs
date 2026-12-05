@@ -1,8 +1,8 @@
 //! The game's window. The game runs on its own thread and hands the picture
 //! over at every vblank. The keyboard and mouse play the controller (see
 //! `controls`); F9 / Esc opens the PC options menu, F11 toggles borderless
-//! fullscreen, and Tab switches to a view of all of GS memory. The options
-//! can show the game's frame rate in the top-left corner.
+//! fullscreen, and F8 switches to a view of all of GS memory. The options
+//! can show the game's frame rate in the top-right corner.
 
 use crate::audio::Level;
 use crate::config::SharedConfig;
@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
 use runtime::gs::{DisplayTexture, Frame, Gs};
 use runtime::pause_menu::PauseMenuBridge;
+use runtime::prompts::ActiveInput;
 use runtime::sif::pad::Input;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -25,7 +26,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 const TITLE: &str = "Eternal Ring";
@@ -91,11 +92,13 @@ pub fn run(
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
     let screen = Arc::new(Screen::default());
     let proxy = event_loop.create_proxy();
-    let menu = OptionsMenu::new(config.clone(), art.clone());
+    let active_input = controls.active_input();
+    let menu = OptionsMenu::new(config.clone(), art.clone(), active_input.clone());
     let mut app = App {
         fps: FpsMeter::new(Instant::now(), 0),
         fps_shown: None,
         art,
+        active_input,
         fps_pixels: vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize],
         screen,
         proxy,
@@ -158,6 +161,7 @@ struct App {
     /// What the badge says now, in whole frames per second, and whether in the game's font.
     fps_shown: Option<(Option<u32>, bool)>,
     art: Arc<OnceLock<GameArt>>,
+    active_input: Arc<ActiveInput>,
     fps_pixels: Vec<u8>,
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
@@ -287,7 +291,7 @@ impl ApplicationHandler<Wake> for App {
                 self.window = Some(window);
                 self.gpu = Some(gpu);
                 eprintln!(
-                    "[window] {}. F9 / Esc opens PC options, F11 fullscreen, Tab switches to GS memory",
+                    "[window] {}. F9 / Esc opens PC options, F11 fullscreen, F8 switches to GS memory",
                     self.controls.describe()
                 );
             }
@@ -328,7 +332,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, .. }, .. } => {
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, state, repeat, .. }, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = physical_key {
                     // F11 or Alt+Enter toggles borderless fullscreen anytime (unless rebinding).
@@ -343,6 +347,7 @@ impl ApplicationHandler<Wake> for App {
                     }
                     if self.menu.is_open() {
                         if pressed {
+                            self.active_input.report_keyboard_mouse();
                             let allow_repeat = matches!(
                                 code,
                                 KeyCode::ArrowUp
@@ -364,48 +369,70 @@ impl ApplicationHandler<Wake> for App {
                     }
                     // Esc, F9 or F10 opens the PC options menu immediately (releasing mouse capture if active).
                     if pressed && !repeat && matches!(code, KeyCode::Escape | KeyCode::F9 | KeyCode::F10) {
+                        self.active_input.report_keyboard_mouse();
                         self.open_menu(&window, false);
                         window.request_redraw();
                         return;
                     }
-                }
-                let taken = matches!(physical_key, PhysicalKey::Code(code) if self.controls.key(&window, code, pressed, repeat));
-                if !taken && logical_key == Key::Named(NamedKey::Tab) && pressed && !repeat {
-                    let memory = !self.screen.memory_view.fetch_xor(true, Ordering::Relaxed);
-                    window.set_title(if memory { "Eternal Ring: GS memory" } else { TITLE });
+                    // F8 toggles the GS VRAM memory debug view (freeing Tab for the in-game inventory menu).
+                    if pressed && !repeat && code == KeyCode::F8 {
+                        let memory = !self.screen.memory_view.fetch_xor(true, Ordering::Relaxed);
+                        window.set_title(if memory { "Eternal Ring: GS memory" } else { TITLE });
+                        return;
+                    }
+                    let _ = self.controls.key(&window, code, pressed, repeat);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x as f32, position.y as f32);
-                if self.menu.is_open()
-                    && let Some((mx, my)) = self.map_cursor_to_menu(self.cursor_pos.0, self.cursor_pos.1)
-                {
-                    self.menu.handle_mouse_move(mx, my);
-                    window.request_redraw();
+                let (nx, ny) = (position.x as f32, position.y as f32);
+                let moved = (nx - self.cursor_pos.0).abs() + (ny - self.cursor_pos.1).abs();
+                self.cursor_pos = (nx, ny);
+                if self.menu.is_open() {
+                    if moved >= 2.0 {
+                        self.active_input.report_keyboard_mouse();
+                    }
+                    if let Some((mx, my)) = self.map_cursor_to_menu(nx, ny) {
+                        self.menu.handle_mouse_move(mx, my);
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.menu.is_open() {
-                    if state == ElementState::Pressed
-                        && button == MouseButton::Left
-                        && let Some((mx, my)) = self.map_cursor_to_menu(self.cursor_pos.0, self.cursor_pos.1)
-                    {
-                        let eff = self.menu.handle_mouse_click(mx, my);
-                        self.finish_menu_action(&window, eff);
-                        window.request_redraw();
+                    if state == ElementState::Pressed {
+                        self.active_input.report_keyboard_mouse();
+                        if self.menu.is_rebinding() {
+                            self.menu.handle_mouse_rebind(button);
+                            window.request_redraw();
+                        } else if button == MouseButton::Right {
+                            self.menu.close();
+                            self.finish_menu_action(&window, MenuEffect::default());
+                            window.request_redraw();
+                        } else if button == MouseButton::Left
+                            && let Some((mx, my)) = self.map_cursor_to_menu(self.cursor_pos.0, self.cursor_pos.1)
+                        {
+                            let eff = self.menu.handle_mouse_click(mx, my);
+                            self.finish_menu_action(&window, eff);
+                            window.request_redraw();
+                        }
                     }
                     return;
                 }
                 self.controls.mouse_button(&window, button, state == ElementState::Pressed);
             }
-            WindowEvent::MouseWheel { delta, .. } if self.menu.is_open() => {
+            WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as i32,
                 };
                 if lines != 0 {
-                    self.menu.handle_scroll(lines);
-                    window.request_redraw();
+                    if self.menu.is_open() {
+                        self.active_input.report_keyboard_mouse();
+                        self.menu.handle_scroll(lines);
+                        window.request_redraw();
+                    } else {
+                        self.controls.mouse_wheel(lines);
+                    }
                 }
             }
             WindowEvent::Focused(focused) => {

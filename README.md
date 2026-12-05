@@ -51,21 +51,25 @@ A DualShock 2 in the first controller port. Any gamepad works through [gilrs](ht
 the last one used drives the controller, its buttons as on a DualShock 2. When the game
 rumbles the DualShock 2, that gamepad rumbles too, if it can (the Rumble setting turns it off).
 
-Modern controls are on by default. The left stick, or WASD, walks and strafes; the
-right stick, or the mouse, looks around smoothly. Click the window to capture the
-mouse; Esc or F1 lets it go. They work only while you control the player, so
-menus behave as before. Keys go by position, so other layouts get the same shape:
+Modern controls are on by default. The left stick, or WASD, walks and strafes in 3D
+gameplay (and navigates in-game menus); the right stick, or the mouse, looks around
+smoothly. Click the window during gameplay to capture the mouse; Esc or F1 lets it go.
+Button prompt icons in both the PC Options overlay and Eternal Ring's in-game menus
+automatically switch between Keyboard & Mouse icons (matching your bindings) and
+PlayStation controller icons based on the last device used (configurable via Controls
+-> Button Prompts). Keys go by position, so other layouts get the same shape:
 
-| PS2 | Modern | Classic |
+| Action (PS2) | Modern | Classic |
 |---|---|---|
-| D-pad | arrow keys | arrow keys |
-| Cross (attack, examine) | Z, E, Space, left click | Z |
-| Square (magic) | F, right click | A |
-| Circle | X, R | X |
-| Triangle | Q | S |
-| L1 / R1 | 3 / 4 | Q / W |
-| L2 / R2 | 1 / 2 | 1 / 2 |
-| Start / Select | Enter / Backspace | Enter / Backspace |
+| Move / Menu D-pad | WASD, arrow keys | arrow keys |
+| Attack (Triangle) | Left Click | S |
+| Cast Magic (Square) | Right Click | A |
+| Interact / Confirm / Slow Walk (Cross) | E (plus Enter / Space / Z in menus) | Z |
+| Cycle Magic Ring / Cancel (Circle) | Q, Mouse Wheel (plus Backspace / X in menus) | X |
+| Use Quick Item (Select) | F | Backspace |
+| Inventory / Camp Menu (Start) | Tab, I | Enter |
+| Prev / Next Tab (L1 / R1) | 1 / 2 | Q / W |
+| Look Up / Down (L2 / R2) | 3 / 4 | 1 / 2 |
 
 F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
 classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
@@ -73,16 +77,18 @@ classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
 resolution, aspect ratio, widescreen HUD (Anchored / 4:3 Safe / Stretched),
 field of view 75%–135%, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
-anisotropic filtering up to 16×, scaling filter, VSync, FPS counter; Controls: scheme, mouse/stick sensitivity, invert Y,
-deadzone, rumble, key remapping; Audio: master volume, mute in background). The menu
-draws with the game's own font and menu art once the game has loaded them. F1 releases mouse capture without opening the menu, and
-F11 or Alt+Enter toggles borderless fullscreen.
+anisotropic filtering up to 16×, scaling filter, VSync, FPS counter; Controls: scheme,
+button prompts (Auto / KB & Mouse / Controller), mouse/stick sensitivity, invert Y,
+deadzone, rumble, keyboard & mouse remapping; Audio: master volume, mute in background).
+The menu draws with the game's own font and menu art once the game has loaded them. F1
+releases mouse capture without opening the menu, and F11 or Alt+Enter toggles
+borderless fullscreen.
 
 Settings live in `settings.toml` at the top of the checkout, or wherever `ER_CONFIG`
 points, and are saved whenever they change. The environment variables above override
 it for one run.
 
-Tab switches the window between the picture and all of GS memory.
+F8 switches the window between the picture and all of GS memory.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
 elsewhere): each save is a directory in it, as on a real card.

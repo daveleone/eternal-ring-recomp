@@ -3,6 +3,7 @@
 //! the file for one run.
 
 use anyhow::{Context, Result};
+use runtime::prompts::{MouseIcon, PromptBindingSet, PromptIcon, PromptMode};
 use serde::de::Deserializer;
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +213,128 @@ impl Default for DisplayConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PromptStyle {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "kbm")]
+    KeyboardMouse,
+    #[serde(rename = "gamepad")]
+    Gamepad,
+}
+
+impl PromptStyle {
+    pub const ALL: [PromptStyle; 3] = [Self::Auto, Self::KeyboardMouse, Self::Gamepad];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::KeyboardMouse => "KB & Mouse",
+            Self::Gamepad => "Controller",
+        }
+    }
+
+    pub fn runtime_mode(self) -> PromptMode {
+        match self {
+            Self::Auto => PromptMode::Auto,
+            Self::KeyboardMouse => PromptMode::KeyboardMouse,
+            Self::Gamepad => PromptMode::Gamepad,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseBtn {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseBtn {
+    pub fn from_winit(button: MouseButton) -> Option<Self> {
+        Some(match button {
+            MouseButton::Left => Self::Left,
+            MouseButton::Right => Self::Right,
+            MouseButton::Middle => Self::Middle,
+            MouseButton::Back => Self::Back,
+            MouseButton::Forward => Self::Forward,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "MouseLeft",
+            Self::Right => "MouseRight",
+            Self::Middle => "MouseMiddle",
+            Self::Back => "MouseBack",
+            Self::Forward => "MouseForward",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "MouseLeft" => Self::Left,
+            "MouseRight" => Self::Right,
+            "MouseMiddle" => Self::Middle,
+            "MouseBack" => Self::Back,
+            "MouseForward" => Self::Forward,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "LMB",
+            Self::Right => "RMB",
+            Self::Middle => "MMB",
+            Self::Back => "MOUSE4",
+            Self::Forward => "MOUSE5",
+        }
+    }
+
+    pub fn icon(self) -> MouseIcon {
+        match self {
+            Self::Left => MouseIcon::Left,
+            Self::Right => MouseIcon::Right,
+            Self::Middle => MouseIcon::Middle,
+            Self::Back => MouseIcon::Back,
+            Self::Forward => MouseIcon::Forward,
+        }
+    }
+}
+
+/// A bindable keyboard key or mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputCode {
+    Key(KeyCode),
+    Mouse(MouseBtn),
+}
+
+impl From<KeyCode> for InputCode {
+    fn from(code: KeyCode) -> Self {
+        Self::Key(code)
+    }
+}
+
+impl From<MouseBtn> for InputCode {
+    fn from(btn: MouseBtn) -> Self {
+        Self::Mouse(btn)
+    }
+}
+
+impl InputCode {
+    pub fn to_prompt_icon(self) -> PromptIcon {
+        match self {
+            Self::Key(code) => PromptIcon::Key(key_label(code)),
+            Self::Mouse(btn) => PromptIcon::Mouse(btn.icon()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     MoveForward,
@@ -253,16 +377,16 @@ impl Action {
             Self::MoveBack => "Move Back",
             Self::StrafeLeft => "Strafe Left",
             Self::StrafeRight => "Strafe Right",
-            Self::Cross => "Cross",
-            Self::Square => "Square",
-            Self::Circle => "Circle",
-            Self::Triangle => "Triangle",
-            Self::L1 => "L1",
-            Self::R1 => "R1",
-            Self::L2 => "L2",
-            Self::R2 => "R2",
-            Self::Start => "Start",
-            Self::Select => "Select",
+            Self::Cross => "Interact / Walk",
+            Self::Square => "Cast Magic",
+            Self::Circle => "Cycle Ring / Back",
+            Self::Triangle => "Attack",
+            Self::L1 => "Prev Tab (L1)",
+            Self::R1 => "Next Tab (R1)",
+            Self::L2 => "Look Up (L2)",
+            Self::R2 => "Look Down (R2)",
+            Self::Start => "Inventory / Menu",
+            Self::Select => "Use Quick Item",
         }
     }
 
@@ -338,49 +462,154 @@ pub fn key_label(code: KeyCode) -> String {
     key_entry(code).map_or_else(|| format!("{code:?}").to_uppercase(), |&(_, _, label)| label.to_owned())
 }
 
-/// Escape and Tab belong to the window, the function keys to the menus.
-pub fn bindable(code: KeyCode) -> bool {
-    use KeyCode::*;
-    key_entry(code).is_some()
-        && !matches!(code, Escape | Tab | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12)
+/// A short label for menus: `"W"`, `"SPACE"`, `"LMB"`, `"RMB"`.
+pub fn input_label(code: InputCode) -> String {
+    match code {
+        InputCode::Key(k) => key_label(k),
+        InputCode::Mouse(m) => m.label().to_owned(),
+    }
 }
 
-/// One key per action, never the same key twice.
+pub fn input_name(code: InputCode) -> Option<&'static str> {
+    match code {
+        InputCode::Key(k) => key_name(k),
+        InputCode::Mouse(m) => Some(m.name()),
+    }
+}
+
+pub fn parse_input(name: &str) -> Option<InputCode> {
+    MouseBtn::parse(name).map(InputCode::Mouse).or_else(|| parse_key(name).map(InputCode::Key))
+}
+
+/// Escape belongs to the window/menu and the function keys to shortcuts.
+pub fn bindable(code: KeyCode) -> bool {
+    use KeyCode::*;
+    key_entry(code).is_some() && !matches!(code, Escape | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12)
+}
+
+pub fn bindable_input(code: InputCode) -> bool {
+    match code {
+        InputCode::Key(k) => bindable(k),
+        InputCode::Mouse(_) => true,
+    }
+}
+
+/// One keyboard key or mouse button per action, never the same input twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBindings {
-    keys: [KeyCode; Action::ALL.len()],
+    inputs: [InputCode; Action::ALL.len()],
 }
 
 impl Default for KeyBindings {
     fn default() -> Self {
+        use InputCode::{Key, Mouse};
         use KeyCode::*;
         KeyBindings {
-            keys: [KeyW, KeyS, KeyA, KeyD, KeyE, KeyF, KeyR, KeyQ, Digit3, Digit4, Digit1, Digit2, Enter, Backspace],
+            inputs: [
+                Key(KeyW),              // MoveForward
+                Key(KeyS),              // MoveBack
+                Key(KeyA),              // StrafeLeft
+                Key(KeyD),              // StrafeRight
+                Key(KeyE),              // Cross (Interact / Confirm / Walk)
+                Mouse(MouseBtn::Right), // Square (Cast Magic)
+                Key(KeyQ),              // Circle (Cycle Magic Ring / Cancel)
+                Mouse(MouseBtn::Left),  // Triangle (Sword Attack)
+                Key(Digit1),            // L1 (Prev Tab)
+                Key(Digit2),            // R1 (Next Tab)
+                Key(Digit3),            // L2
+                Key(Digit4),            // R2
+                Key(Tab),               // Start (Inventory / Menu)
+                Key(KeyF),              // Select (Use Quick Item)
+            ],
         }
     }
 }
 
 impl KeyBindings {
-    pub fn get(&self, action: Action) -> KeyCode {
-        self.keys[action as usize]
+    /// Original pre-overhaul defaults, used to upgrade untouched `settings.toml` files.
+    fn legacy_default() -> Self {
+        use InputCode::Key;
+        use KeyCode::*;
+        KeyBindings {
+            inputs: [
+                Key(KeyW),
+                Key(KeyS),
+                Key(KeyA),
+                Key(KeyD),
+                Key(KeyE),
+                Key(KeyF),
+                Key(KeyR),
+                Key(KeyQ),
+                Key(Digit3),
+                Key(Digit4),
+                Key(Digit1),
+                Key(Digit2),
+                Key(Enter),
+                Key(Backspace),
+            ],
+        }
     }
 
-    /// Binds `key` to `action`; an action that had the key takes the old one.
-    /// Returns false, changing nothing, for keys that cannot be bound.
-    pub fn set(&mut self, action: Action, key: KeyCode) -> bool {
-        if !bindable(key) {
+    pub fn get(&self, action: Action) -> InputCode {
+        self.inputs[action as usize]
+    }
+
+    /// Binds `input` to `action`; an action that had the input takes the old one.
+    /// Returns false, changing nothing, for inputs that cannot be bound.
+    pub fn set(&mut self, action: Action, input: impl Into<InputCode>) -> bool {
+        let input = input.into();
+        if !bindable_input(input) {
             return false;
         }
         let old = self.get(action);
-        if let Some(other) = self.action_for(key) {
-            self.keys[other as usize] = old;
+        if let Some(other) = self.action_for(input) {
+            self.inputs[other as usize] = old;
         }
-        self.keys[action as usize] = key;
+        self.inputs[action as usize] = input;
         true
     }
 
-    pub fn action_for(&self, key: KeyCode) -> Option<Action> {
-        Action::ALL.into_iter().find(|&a| self.get(a) == key)
+    pub fn action_for(&self, input: impl Into<InputCode>) -> Option<Action> {
+        let input = input.into();
+        Action::ALL.into_iter().find(|&a| self.get(a) == input)
+    }
+
+    /// Builds the prompt icon set used for in-game `Sprite::Buttons` replacement.
+    pub fn prompt_bindings(&self, modern: bool) -> PromptBindingSet {
+        if !modern {
+            return PromptBindingSet {
+                circle: PromptIcon::Key("X".into()),
+                cross: PromptIcon::Key("Z".into()),
+                triangle: PromptIcon::Key("S".into()),
+                square: PromptIcon::Key("A".into()),
+                select: PromptIcon::Key("BS".into()),
+                move_keys: None,
+            };
+        }
+        let move_char = |action: Action, fallback: char| match self.get(action) {
+            InputCode::Key(k) => {
+                let lbl = key_label(k);
+                let mut chars = lbl.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => c,
+                    _ => fallback,
+                }
+            }
+            InputCode::Mouse(_) => fallback,
+        };
+        PromptBindingSet {
+            circle: self.get(Action::Circle).to_prompt_icon(),
+            cross: self.get(Action::Cross).to_prompt_icon(),
+            triangle: self.get(Action::Triangle).to_prompt_icon(),
+            square: self.get(Action::Square).to_prompt_icon(),
+            select: self.get(Action::Select).to_prompt_icon(),
+            move_keys: Some([
+                move_char(Action::MoveForward, '^'),
+                move_char(Action::StrafeLeft, '<'),
+                move_char(Action::MoveBack, 'v'),
+                move_char(Action::StrafeRight, '>'),
+            ]),
+        }
     }
 }
 
@@ -388,7 +617,7 @@ impl Serialize for KeyBindings {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(Action::ALL.len()))?;
         for action in Action::ALL {
-            map.serialize_entry(action.key(), key_name(self.get(action)).unwrap_or("Unidentified"))?;
+            map.serialize_entry(action.key(), input_name(self.get(action)).unwrap_or("Unidentified"))?;
         }
         map.end()
     }
@@ -400,8 +629,8 @@ impl<'de> Deserialize<'de> for KeyBindings {
         let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
         let mut bindings = KeyBindings::default();
         for (action, key) in raw {
-            let bound = match (Action::from_key(&action), parse_key(&key)) {
-                (Some(action), Some(key)) => bindings.set(action, key),
+            let bound = match (Action::from_key(&action), parse_input(&key)) {
+                (Some(action), Some(input)) => bindings.set(action, input),
                 _ => false,
             };
             if !bound {
@@ -416,6 +645,7 @@ impl<'de> Deserialize<'de> for KeyBindings {
 #[serde(default)]
 pub struct ControlsConfig {
     pub modern: bool,
+    pub button_prompts: PromptStyle,
     #[serde(serialize_with = "short_f32")]
     pub mouse_sensitivity: f32,
     pub invert_mouse_y: bool,
@@ -433,6 +663,7 @@ impl Default for ControlsConfig {
     fn default() -> Self {
         ControlsConfig {
             modern: true,
+            button_prompts: PromptStyle::Auto,
             mouse_sensitivity: 1.0,
             invert_mouse_y: false,
             stick_sensitivity: 1.0,
@@ -505,6 +736,9 @@ impl Config {
         };
         match toml::from_str::<Config>(&text) {
             Ok(mut config) => {
+                if config.controls.bindings == KeyBindings::legacy_default() {
+                    config.controls.bindings = KeyBindings::default();
+                }
                 config.clamp();
                 config
             }
@@ -745,7 +979,9 @@ mod tests {
         config.controls.mouse_sensitivity = 0.2;
         config.controls.invert_stick_y = true;
         config.controls.rumble = false;
+        config.controls.button_prompts = PromptStyle::KeyboardMouse;
         config.controls.bindings.set(Action::Cross, KeyCode::Space);
+        config.controls.bindings.set(Action::Triangle, MouseBtn::Middle);
         config.audio = AudioConfig { volume: 35, mute_in_background: true };
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(
@@ -764,7 +1000,9 @@ mute_in_background = true"
         assert!(text.contains("vsync = false\n"), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
         assert!(text.contains("rumble = false\n"), "{text}");
+        assert!(text.contains("button_prompts = \"kbm\"\n"), "{text}");
         assert!(text.contains("cross = \"Space\""), "{text}");
+        assert!(text.contains("triangle = \"MouseMiddle\""), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
@@ -792,9 +1030,15 @@ mute_in_background = true"
         let config = Config::read(&path);
         assert_eq!(config.display.res_scale, 4);
         assert_eq!(config.display.aspect, AspectPreset::Ratio16x9);
-        assert_eq!(config.controls.bindings.get(Action::Cross), KeyCode::KeyJ);
-        assert_eq!(config.controls.bindings.get(Action::L1), KeyCode::Digit3);
+        assert_eq!(config.controls.bindings.get(Action::Cross), InputCode::Key(KeyCode::KeyJ));
+        assert_eq!(config.controls.bindings.get(Action::L1), InputCode::Key(KeyCode::Digit1));
         assert!(config.controls.rumble, "settings from before rumble turn it on");
+        assert_eq!(config.controls.button_prompts, PromptStyle::Auto);
+        // Untouched pre-overhaul defaults migrate automatically to the new modern bindings.
+        let mut legacy = Config::default();
+        legacy.controls.bindings = KeyBindings::legacy_default();
+        legacy.save(&path).unwrap();
+        assert_eq!(Config::read(&path).controls.bindings, KeyBindings::default());
         std::fs::write(&path, "[controls]\nrumble = false\n").unwrap();
         assert!(!Config::read(&path).controls.rumble);
         std::fs::write(&path, "display = [").unwrap();
@@ -866,14 +1110,17 @@ mute_in_background = true"
     fn rebinding_a_taken_key_swaps() {
         let mut bindings = KeyBindings::default();
         assert_eq!(bindings.action_for(KeyCode::KeyW), Some(Action::MoveForward));
+        assert_eq!(bindings.action_for(MouseBtn::Left), Some(Action::Triangle));
+        assert_eq!(bindings.action_for(MouseBtn::Right), Some(Action::Square));
         assert!(bindings.set(Action::Cross, KeyCode::KeyF));
-        assert_eq!(bindings.get(Action::Cross), KeyCode::KeyF);
-        assert_eq!(bindings.get(Action::Square), KeyCode::KeyE);
+        assert_eq!(bindings.get(Action::Cross), InputCode::Key(KeyCode::KeyF));
+        assert_eq!(bindings.get(Action::Select), InputCode::Key(KeyCode::KeyE));
         assert!(bindings.set(Action::Start, KeyCode::KeyP));
-        assert_eq!(bindings.action_for(KeyCode::Enter), None);
+        assert_eq!(bindings.action_for(KeyCode::Tab), None);
+        assert!(bindings.set(Action::Start, KeyCode::Tab));
         assert!(!bindings.set(Action::Start, KeyCode::Escape));
         assert!(!bindings.set(Action::Start, KeyCode::F2));
-        assert_eq!(bindings.get(Action::Start), KeyCode::KeyP);
+        assert_eq!(bindings.get(Action::Start), InputCode::Key(KeyCode::Tab));
         let keys: std::collections::HashSet<_> = Action::ALL.iter().map(|&a| bindings.get(a)).collect();
         assert_eq!(keys.len(), Action::ALL.len());
     }
