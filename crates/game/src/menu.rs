@@ -49,6 +49,7 @@ enum RowKind {
     InternalScale,
     AntiAliasing,
     SharpFilter,
+    ShowFps,
     ResetDisplay,
     ControlScheme,
     MouseSensitivity,
@@ -58,6 +59,8 @@ enum RowKind {
     StickDeadzone,
     Bind(Action),
     ResetControls,
+    /// A divider with a heading; never selected.
+    Section(&'static str),
 }
 
 const DISPLAY_ROWS: &[RowKind] = &[
@@ -67,6 +70,7 @@ const DISPLAY_ROWS: &[RowKind] = &[
     RowKind::InternalScale,
     RowKind::AntiAliasing,
     RowKind::SharpFilter,
+    RowKind::ShowFps,
     RowKind::ResetDisplay,
 ];
 
@@ -77,6 +81,7 @@ const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::StickSensitivity,
     RowKind::InvertStickY,
     RowKind::StickDeadzone,
+    RowKind::Section("Key Bindings (Modern Controls)"),
     RowKind::Bind(Action::MoveForward),
     RowKind::Bind(Action::MoveBack),
     RowKind::Bind(Action::StrafeLeft),
@@ -171,6 +176,24 @@ impl OptionsMenu {
         }
     }
 
+    /// One selectable row up or down, wrapping around and stepping over dividers.
+    fn move_selection(&mut self, dir: i32) {
+        let len = self.rows().len();
+        let mut next = self.selected;
+        for _ in 0..len {
+            next = cycle_index(next, len, dir);
+            if is_selectable(self.rows()[next]) {
+                break;
+            }
+        }
+        self.selected = next;
+        self.clamp_scroll();
+        // Keep a divider just above the first row below it in view.
+        if self.selected > 0 && self.selected == self.scroll && !is_selectable(self.rows()[self.selected - 1]) {
+            self.scroll -= 1;
+        }
+    }
+
     fn clamp_scroll(&mut self) {
         let len = self.rows().len();
         if self.selected >= len {
@@ -210,15 +233,11 @@ impl OptionsMenu {
                 MenuEffect::default()
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
-                let len = self.rows().len();
-                self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 };
-                self.clamp_scroll();
+                self.move_selection(-1);
                 MenuEffect::default()
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
-                let len = self.rows().len();
-                self.selected = (self.selected + 1) % len;
-                self.clamp_scroll();
+                self.move_selection(1);
                 MenuEffect::default()
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => self.step_selected(-1),
@@ -267,7 +286,7 @@ impl OptionsMenu {
         if self.rebinding.is_some() {
             return;
         }
-        let row = self.hit_row(mx, my);
+        let row = self.hit_row(mx, my).filter(|&idx| is_selectable(self.rows()[idx]));
         self.hovered_row = row;
         if let Some(idx) = row {
             self.selected = idx;
@@ -291,7 +310,7 @@ impl OptionsMenu {
                 return MenuEffect::default();
             }
         }
-        if let Some(idx) = self.hit_row(mx, my) {
+        if let Some(idx) = self.hit_row(mx, my).filter(|&idx| is_selectable(self.rows()[idx])) {
             self.selected = idx;
             let row = self.rows()[idx];
             // Clicking the left/right arrows of a value stepper steps backward/forward.
@@ -315,10 +334,18 @@ impl OptionsMenu {
         } else if delta_lines < 0 {
             self.scroll = (self.scroll + (-delta_lines) as usize).min(max_scroll);
         }
-        if self.selected < self.scroll {
-            self.selected = self.scroll;
-        } else if self.selected >= self.scroll + VISIBLE_ROWS {
-            self.selected = self.scroll + VISIBLE_ROWS - 1;
+        let rows = self.rows();
+        let visible = self.scroll..(self.scroll + VISIBLE_ROWS).min(rows.len());
+        if !visible.contains(&self.selected) {
+            let mut candidates = visible.clone();
+            let pick = if self.selected < visible.start {
+                candidates.find(|&i| is_selectable(rows[i]))
+            } else {
+                candidates.rev().find(|&i| is_selectable(rows[i]))
+            };
+            if let Some(idx) = pick {
+                self.selected = idx;
+            }
         }
     }
 
@@ -411,6 +438,11 @@ impl OptionsMenu {
                     cfg.display.sharp_filter = !cfg.display.sharp_filter;
                 });
             }
+            RowKind::ShowFps => {
+                self.config.update(|cfg| {
+                    cfg.display.show_fps = !cfg.display.show_fps;
+                });
+            }
             RowKind::ControlScheme => {
                 self.config.update(|cfg| {
                     cfg.controls.modern = !cfg.controls.modern;
@@ -444,7 +476,7 @@ impl OptionsMenu {
                     cfg.controls.stick_deadzone = next as f32 / 20.0;
                 });
             }
-            RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls => {}
+            RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls | RowKind::Section(_) => {}
         }
         effect
     }
@@ -546,7 +578,11 @@ impl OptionsMenu {
 }
 
 fn is_steppable(row: RowKind) -> bool {
-    !matches!(row, RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls)
+    !matches!(row, RowKind::Bind(_) | RowKind::ResetDisplay | RowKind::ResetControls | RowKind::Section(_))
+}
+
+fn is_selectable(row: RowKind) -> bool {
+    !matches!(row, RowKind::Section(_))
 }
 
 fn cycle_index(cur: usize, len: usize, dir: i32) -> usize {
@@ -561,6 +597,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::InternalScale => "Internal Scaling",
         RowKind::AntiAliasing => "Anti-Aliasing",
         RowKind::SharpFilter => "Scaling Filter",
+        RowKind::ShowFps => "FPS Counter",
         RowKind::ResetDisplay => "Reset Display Defaults",
         RowKind::ControlScheme => "Control Scheme",
         RowKind::MouseSensitivity => "Mouse Sensitivity",
@@ -570,6 +607,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::StickDeadzone => "Stick Deadzone",
         RowKind::Bind(action) => action.label(),
         RowKind::ResetControls => "Reset Controls Defaults",
+        RowKind::Section(title) => title,
     }
 }
 
@@ -592,6 +630,7 @@ fn row_value(row: RowKind, cfg: &Config) -> (String, Option<f32>) {
         RowKind::SharpFilter => {
             (if cfg.display.sharp_filter { "Sharp (Nearest)" } else { "Smooth (Linear)" }.into(), None)
         }
+        RowKind::ShowFps => (if cfg.display.show_fps { "On" } else { "Off" }.into(), None),
         RowKind::ResetDisplay => ("[Enter]".into(), None),
         RowKind::ControlScheme => {
             (if cfg.controls.modern { "Modern (WASD + Mouse)" } else { "Classic (PS2 Pad)" }.into(), None)
@@ -612,10 +651,15 @@ fn row_value(row: RowKind, cfg: &Config) -> (String, Option<f32>) {
         ),
         RowKind::Bind(action) => (format!("[ {} ]", key_label(cfg.controls.bindings.get(action))), None),
         RowKind::ResetControls => ("[Enter]".into(), None),
+        RowKind::Section(_) => (String::new(), None),
     }
 }
 
 fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selected: bool, listening: bool, pulse: f32) {
+    if let RowKind::Section(title) = row {
+        draw_section(canvas, y, title);
+        return;
+    }
     if listening {
         let boost = (pulse * 24.0) as u8;
         canvas.fill_hgrad_sym(
@@ -671,6 +715,35 @@ fn draw_row(canvas: &mut Canvas<'_>, y: i32, row: RowKind, cfg: &Config, selecte
         let fill_col = if selected { [230, 188, 108, 255] } else { [164, 130, 74, 255] };
         canvas.fill_rect(bar_x + 1, bar_y + 1, fill_w, bar_h - 2, fill_col);
     }
+}
+
+/// A gold rule with the heading set into it, finials at both ends.
+fn draw_section(canvas: &mut Canvas<'_>, y: i32, title: &str) {
+    let mid = y + ROW_H / 2;
+    let text_w = Canvas::text_width(title, 1);
+    let gap_l = LIST_X + (LIST_W - text_w) / 2 - 14;
+    let gap_r = LIST_X + (LIST_W + text_w) / 2 + 14;
+    for (x0, x1) in [(LIST_X + 10, gap_l), (gap_r, LIST_X + LIST_W - 10)] {
+        canvas.draw_hline(x0, mid - 1, x1 - x0, [212, 180, 118, 255]);
+        canvas.draw_hline(x0, mid, x1 - x0, [92, 72, 42, 255]);
+    }
+    canvas.draw_diamond_finial(LIST_X + 10, mid, [216, 182, 114, 255], [46, 118, 212, 255]);
+    canvas.draw_diamond_finial(LIST_X + LIST_W - 10, mid, [216, 182, 114, 255], [46, 118, 212, 255]);
+    canvas.draw_text_centered(LIST_X + LIST_W / 2, mid - GLYPH_H as i32 / 2, title, 1, [232, 196, 128, 255]);
+}
+
+pub const FPS_BADGE_W: u32 = 88;
+pub const FPS_BADGE_H: u32 = 22;
+
+/// The frame rate plate drawn in the corner of the game, `FPS_BADGE_W × FPS_BADGE_H` RGBA8.
+pub fn render_fps_badge(pixels: &mut [u8], fps: Option<f32>) {
+    let (w, h) = (FPS_BADGE_W as i32, FPS_BADGE_H as i32);
+    let mut canvas = Canvas { width: w, height: h, pixels };
+    canvas.fill_vgrad(0, 0, w, h, [22, 18, 14, 228], [12, 10, 8, 228]);
+    canvas.draw_rect_outline(0, 0, w, h, [212, 180, 118, 255]);
+    canvas.draw_rect_outline(1, 1, w - 2, h - 2, [78, 60, 34, 255]);
+    let text = fps.map_or_else(|| "-- FPS".to_owned(), |fps| format!("{:.0} FPS", fps));
+    canvas.draw_text_centered(w / 2, (h - GLYPH_H as i32) / 2, &text, 1, [252, 226, 164, 255]);
 }
 
 struct Canvas<'a> {
@@ -931,6 +1004,60 @@ mod tests {
         // Esc closes the menu when not rebinding.
         menu.handle_key(KeyCode::Escape);
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn navigation_steps_over_the_key_bindings_divider() {
+        let cfg = test_config();
+        let mut menu = OptionsMenu::new(cfg.clone());
+        menu.open();
+        menu.set_tab(Tab::Controls);
+        let divider = CONTROLS_ROWS.iter().position(|&r| !is_selectable(r)).unwrap();
+        menu.selected = divider - 1;
+        menu.handle_key(KeyCode::ArrowDown);
+        assert_eq!(menu.selected, divider + 1);
+        assert!(menu.scroll < divider, "the divider stays in view above the first binding");
+        menu.handle_key(KeyCode::ArrowUp);
+        assert_eq!(menu.selected, divider - 1);
+
+        // Hovering or clicking the divider selects and changes nothing.
+        let y = LIST_Y as f32 + ((divider - menu.scroll) as i32 * ROW_PITCH + ROW_H / 2) as f32;
+        let before = cfg.generation();
+        menu.handle_mouse_move(LIST_X as f32 + 40.0, y);
+        menu.handle_mouse_click(LIST_X as f32 + 40.0, y);
+        assert_eq!(menu.selected, divider - 1);
+        assert_eq!(cfg.generation(), before);
+        assert!(!menu.is_rebinding());
+
+        // Scrolling never leaves the divider selected.
+        for lines in [-1, -1, -1, 1, 1, 1, -5, 5] {
+            menu.handle_scroll(lines);
+            assert!(is_selectable(CONTROLS_ROWS[menu.selected]), "scroll {lines}");
+        }
+    }
+
+    #[test]
+    fn fps_counter_toggles_from_the_display_tab() {
+        let cfg = test_config();
+        let mut menu = OptionsMenu::new(cfg.clone());
+        menu.open();
+        let row = DISPLAY_ROWS.iter().position(|&r| r == RowKind::ShowFps).unwrap();
+        for _ in 0..row {
+            menu.handle_key(KeyCode::ArrowDown);
+        }
+        menu.handle_key(KeyCode::Enter);
+        assert!(cfg.snapshot().display.show_fps);
+        menu.handle_key(KeyCode::ArrowLeft);
+        assert!(!cfg.snapshot().display.show_fps);
+    }
+
+    #[test]
+    fn fps_badge_has_a_frame_and_text() {
+        let mut pixels = vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize];
+        render_fps_badge(&mut pixels, Some(59.6));
+        assert!(pixels.chunks(4).all(|p| p[3] > 200), "opaque plate");
+        let amber = pixels.chunks(4).filter(|p| p[..3] == [252, 226, 164]).count();
+        assert!(amber > 40, "text drawn: {amber}");
     }
 
     #[test]

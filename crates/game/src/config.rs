@@ -96,6 +96,7 @@ pub struct DisplayConfig {
     pub res_scale: u32,
     pub anti_aliasing: AntiAliasing,
     pub sharp_filter: bool,
+    pub show_fps: bool,
 }
 
 impl Default for DisplayConfig {
@@ -108,6 +109,7 @@ impl Default for DisplayConfig {
             res_scale: 2,
             anti_aliasing: AntiAliasing::Off,
             sharp_filter: false,
+            show_fps: false,
         }
     }
 }
@@ -583,6 +585,7 @@ mod tests {
         let path = dir.join("nested").join("settings.toml");
         let mut config = Config::default();
         config.display.sharp_filter = true;
+        config.display.show_fps = true;
         config.controls.bindings.set(Action::MoveForward, KeyCode::ArrowUp);
         config.save(&path).unwrap();
         assert_eq!(Config::read(&path), config);

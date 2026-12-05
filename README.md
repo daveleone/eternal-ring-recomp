@@ -69,7 +69,7 @@ classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 
 Press F9 (or Esc when the mouse is not captured) to open the in-game PC Options
 menu (Display: fullscreen, window resolution, aspect ratio, internal scaling 1×–4×,
-FXAA / MSAA 4× anti-aliasing, scaling filter; Controls: scheme, mouse/stick
+FXAA / MSAA 4× anti-aliasing, scaling filter, FPS counter; Controls: scheme, mouse/stick
 sensitivity, invert Y, deadzone, key remapping). F11 or Alt+Enter toggles
 borderless fullscreen.
 

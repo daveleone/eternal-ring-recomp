@@ -1,12 +1,14 @@
 //! The game's window. The game runs on its own thread and hands the picture
 //! over at every vblank. The keyboard and mouse play the controller (see
 //! `controls`); F9 / Esc opens the PC options menu, F11 toggles borderless
-//! fullscreen, and Tab switches to a view of all of GS memory.
+//! fullscreen, and Tab switches to a view of all of GS memory. The options
+//! can show the game's frame rate in the top-left corner.
 
 use crate::config::SharedConfig;
 use crate::controls::Keyboard;
+use crate::fps::{FlipDetector, FpsMeter};
 use crate::fxaa::{OVERLAY_SHADER, PRESENT_SHADER};
-use crate::menu::{MENU_H, MENU_W, MenuEffect, OptionsMenu};
+use crate::menu::{FPS_BADGE_H, FPS_BADGE_W, MENU_H, MENU_W, MenuEffect, OptionsMenu, render_fps_badge};
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
 use runtime::gs::{DisplayTexture, Frame, Gs};
@@ -14,6 +16,7 @@ use runtime::sif::pad::Input;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -45,6 +48,8 @@ struct Screen {
     /// Set when an external source (such as FMV playback) replaces the display,
     /// forcing the next vblank to refresh even if GS memory has not changed.
     dirty: AtomicBool,
+    /// New pictures the game has shown, cutscene frames included.
+    flips: AtomicU32,
 }
 
 /// Thread-safe handle for pushing rendered frames (e.g. cutscenes) to the window.
@@ -58,6 +63,7 @@ impl FrameSender {
     pub fn present(&self, frame: Frame) {
         *self.screen.frame.lock().unwrap() = Some(Presented::Cpu(frame, FMV_ASPECT));
         self.screen.dirty.store(true, Ordering::Relaxed);
+        self.screen.flips.fetch_add(1, Ordering::Relaxed);
         let _ = self.proxy.send_event(Wake::Frame);
     }
 }
@@ -80,6 +86,9 @@ pub fn run(
     let proxy = event_loop.create_proxy();
     let menu = OptionsMenu::new(config.clone());
     let mut app = App {
+        fps: FpsMeter::new(Instant::now(), 0),
+        fps_shown: None,
+        fps_pixels: vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize],
         screen,
         proxy,
         config,
@@ -104,7 +113,11 @@ fn vblank_hook(
     aspect_source: Arc<AtomicU32>,
 ) -> impl FnMut(&mut Gs) + Send + 'static {
     let mut was_memory_view = false;
+    let mut flips = FlipDetector::default();
     move |gs: &mut Gs| {
+        if flips.flipped(gs) {
+            screen.flips.fetch_add(1, Ordering::Relaxed);
+        }
         let memory_view = screen.memory_view.load(Ordering::Relaxed);
         let forced = screen.dirty.swap(false, Ordering::Relaxed);
         let aspect = f32::from_bits(aspect_source.load(Ordering::Relaxed));
@@ -126,6 +139,10 @@ fn vblank_hook(
 }
 
 struct App {
+    fps: FpsMeter,
+    /// What the badge says now, in whole frames per second.
+    fps_shown: Option<Option<u32>>,
+    fps_pixels: Vec<u8>,
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
     config: Arc<SharedConfig>,
@@ -158,6 +175,19 @@ impl App {
             now_full = cfg.display.fullscreen;
         });
         window.set_fullscreen(now_full.then_some(Fullscreen::Borderless(None)));
+    }
+
+    /// Redraws the badge only when the number on it changes.
+    fn update_fps_badge(&mut self) {
+        let fps = self.fps.sample(Instant::now(), self.screen.flips.load(Ordering::Relaxed));
+        let shown = fps.map(|f| f.round() as u32);
+        if self.fps_shown != Some(shown)
+            && let Some(gpu) = &self.gpu
+        {
+            render_fps_badge(&mut self.fps_pixels, fps);
+            gpu.set_fps_badge(&self.fps_pixels);
+            self.fps_shown = Some(shown);
+        }
     }
 
     fn map_cursor_to_menu(&self, px: f32, py: f32) -> Option<(f32, f32)> {
@@ -343,6 +373,9 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 let display = self.config.snapshot().display;
+                if display.show_fps {
+                    self.update_fps_badge();
+                }
                 let Some(gpu) = &mut self.gpu else { return };
                 if let Some(presented) = self.screen.frame.lock().unwrap().take() {
                     match presented {
@@ -351,7 +384,8 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 let overlay = self.menu.is_open().then(|| self.menu.render());
-                if let Err(e) = gpu.draw(display.anti_aliasing.fxaa(), display.sharp_filter, overlay) {
+                if let Err(e) = gpu.draw(display.anti_aliasing.fxaa(), display.sharp_filter, display.show_fps, overlay)
+                {
                     self.outcome = Err(e);
                     event_loop.exit();
                 }
@@ -402,6 +436,8 @@ struct Gpu {
     overlay_pipeline: wgpu::RenderPipeline,
     overlay_tex: wgpu::Texture,
     overlay_bg: wgpu::BindGroup,
+    fps_tex: wgpu::Texture,
+    fps_bg: wgpu::BindGroup,
 }
 
 impl Gpu {
@@ -515,6 +551,26 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
             ],
         });
+        let fps_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fps_badge"),
+            size: wgpu::Extent3d { width: FPS_BADGE_W, height: FPS_BADGE_H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: overlay_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let fps_view = fps_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // Nearest: the badge is shown at whole multiples of its size.
+        let fps_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fps_badge"),
+            layout: &overlay_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&fps_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_nearest) },
+            ],
+        });
 
         Ok(Gpu {
             surface,
@@ -532,7 +588,18 @@ impl Gpu {
             overlay_pipeline,
             overlay_tex,
             overlay_bg,
+            fps_tex,
+            fps_bg,
         })
+    }
+
+    fn set_fps_badge(&self, pixels: &[u8]) {
+        self.queue.write_texture(
+            self.fps_tex.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(FPS_BADGE_W * 4), rows_per_image: None },
+            wgpu::Extent3d { width: FPS_BADGE_W, height: FPS_BADGE_H, depth_or_array_layers: 1 },
+        );
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -617,7 +684,7 @@ impl Gpu {
         PictureBgs { linear: make(&self.sampler_linear), nearest: make(&self.sampler_nearest) }
     }
 
-    fn draw(&mut self, fxaa: bool, sharp_filter: bool, overlay: Option<&[u8]>) -> Result<()> {
+    fn draw(&mut self, fxaa: bool, sharp_filter: bool, show_fps: bool, overlay: Option<&[u8]>) -> Result<()> {
         if let Some(pixels) = overlay {
             self.queue.write_texture(
                 self.overlay_tex.as_image_copy(),
@@ -679,6 +746,13 @@ impl Gpu {
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            if show_fps && let Some((x, y, w, h)) = fps_badge_rect(self.config.width as f32, self.config.height as f32)
+            {
+                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                pass.set_pipeline(&self.overlay_pipeline);
+                pass.set_bind_group(0, &self.fps_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if overlay.is_some() {
                 let (x, y, w, h) = letterbox(self.config.width as f32, self.config.height as f32, MENU_ASPECT);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
@@ -704,6 +778,14 @@ fn write_present_params(queue: &wgpu::Queue, buf: &wgpu::Buffer, uv: [f32; 4], t
     queue.write_buffer(buf, 0, &bytes);
 }
 
+/// Top-left, at a whole multiple of its size that grows with the window; none
+/// when the window is too small to hold it.
+fn fps_badge_rect(width: f32, height: f32) -> Option<(f32, f32, f32, f32)> {
+    let scale = (height / 720.0).round().max(1.0);
+    let (margin, w, h) = (8.0 * scale, FPS_BADGE_W as f32 * scale, FPS_BADGE_H as f32 * scale);
+    (margin + w <= width && margin + h <= height).then_some((margin, margin, w, h))
+}
+
 fn letterbox(width: f32, height: f32, aspect: f32) -> (f32, f32, f32, f32) {
     let (w, h) = if width / height > aspect { (height * aspect, height) } else { (width, width / aspect) };
     ((width - w) / 2.0, (height - h) / 2.0, w, h)
@@ -717,5 +799,13 @@ mod tests {
     fn letterbox_keeps_the_aspect() {
         assert_eq!(letterbox(1600.0, 900.0, 4.0 / 3.0), (200.0, 0.0, 1200.0, 900.0));
         assert_eq!(letterbox(800.0, 900.0, 4.0 / 3.0), (0.0, 150.0, 800.0, 600.0));
+    }
+
+    #[test]
+    fn fps_badge_grows_with_the_window_and_stays_inside_it() {
+        assert_eq!(fps_badge_rect(1280.0, 720.0), Some((8.0, 8.0, 88.0, 22.0)));
+        assert_eq!(fps_badge_rect(1920.0, 1080.0), Some((16.0, 16.0, 176.0, 44.0)));
+        assert_eq!(fps_badge_rect(3840.0, 2160.0), Some((24.0, 24.0, 264.0, 66.0)));
+        assert_eq!(fps_badge_rect(80.0, 600.0), None);
     }
 }

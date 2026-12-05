@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod controls;
 mod fmv;
+mod fps;
 mod fxaa;
 mod gamepad;
 mod menu;
