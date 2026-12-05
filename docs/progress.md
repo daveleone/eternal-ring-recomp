@@ -326,5 +326,10 @@
   and a `ST+RGBAQ+XYZF2` packed vertex fast path. Raises the heavy opening boat
   scene from 29–30 fps at 1× to 56–60 fps at 2× internal resolution (`1280×448`)
   while keeping menus at a locked 60 fps
-- [ ] Widescreen (16:9) aspect ratio and projection fix
+- [x] Widescreen (16:9) aspect ratio and projection fix: hooks
+  `sceVu0ViewScreenMatrix` (0x001D7B18) and the dynamic FOV script callback
+  (0x001BF260) to scale horizontal 3D projection by `(4/3) / aspect` for Hor+
+  widescreen while the window defaults to 16:9 (`1280×720`, configurable via
+  `ER_ASPECT=W:H` or `ER_WIDESCREEN=0` for 4:3) and keeps 4:3 `.PSS` movies
+  pillarboxed
 - [ ] Modern controls (WASD + mouse look, dual-stick gamepad)

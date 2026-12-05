@@ -8,7 +8,7 @@ mod pool;
 mod texture;
 mod transfer;
 
-pub use display::{Frame, set_half_offset};
+pub use display::{Frame, aspect_x_scale, set_fov, set_half_offset, view_screen_matrix};
 pub use gpu::DisplayTexture;
 
 use draw::{Draw, Rows, Target, Vertex};

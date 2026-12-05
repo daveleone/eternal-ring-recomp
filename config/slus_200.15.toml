@@ -86,3 +86,13 @@ runtime = "fmv_play"
 [[hook]]
 address = 0x001CFAD8
 runtime = "gs_set_half_offset"
+
+# libvu0's sceVu0ViewScreenMatrix: scales horizontal projection for widescreen.
+[[hook]]
+address = 0x001D7B18
+runtime = "gs_view_screen_matrix"
+
+# Dynamic FOV script callback: keeps horizontal scale consistent with widescreen.
+[[hook]]
+address = 0x001BF260
+runtime = "gs_set_fov"

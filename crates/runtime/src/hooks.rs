@@ -14,6 +14,8 @@ const HOOKS: &[(&str, Hook)] = &[
     ("tty_write", tty::write),
     ("fmv_play", fmv::play),
     ("gs_set_half_offset", gs::set_half_offset),
+    ("gs_view_screen_matrix", gs::view_screen_matrix),
+    ("gs_set_fov", gs::set_fov),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {

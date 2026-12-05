@@ -88,6 +88,8 @@ pub struct Runtime {
     callbacks: VecDeque<Callback>,
     /// The kernel's threads, as coroutines.
     fibers: fibers::Fibers,
+    /// Target display aspect ratio (defaults to original 4:3; e.g. 16/9 for widescreen).
+    aspect_ratio: f32,
     started: Instant,
     last_iop_sync: Option<Duration>,
     iop_cycle_rem: u128,
@@ -125,6 +127,7 @@ impl Runtime {
             on_fmv: None,
             callbacks: VecDeque::new(),
             fibers: fibers::Fibers::default(),
+            aspect_ratio: 4.0 / 3.0,
             started: Instant::now(),
             last_iop_sync: None,
             iop_cycle_rem: 0,
@@ -137,6 +140,16 @@ impl Runtime {
 
     pub fn on_fmv(&mut self, hook: impl FnMut(&str) + 'static) {
         self.on_fmv = Some(Box::new(hook));
+    }
+
+    pub fn set_aspect_ratio(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.0 {
+            self.aspect_ratio = aspect.clamp(0.5, 4.0);
+        }
+    }
+
+    pub fn aspect_ratio(&self) -> f32 {
+        self.aspect_ratio
     }
 
     pub(crate) fn play_fmv(&mut self, name: &str) {
