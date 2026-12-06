@@ -16,6 +16,7 @@ cpal.workspace = true
 formats.workspace = true
 gilrs.workspace = true
 libloading.workspace = true
+oxideav-mpeg12video = "0.0.14"
 pollster.workspace = true
 runtime.workspace = true
 serde.workspace = true

@@ -6,7 +6,8 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > of the instructions in the game's functions, and the result compiles and runs
 > natively. Startup gets through the IOP and CD/DVD setup, reads `ERDATA.BIN`,
 > initialises VU0/VU1 and the graphics library, finds the memory card (`saves/mc0/`),
-> and plays the `.PSS` cutscenes with `ffmpeg`. A `wgpu` hardware GS renderer
+> and plays the `.PSS` cutscenes out of the box with a built-in MPEG-2 decoder
+> (or `ffmpeg` if installed). A `wgpu` hardware GS renderer
 > draws at integer-scaled resolution (`ER_RES_SCALE=1..=4`, default `2`, with
 > `ER_SW_GS=1` software fallback) and progressive output (interlace half-offset
 > disabled), offloading VU1 vertex batches to a native GPU vertex shader and
@@ -41,7 +42,7 @@ A headless CLI mode is also available: `eternal-ring-setup --iso path/to/game.is
 - **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
 - **Linux:** libudev's development files (`libudev-dev` on Debian and Ubuntu), for gamepads
 - **clang** (LLVM), used to compile the generated C code
-- **ffmpeg** on `PATH` (optional), used to play `.PSS` cutscenes; skipped if absent
+- **ffmpeg** on `PATH` (optional), accelerates `.PSS` cutscene decoding; built-in pure-Rust MPEG-2 decoding is used automatically if absent
 - A disc image of *Eternal Ring* (USA) dumped from your own disc
 
 ### Commands

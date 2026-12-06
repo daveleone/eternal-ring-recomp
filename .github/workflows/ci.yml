@@ -25,6 +25,7 @@ jobs:
       # No game data in CI: the game crate builds without generated code.
       - run: cargo build --workspace --all-targets
       - run: cargo check --package game --features dist
+      - run: cargo check --package setup
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
