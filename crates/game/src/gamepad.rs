@@ -7,6 +7,7 @@ use crate::config::{ControlsConfig, SharedConfig};
 use gilrs::ff::{self, BaseEffect, BaseEffectType, Effect, EffectBuilder};
 use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
 use runtime::player::Steering;
+use runtime::prompts::ActiveInput;
 use runtime::sif::pad::{self, Input, Motors, State, button};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -122,21 +123,22 @@ impl Rumble {
     }
 }
 
-pub fn spawn(config: Arc<SharedConfig>) -> Gamepads {
+pub fn spawn(config: Arc<SharedConfig>, active_input: Arc<ActiveInput>) -> Gamepads {
     let gamepads = Gamepads {
         input: Arc::new(Input::default()),
         steering: Arc::new(Steering::default()),
         rumble: Arc::new(Rumble::default()),
     };
     let shared = gamepads.clone();
-    let started = std::thread::Builder::new().name("gamepads".into()).spawn(move || poll(&shared, &config));
+    let started =
+        std::thread::Builder::new().name("gamepads".into()).spawn(move || poll(&shared, &config, &active_input));
     if let Err(e) = started {
         eprintln!("[pad] no gamepads: {e}");
     }
     gamepads
 }
 
-fn poll(gamepads: &Gamepads, config: &SharedConfig) {
+fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) {
     let Gamepads { input, steering, rumble } = gamepads;
     let mut gilrs = match Gilrs::new() {
         Ok(gilrs) => gilrs,
@@ -173,8 +175,12 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig) {
         }
         if let Some(id) = active {
             let gamepad = gilrs.gamepad(id);
-            input.set(state(gamepad));
-            steer(steering, gamepad, &controls);
+            let pad_state = state(gamepad);
+            input.set(pad_state);
+            let moved = steer(steering, gamepad, &controls);
+            if pad_state.buttons != 0 || moved {
+                active_input.report_gamepad();
+            }
         }
         // Only the active gamepad rumbles; switching away stops the last one.
         let target = active.filter(|&id| can_rumble(&gilrs, id)).map(|id| (id, rumble.wanted(controls.rumble)));
@@ -235,17 +241,20 @@ fn magnitudes(motors: Motors) -> (u16, u16) {
     (u16::from(motors.large) * 0x101, if motors.small { u16::MAX } else { 0 })
 }
 
-/// Left stick walks, right stick looks.
-fn steer(steering: &Steering, gamepad: Gamepad, controls: &ControlsConfig) {
-    if !controls.modern {
-        steering.stop();
-        return;
-    }
+/// Left stick walks, right stick looks. Returns true when either stick is outside the deadzone.
+fn steer(steering: &Steering, gamepad: Gamepad, controls: &ControlsConfig) -> bool {
     let stick = |x, y| deadzone(gamepad.value(x), gamepad.value(y), controls.stick_deadzone);
     let (right, forward) = stick(Axis::LeftStickX, Axis::LeftStickY);
+    let right_stick = stick(Axis::RightStickX, Axis::RightStickY);
+    let moved = right != 0.0 || forward != 0.0 || right_stick.0 != 0.0 || right_stick.1 != 0.0;
+    if !controls.modern {
+        steering.stop();
+        return moved;
+    }
     steering.set_walk(forward, right);
-    let (yaw, pitch) = look_rate(stick(Axis::RightStickX, Axis::RightStickY), controls);
+    let (yaw, pitch) = look_rate(right_stick, controls);
     steering.set_turn(yaw, pitch);
+    moved
 }
 
 /// Radial: nothing within `dead` of the middle, then the rest of the travel

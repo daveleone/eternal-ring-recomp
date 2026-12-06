@@ -150,8 +150,7 @@ impl Dmac {
         } else if c.chcr & CHCR_MODE == MODE_CHAIN {
             chain(c, mem, scratch, sink, ch == VIF1).err().map(|e| format!("chain: {e}"))
         } else {
-            read_into(mem, c.madr, c.qwc, scratch);
-            sink(scratch);
+            feed_words(mem, c.madr, c.qwc, scratch, sink);
             c.madr = c.madr.wrapping_add(c.qwc * 16);
             (c.chcr & CHCR_MODE != 0).then(|| "interleaved transfer: done as a normal one".to_string())
         };
@@ -230,8 +229,7 @@ fn chain(
     // tag's upper half: written as 0 (refe) when the game starts a chain
     // with QWC set, which this game does to send one packet.
     if c.qwc > 0 {
-        read_into(mem, c.madr, c.qwc, scratch);
-        sink(scratch);
+        feed_words(mem, c.madr, c.qwc, scratch, sink);
         c.madr = c.madr.wrapping_add(c.qwc * 16);
         let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
         if id == 0 || id == 7 || (irq && tie) {
@@ -268,8 +266,7 @@ fn chain(
             _ => (data, after, true),
         };
         if qwc > 0 {
-            read_into(mem, madr, qwc, scratch);
-            sink(scratch);
+            feed_words(mem, madr, qwc, scratch, sink);
         }
         c.madr = madr.wrapping_add(qwc * 16);
         c.tadr = next;
@@ -348,13 +345,39 @@ fn read_tag(mem: &Memory, addr: u32) -> [u32; 4] {
     }
 }
 
+fn feed_words(mem: &Memory, addr: u32, qwc: u32, scratch: &mut Vec<u32>, sink: &mut dyn FnMut(&[u32])) {
+    let words = qwc as usize * 4;
+    let len = words * 4;
+    #[cfg(target_endian = "little")]
+    if let Some(bytes) = mem.slice(address(addr), len)
+        && (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u32>())
+    {
+        // SAFETY: `bytes` is 4-byte aligned, has `words * 4` bytes, and target is little-endian.
+        let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(), words) };
+        sink(slice);
+        return;
+    }
+    read_into(mem, addr, qwc, scratch);
+    sink(scratch);
+}
+
 fn read_into(mem: &Memory, addr: u32, qwc: u32, out: &mut Vec<u32>) {
-    let len = qwc as usize * 16;
+    let words = qwc as usize * 4;
+    let len = words * 4;
     out.clear();
     if let Some(bytes) = mem.slice(address(addr), len) {
-        out.reserve(qwc as usize * 4);
-        for &w in bytes.as_chunks::<4>().0 {
-            out.push(u32::from_le_bytes(w));
+        out.resize(words, 0);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `out` has `words` initialized `u32`s (`len` bytes) on little-endian.
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len) };
+            dst.copy_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (dst, &w) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(w);
+            }
         }
     } else {
         let bytes = mem.read_bytes(address(addr), len);
@@ -374,6 +397,7 @@ fn feed_bytes(mem: &Memory, addr: u32, qwc: u32, sink: &mut dyn FnMut(&[u8])) {
 
 impl Runtime {
     pub(crate) fn run_dma(&mut self, ch: usize) {
+        let timed = crate::gs::stats_enabled().then(std::time::Instant::now);
         let Runtime { dmac, mem, gif, vif, vu1, gs, .. } = self;
         match ch {
             // FDR has turned VIF1's FIFO around: a download from the GS.
@@ -381,6 +405,14 @@ impl Runtime {
             GIF => dmac.transfer_bytes(ch, mem, &mut |bytes| gif.write_bytes(Path::Three, gs, bytes)),
             VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, vu1, words)),
             _ => dmac.skip(ch),
+        }
+        if let Some(t0) = timed {
+            let ns = t0.elapsed().as_nanos() as u64;
+            match ch {
+                VIF1 => crate::fibers::add_vif_ns(ns),
+                GIF => crate::fibers::add_gif_ns(ns),
+                _ => {}
+            }
         }
         self.gs_events();
     }

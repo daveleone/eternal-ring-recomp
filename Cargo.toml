@@ -40,3 +40,4 @@ opt-level = 1
 
 [profile.release]
 debug = "line-tables-only"
+lto = "thin"

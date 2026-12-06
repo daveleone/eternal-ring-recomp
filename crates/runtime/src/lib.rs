@@ -21,6 +21,7 @@ pub mod kernel;
 pub mod mem;
 pub mod pause_menu;
 pub mod player;
+pub mod prompts;
 mod registers;
 pub mod sif;
 pub mod tty;
@@ -71,7 +72,7 @@ pub struct Callback {
 }
 
 pub type VblankHook = Box<dyn FnMut(&mut gs::Gs)>;
-type RuntimeVblankHook = Box<dyn FnMut(&mut gs::Gs, &Memory)>;
+type RuntimeVblankHook = Box<dyn FnMut(&mut gs::Gs, &mut Memory)>;
 pub type FmvHook = Box<dyn FnMut(&str)>;
 
 pub struct Runtime {
@@ -159,8 +160,8 @@ impl Runtime {
         })
     }
 
-    /// Runs at every vblank with the GS and a look at EE memory.
-    pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs, &Memory) + 'static) {
+    /// Runs at every vblank with the GS and EE memory.
+    pub fn on_vblank(&mut self, hook: impl FnMut(&mut gs::Gs, &mut Memory) + 'static) {
         self.on_vblank = Some(Box::new(hook));
     }
 
@@ -249,12 +250,22 @@ impl Runtime {
         if let Some(source) = &self.hud_aspect_source {
             self.widescreen_ui.set_mode(widescreen_ui::HudAspect::from_u32(source.load(Ordering::Relaxed)));
         }
+        self.player.vblank();
         self.sif.pad.vblank(&mut self.mem);
+        let timed = gs::stats_enabled();
         let cycles = self.iop_cycles(now);
+        let t_iop = timed.then(Instant::now);
         self.sif.iop.run(cycles);
         self.sif.copy_to_ee(&mut self.mem);
+        if let Some(t0) = t_iop {
+            fibers::add_iop_ns(t0.elapsed().as_nanos() as u64);
+        }
         if let Some(hook) = &mut self.on_vblank {
-            hook(&mut self.gs, &self.mem);
+            let t_hook = timed.then(Instant::now);
+            hook(&mut self.gs, &mut self.mem);
+            if let Some(t0) = t_hook {
+                fibers::add_vblank_hook_ns(t0.elapsed().as_nanos() as u64);
+            }
         }
     }
 

@@ -80,6 +80,15 @@ impl Clut {
         }
     }
 
+    /// Updates CBP0/CBP1 tracking for CLD modes 2..=5 without reloading entries.
+    #[inline]
+    pub fn update_cbp(&mut self, tex0: u64) {
+        if let n @ 2..=5 = tex0 >> 61 {
+            let cbp = (tex0 >> 37) as u32 & 0x3FFF;
+            self.cbp[(n as usize - 2) % 2] = cbp;
+        }
+    }
+
     /// Loads what a TEX0 or TEX2 write asks for. A non-indexed format loads
     /// nothing and leaves CBP0/CBP1 alone.
     pub fn load(&mut self, mem: &LocalMemory, tex0: u64, texclut: u64) {
@@ -88,35 +97,53 @@ impl Clut {
             return;
         }
         let load = self.loads(tex0);
-        let cbp = (tex0 >> 37) as u32 & 0x3FFF;
-        if let n @ 2..=5 = tex0 >> 61 {
-            self.cbp[(n as usize - 2) % 2] = cbp;
-        }
+        self.update_cbp(tex0);
         if !load {
             return;
         }
+        let cbp = (tex0 >> 37) as u32 & 0x3FFF;
         let cpsm = (tex0 >> 51) as u32 & 0xF;
         let csa = (tex0 >> 56) as u32 & 0x1F;
         let csm2 = tex0 & (1 << 55) != 0;
         let entries = if format & 7 == 3 { 256 } else { 16 };
-        for i in 0..entries {
-            let value = if csm2 {
-                let (cbw, cou, cov) =
-                    (texclut as u32 & 0x3F, (texclut >> 6) as u32 & 0x3F, (texclut >> 12) as u32 & 0x3FF);
-                mem.read(psm::CT16, cbp, cbw, cou * 16 + i, cov)
-            } else if entries == 256 {
-                // Entries 8-15 and 16-23 of each 32 trade places in memory.
-                let p = i & !0x18 | (i & 8) << 1 | (i & 0x10) >> 1;
-                mem.read(cpsm, cbp, 1, p & 15, p >> 4)
-            } else {
-                mem.read(cpsm, cbp, 1, i & 7, i >> 3)
-            };
-            if cpsm == psm::CT32 && !csm2 {
-                let k = (csa * 16 + i) as usize & 0xFF;
-                self.halves[k] = value as u16;
-                self.halves[k + 256] = (value >> 16) as u16;
-            } else {
+        if csm2 {
+            let (cbw, cou, cov) = (texclut as u32 & 0x3F, (texclut >> 6) as u32 & 0x3F, (texclut >> 12) as u32 & 0x3FF);
+            let sw = Swizzle::new(psm::CT16, cbp, cbw);
+            for i in 0..entries {
+                let value = sw.read(mem, cou * 16 + i, cov);
                 self.halves[(csa * 16 + i) as usize & 0x1FF] = value as u16;
+            }
+        } else {
+            let sw = Swizzle::new(cpsm, cbp, 1);
+            if cpsm == psm::CT32 {
+                if entries == 256 {
+                    for i in 0..256u32 {
+                        // Entries 8-15 and 16-23 of each 32 trade places in memory.
+                        let p = i & !0x18 | (i & 8) << 1 | (i & 0x10) >> 1;
+                        let value = sw.read(mem, p & 15, p >> 4);
+                        let k = (csa * 16 + i) as usize & 0xFF;
+                        self.halves[k] = value as u16;
+                        self.halves[k + 256] = (value >> 16) as u16;
+                    }
+                } else {
+                    for i in 0..16u32 {
+                        let value = sw.read(mem, i & 7, i >> 3);
+                        let k = (csa * 16 + i) as usize & 0xFF;
+                        self.halves[k] = value as u16;
+                        self.halves[k + 256] = (value >> 16) as u16;
+                    }
+                }
+            } else if entries == 256 {
+                for i in 0..256u32 {
+                    let p = i & !0x18 | (i & 8) << 1 | (i & 0x10) >> 1;
+                    let value = sw.read(mem, p & 15, p >> 4);
+                    self.halves[(csa * 16 + i) as usize & 0x1FF] = value as u16;
+                }
+            } else {
+                for i in 0..16u32 {
+                    let value = sw.read(mem, i & 7, i >> 3);
+                    self.halves[(csa * 16 + i) as usize & 0x1FF] = value as u16;
+                }
             }
         }
         let blocks = entries / 16;

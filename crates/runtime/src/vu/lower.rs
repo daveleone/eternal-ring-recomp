@@ -446,6 +446,7 @@ impl Vu1 {
 
     /// DIV and RSQRT: Q = n / d, or n / sqrt(|d|). Dividing by zero gives the
     /// largest float, signed like the result would be.
+    #[inline(always)]
     fn divide(&mut self, n: u32, d: u32, root: bool) {
         let (x, y) = (float(n), float(d));
         let mut flags = if root && y < 0.0 { INVALID } else { 0 };
@@ -459,12 +460,14 @@ impl Vu1 {
         self.division_flags(flags);
     }
 
+    #[inline(always)]
     fn square_root(&mut self, d: u32) {
         let y = float(d);
         self.q = result(y.abs().sqrt());
         self.division_flags(if y < 0.0 { INVALID } else { 0 });
     }
 
+    #[inline(always)]
     fn division_flags(&mut self, flags: u32) {
         self.status = (self.status & !(INVALID | DIVIDE)) | flags | flags << 6;
     }
@@ -477,6 +480,7 @@ fn field(q: [u32; 4], dest: u32) -> u32 {
 }
 
 /// RNEXT's generator, as PCSX2 has it.
+#[inline(always)]
 fn next_random(r: u32) -> u32 {
     let bit = ((r >> 4) ^ (r >> 22)) & 1;
     ONE | (((r << 1) | bit) & 0x7F_FFFF)

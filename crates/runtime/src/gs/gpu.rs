@@ -13,13 +13,108 @@ use super::memory::{self, LocalMemory, Swizzle, psm};
 use super::reg;
 use super::texture::{Clut, Texa};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 const UNIFORM_STRIDE: usize = 256;
-const MAX_BATCH_VERTICES: usize = 65_536;
+const MAX_BATCH_VERTICES: usize = 262_144;
 const MAX_TEX_CACHE: usize = 1024;
+const MAX_TEX_POOL: usize = 256;
+const MAX_BLIT_STAGING_POOL: usize = 32;
 
 static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn gs_stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ER_GS_STATS").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+#[derive(Default)]
+struct GsStats {
+    window_start: Option<Instant>,
+    vblanks: u32,
+    flips: u32,
+    last_shown_bp: Option<u32>,
+    flushes: u32,
+    render_passes: u32,
+    draws: u32,
+    verts: u64,
+    mip_passes: u32,
+    rt_blits: u32,
+    rt_strips_coalesced: u32,
+    readbacks: u32,
+    tex_allocs: u32,
+    tex_pool_hits: u32,
+    tex_decodes: u32,
+    feedback_copies: u32,
+    feedback_reuses: u32,
+    fb_miss_invalid: u32,
+    fb_miss_overlap: u32,
+    strip_verts: u64,
+    flush_ns: u64,
+    dec_ns: u64,
+}
+
+impl GsStats {
+    fn on_frame(&mut self, shown_bp: u32) {
+        if !gs_stats_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let start = *self.window_start.get_or_insert(now);
+        self.vblanks += 1;
+        if self.last_shown_bp.replace(shown_bp).is_some_and(|prev| prev != shown_bp) {
+            self.flips += 1;
+        }
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        if elapsed >= 1.0 {
+            let f = self.flips.max(1) as f64;
+            let sleep_ms = crate::fibers::take_idle_ns() as f64 / 1_000_000.0;
+            let (vif_ns, gif_ns, iop_ns, disp_ns) = crate::fibers::take_subsystem_ns();
+            let (unp_ns, vu_total_ns, kick_ns, vu_calls, vu_interp) = crate::fibers::take_vif_detail_ns();
+            let active_ms = (f64::from(elapsed) * 1000.0 - sleep_ms).max(0.0);
+            let vif_ms = vif_ns as f64 / 1_000_000.0;
+            let unp_ms = unp_ns as f64 / 1_000_000.0;
+            let vu_ms = vu_total_ns.saturating_sub(kick_ns) as f64 / 1_000_000.0;
+            let kick_ms = kick_ns as f64 / 1_000_000.0;
+            let gif_ms = gif_ns as f64 / 1_000_000.0;
+            let iop_ms = iop_ns as f64 / 1_000_000.0;
+            let disp_ms = disp_ns as f64 / 1_000_000.0;
+            let ee_ms = (active_ms - vif_ms - gif_ms - iop_ms - disp_ms).max(0.0);
+            eprintln!(
+                "[gs-stats] {:.1} game-fps ({:.1} vb/s) | /frame: work={:.2}ms (ee={:.2} vif={:.2}[unp={:.2} vu={:.2}({:.0}c/{:.0}i) kick={:.2}] gif={:.2} iop={:.2} disp={:.2}) flush={:.1}({:.2}ms) pass={:.1} vert={:.0}(strip={:.0}) mip={:.1} fb={:.1}(reuse={:.1} inv={:.1} ovl={:.1}) dec={:.1}({:.2}ms)",
+                self.flips as f32 / elapsed,
+                self.vblanks as f32 / elapsed,
+                active_ms / f,
+                ee_ms / f,
+                vif_ms / f,
+                unp_ms / f,
+                vu_ms / f,
+                vu_calls as f64 / f,
+                vu_interp as f64 / f,
+                kick_ms / f,
+                gif_ms / f,
+                iop_ms / f,
+                disp_ms / f,
+                self.flushes as f64 / f,
+                (self.flush_ns as f64 / 1_000_000.0) / f,
+                self.render_passes as f64 / f,
+                self.verts as f64 / f,
+                self.strip_verts as f64 / f,
+                self.mip_passes as f64 / f,
+                self.feedback_copies as f64 / f,
+                self.feedback_reuses as f64 / f,
+                self.fb_miss_invalid as f64 / f,
+                self.fb_miss_overlap as f64 / f,
+                self.tex_decodes as f64 / f,
+                (self.dec_ns as f64 / 1_000_000.0) / f,
+            );
+            let last_bp = self.last_shown_bp;
+            *self = GsStats { window_start: Some(now), last_shown_bp: last_bp, ..Default::default() };
+        }
+    }
+}
 
 /// A rendered GS framebuffer ready for direct GPU presentation in the window.
 #[derive(Clone)]
@@ -90,7 +185,7 @@ struct RtKey {
     psm: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DepthKey {
     zbp: u32,
     fbw: u32,
@@ -140,12 +235,52 @@ struct TexCacheKey {
     texa: u64,
 }
 
-struct CachedTexture {
+struct PooledTexture {
+    id: u64,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
-    pages: (u32, u32),
+    /// Per-mip-level views (`0..mip_level_count`), populated when `mip_level_count > 1`.
+    mip_views: Vec<wgpu::TextureView>,
+    /// Pre-built blit bind groups (`level - 1 -> level`), populated when `mip_level_count > 1`.
+    mip_bgs: Vec<wgpu::BindGroup>,
+}
+
+struct CachedTexture {
+    res: PooledTexture,
     built_gen: u64,
+    /// Last `gen_clock` at which `built_gen == max_page_gen(pages)` was confirmed.
+    validated_clock: u64,
     last_used: u64,
+    /// `flush_serial` of the batch that last bound `res.bind_group`.
+    in_flight_flush: u64,
+    /// Whether mip levels `1..` match the current level-0 pixels.
+    mips_valid: bool,
+}
+
+struct PendingMip {
+    _texture: wgpu::Texture,
+    mip_views: Vec<wgpu::TextureView>,
+    mip_bgs: Vec<wgpu::BindGroup>,
+}
+
+struct PendingCopy {
+    src_rt: RtKey,
+    src_x: u32,
+    src_y: u32,
+    dst: wgpu::Texture,
+    width: u32,
+    height: u32,
+}
+
+struct FeedbackSnapshot {
+    id: u64,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    /// True while this snapshot reflects the RT prior to the current run of feedback draws.
+    valid: bool,
+    /// Logical GS pixel bounds `[min_x, min_y, max_x, max_y]` written to the RT since
+    /// this snapshot was captured (`None` = nothing written yet).
+    dirty_rect: Option<[f32; 4]>,
 }
 
 struct RenderTarget {
@@ -160,10 +295,18 @@ struct RenderTarget {
     pages: (u32, u32),
     gpu_dirty: bool,
     cpu_gen: u64,
+    /// Deferred CPU->GPU upload rects `[x0, y0, w, h]`, coalesced across adjacent strips.
+    pending_blits: Vec<[u32; 4]>,
+    /// Reusable full-RT snapshot for self-sampling feedback loops (coalesces non-overlapping strips).
+    feedback_snap: Option<FeedbackSnapshot>,
 }
 
 impl RenderTarget {
     fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
+        self.color_attachment_with(wgpu::LoadOp::Load)
+    }
+
+    fn color_attachment_with(&self, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPassColorAttachment<'_> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.view)),
             None => (&self.view, None),
@@ -172,7 +315,7 @@ impl RenderTarget {
             view,
             depth_slice: None,
             resolve_target,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         }
     }
 }
@@ -187,9 +330,9 @@ struct DepthTarget {
 #[derive(Clone)]
 enum TexSource {
     Dummy,
-    Cached(TexCacheKey),
+    /// Bound GPU texture (`(unique_id, bind_group)`), safe across mid-frame VRAM overwrites.
+    Bound(u64, wgpu::BindGroup),
     Rt(RtKey),
-    Feedback(wgpu::BindGroup),
 }
 
 struct PendingDraw {
@@ -215,6 +358,12 @@ struct FastDrawCache {
     tex_h_f: f32,
     max_z: f32,
     q_dependent: bool,
+    /// Set when AF is on and bilinear `REPEAT`/`CLAMP` sprites may need mipmaps if minified.
+    check_sprite_min: bool,
+    hw_sample_active: bool,
+    rt_key: RtKey,
+    scissor: [i32; 4],
+    writes_color: bool,
 }
 
 struct PresentSlot {
@@ -252,9 +401,22 @@ pub struct GpuGs {
     rts: HashMap<RtKey, RenderTarget>,
     depths: HashMap<DepthKey, DepthTarget>,
     tex_cache: HashMap<TexCacheKey, CachedTexture>,
+    /// Reusable GPU textures keyed by `(width, height, mip_level_count)`.
+    tex_pool: HashMap<(u32, u32, u32), Vec<PooledTexture>>,
+    tex_pool_count: usize,
+    /// In-flight textures replaced mid-batch; recycled into `tex_pool` after `flush()`.
+    retired_textures: Vec<PooledTexture>,
+    /// Reusable staging textures for RT CPU->GPU upload blits, keyed by `(width, height)`.
+    blit_staging_pool: HashMap<(u32, u32), Vec<(wgpu::Texture, wgpu::BindGroup)>>,
+    blit_staging_count: usize,
+    /// Mipmap chains queued for generation at the start of the next `flush()` encoder.
+    pending_mips: Vec<PendingMip>,
+    /// Feedback RT sub-rectangle copies queued for the start of the next `flush()` encoder.
+    pending_copies: Vec<PendingCopy>,
     page_gen: [u64; memory::PAGES as usize],
     gen_clock: u64,
     frame_clock: u64,
+    flush_serial: u64,
     vertices: Vec<GpuVertex>,
     uniforms: Vec<u8>,
     pending: Vec<PendingDraw>,
@@ -265,12 +427,15 @@ pub struct GpuGs {
     uniform_bg: wgpu::BindGroup,
     decode_buf: Vec<u8>,
     last_rt: Option<(RtKey, u32, u64)>,
-    last_tex: Option<(TexCacheKey, u64)>,
+    last_tex: Option<(TexCacheKey, u64, bool, u64, wgpu::BindGroup)>,
     fast_draw: Option<FastDrawCache>,
+    /// True while at least one RT holds a valid reusable feedback snapshot.
+    has_valid_feedback_snap: bool,
     /// Ring of frozen display snapshots so the window thread never samples an
     /// active render target while the game thread clears or redraws it.
     present_ring: [Option<PresentSlot>; 3],
     present_idx: usize,
+    stats: GsStats,
 }
 
 impl GpuGs {
@@ -428,9 +593,17 @@ impl GpuGs {
             rts: HashMap::new(),
             depths: HashMap::new(),
             tex_cache: HashMap::new(),
+            tex_pool: HashMap::new(),
+            tex_pool_count: 0,
+            retired_textures: Vec::new(),
+            blit_staging_pool: HashMap::new(),
+            blit_staging_count: 0,
+            pending_mips: Vec::new(),
+            pending_copies: Vec::new(),
             page_gen: [1; memory::PAGES as usize],
             gen_clock: 1,
             frame_clock: 0,
+            flush_serial: 1,
             vertices: Vec::with_capacity(4096),
             uniforms: Vec::with_capacity(64 * UNIFORM_STRIDE),
             pending: Vec::with_capacity(256),
@@ -443,8 +616,10 @@ impl GpuGs {
             last_rt: None,
             last_tex: None,
             fast_draw: None,
+            has_valid_feedback_snap: false,
             present_ring: [None, None, None],
             present_idx: 0,
+            stats: GsStats::default(),
         }
     }
 
@@ -479,6 +654,8 @@ impl GpuGs {
         self.flush();
         if (level > 1) != (self.anisotropy > 1) {
             self.tex_cache.clear();
+            self.tex_pool.clear();
+            self.tex_pool_count = 0;
             self.last_tex = None;
         }
         self.anisotropy = level;
@@ -505,6 +682,10 @@ impl GpuGs {
     /// next draw makes them again, from `mem`, at the current scale and MSAA.
     fn drop_targets(&mut self, mem: &LocalMemory) {
         self.flush();
+        let all_rts: Vec<RtKey> = self.rts.keys().copied().collect();
+        for key in all_rts {
+            self.flush_rt_blits(mem, key);
+        }
         let dirty: Vec<RtKey> = self.rts.iter().filter(|(_, rt)| rt.gpu_dirty).map(|(&k, _)| k).collect();
         self.gen_clock += 1;
         for key in dirty {
@@ -519,6 +700,7 @@ impl GpuGs {
         self.last_rt = None;
         self.last_tex = None;
         self.fast_draw = None;
+        self.has_valid_feedback_snap = false;
     }
 
     /// Invalidates the per-primitive fast-path draw cache when GS registers or
@@ -551,14 +733,20 @@ impl GpuGs {
         if !dirty.is_empty() {
             self.flush();
             for key in dirty {
+                self.flush_rt_blits(mem, key);
                 self.readback_rt_to_mem(mem, key);
             }
         }
     }
 
-    /// Bumps VRAM page generation counters and updates any overlapping GPU
-    /// render targets after a host-to-local upload or local-to-local copy into
+    /// Bumps VRAM page generation counters and queues updates for any overlapping
+    /// GPU render targets after a host-to-local upload or local-to-local copy into
     /// `mem`.
+    ///
+    /// Does NOT flush pending draws when only cached textures' VRAM pages are
+    /// overwritten: each queued draw holds its own bound `wgpu::BindGroup`, and
+    /// `ensure_texture` retires in-flight textures into a recycle pool instead of
+    /// mutating them in place.
     pub fn notify_mem_write(
         &mut self,
         mem: &LocalMemory,
@@ -568,20 +756,21 @@ impl GpuGs {
         self.fast_draw = None;
         let overlapping: Vec<RtKey> =
             self.rts.iter().filter(|(_, rt)| pages_overlap(rt.pages, pages)).map(|(&k, _)| k).collect();
-        let pending_uses = !overlapping.is_empty()
-            || self.pending.iter().any(|d| match &d.tex {
-                TexSource::Cached(k) => self.tex_cache.get(k).is_some_and(|e| pages_overlap(e.pages, pages)),
-                TexSource::Rt(rk) => self.rts.get(rk).is_some_and(|rt| pages_overlap(rt.pages, pages)),
-                _ => false,
-            });
-        if pending_uses {
+        if !overlapping.is_empty()
+            && self
+                .pending
+                .iter()
+                .any(|d| overlapping.contains(&d.rt) || matches!(d.tex, TexSource::Rt(rk) if overlapping.contains(&rk)))
+        {
             self.flush();
         }
         self.gen_clock += 1;
         let g = self.gen_clock;
         for_each_page(pages, |p| self.page_gen[p] = g);
 
-        // Update any existing render targets whose pages overlap the upload.
+        // Queue updates for any existing render targets whose pages overlap the upload.
+        // Adjacent strips (e.g. title screen's 8x 640x32 background strips) coalesce
+        // into a single blit flushed lazily on next draw/sample/display/readback.
         for key in overlapping {
             if let Some((up_psm, dbp, dbw, x0, y0, w, h)) = rect
                 && up_psm == key.psm
@@ -591,13 +780,13 @@ impl GpuGs {
                 && h > 0
             {
                 self.ensure_rt_height(mem, key, y0 + h);
-                self.blit_mem_rect_to_rt(mem, key, x0, y0, w, h);
+                self.queue_rt_blit(key, x0, y0, w, h);
                 let rt_pages = self.rts[&key].pages;
                 let g = self.max_page_gen(rt_pages);
                 self.rts.get_mut(&key).unwrap().cpu_gen = g;
             } else if let Some(rt) = self.rts.get(&key) {
                 let (w, h, rt_pages) = (rt.width, rt.height, rt.pages);
-                self.blit_mem_rect_to_rt(mem, key, 0, 0, w, h);
+                self.queue_rt_blit(key, 0, 0, w, h);
                 let g = self.max_page_gen(rt_pages);
                 self.rts.get_mut(&key).unwrap().cpu_gen = g;
             }
@@ -605,21 +794,206 @@ impl GpuGs {
     }
 
     /// Reads back any `gpu_dirty` render targets overlapping `pages` into `mem`.
-    pub fn sync_to_mem(&mut self, mem: &LocalMemory, pages: (u32, u32)) {
+    pub fn sync_to_mem(&mut self, mem: &LocalMemory, pages: (u32, u32)) -> bool {
         let dirty: Vec<RtKey> =
             self.rts.iter().filter(|(_, rt)| rt.gpu_dirty && pages_overlap(rt.pages, pages)).map(|(&k, _)| k).collect();
         if dirty.is_empty() {
-            return;
+            return false;
         }
         self.flush();
+        self.gen_clock += 1;
         for key in dirty {
+            self.flush_rt_blits(mem, key);
             self.readback_rt_to_mem(mem, key);
+            if let Some(rt_pages) = self.rts.get(&key).map(|rt| rt.pages) {
+                let g = self.gen_clock;
+                for_each_page(rt_pages, |p| self.page_gen[p] = g);
+                if let Some(rt) = self.rts.get_mut(&key) {
+                    rt.cpu_gen = g;
+                }
+            }
         }
+        true
     }
 
     /// Reads back every `gpu_dirty` render target into `mem` (used by `Tab` GS memory view).
     pub fn sync_all_to_mem(&mut self, mem: &LocalMemory) {
         self.sync_to_mem(mem, (0, memory::PAGES));
+    }
+
+    /// Queues a batch of packed `ST + RGBAQ + XYZF2/XYZF3` triangle-strip vertices
+    /// directly on the `fast_draw` path, converting each strip vertex once instead of
+    /// three times per triangle. Returns the number of triplets consumed (`0` if the
+    /// caller should fall back to single-vertex submission).
+    pub fn push_packed_strip(
+        &mut self,
+        attributes: u64,
+        chunks: &[[u128; 3]],
+        queue: &mut [Vertex; 3],
+        queued: &mut usize,
+        uv_u: f32,
+        uv_v: f32,
+    ) -> usize {
+        let Some(fc) = &self.fast_draw else {
+            return 0;
+        };
+        if fc.attributes != attributes || fc.q_dependent || self.pending.is_empty() {
+            return 0;
+        }
+        let max_chunks = MAX_BATCH_VERTICES.saturating_sub(self.vertices.len()) / 3;
+        let n = chunks.len().min(max_chunks);
+        if n == 0 {
+            return 0;
+        }
+
+        let (ox, oy) = fc.offset;
+        let textured = fc.textured;
+        let uv_mode = fc.uv_mode;
+        let gouraud = fc.gouraud;
+        let tex_w_f = fc.tex_w_f;
+        let tex_h_f = fc.tex_h_f;
+        let max_z = fc.max_z;
+        let track_dirty = self.has_valid_feedback_snap && fc.writes_color;
+        let fc_rt = fc.rt_key;
+        let fc_scissor = fc.scissor;
+        let start_v = self.vertices.len();
+
+        let from_vertex = |vert: &Vertex| -> GpuVertex {
+            let x = (vert.x - ox) as f32 * (1.0 / 16.0);
+            let y = (vert.y - oy) as f32 * (1.0 / 16.0);
+            let z = (vert.z as f32).min(max_z);
+            let tex = if !textured {
+                [0.0, 0.0, 1.0]
+            } else if uv_mode {
+                [vert.u, vert.v, 1.0]
+            } else {
+                [vert.s * tex_w_f, vert.t * tex_h_f, vert.q]
+            };
+            GpuVertex { pos: [x, y, z, 1.0], color: unpack_rgba(vert.rgba), tex, fog: f32::from(vert.fog) }
+        };
+
+        let mut qlen = *queued;
+        let mut g0 = if qlen >= 1 {
+            from_vertex(&queue[0])
+        } else {
+            GpuVertex { pos: [0.0; 4], color: [0.0; 4], tex: [0.0; 3], fog: 0.0 }
+        };
+        let mut g1 = if qlen >= 2 {
+            from_vertex(&queue[1])
+        } else {
+            GpuVertex { pos: [0.0; 4], color: [0.0; 4], tex: [0.0; 3], fog: 0.0 }
+        };
+
+        self.vertices.reserve(n * 3);
+        for chunk in &chunks[..n] {
+            let q_st = chunk[0];
+            let q_rgba = chunk[1];
+            let q_xyzf = chunk[2];
+            let w0 = q_xyzf as u32;
+            let w1 = (q_xyzf >> 32) as u32;
+            let w2 = (q_xyzf >> 64) as u32;
+            let w3 = (q_xyzf >> 96) as u32;
+            let no_kick = w3 & (1 << 15) != 0;
+            let x = ((w0 & 0xFFFF) as i32 - ox) as f32 * (1.0 / 16.0);
+            let y = ((w1 & 0xFFFF) as i32 - oy) as f32 * (1.0 / 16.0);
+            let z = (((w2 >> 4) & 0xFF_FFFF) as f32).min(max_z);
+            let fog = ((w3 >> 4) & 0xFF) as f32;
+            let color = [
+                ((q_rgba as u32) & 0xFF) as f32,
+                (((q_rgba >> 32) as u32) & 0xFF) as f32,
+                (((q_rgba >> 64) as u32) & 0xFF) as f32,
+                (((q_rgba >> 96) as u32) & 0xFF) as f32,
+            ];
+            let tex = if !textured {
+                [0.0, 0.0, 1.0]
+            } else if uv_mode {
+                [uv_u, uv_v, 1.0]
+            } else {
+                let s = f32::from_bits(q_st as u32);
+                let t = f32::from_bits((q_st >> 32) as u32);
+                let q = f32::from_bits((q_st >> 64) as u32);
+                [s * tex_w_f, t * tex_h_f, q]
+            };
+            let cur = GpuVertex { pos: [x, y, z, 1.0], color, tex, fog };
+            if qlen == 2 {
+                if !no_kick {
+                    if gouraud {
+                        self.vertices.push(g0);
+                        self.vertices.push(g1);
+                        self.vertices.push(cur);
+                    } else {
+                        self.vertices.push(GpuVertex { color, ..g0 });
+                        self.vertices.push(GpuVertex { color, ..g1 });
+                        self.vertices.push(cur);
+                    }
+                }
+                g0 = g1;
+                g1 = cur;
+            } else if qlen == 0 {
+                g0 = cur;
+                qlen = 1;
+            } else {
+                g1 = cur;
+                qlen = 2;
+            }
+        }
+        self.pending.last_mut().unwrap().vertex_end = self.vertices.len() as u32;
+        self.stats.strip_verts += (self.vertices.len() - start_v) as u64;
+        if track_dirty && self.vertices.len() > start_v {
+            let draw_rect = prim_screen_rect(&self.vertices[start_v..], fc_scissor);
+            self.mark_feedback_dirty(fc_rt, draw_rect);
+        }
+
+        // Reconstruct the trailing 1-2 `Vertex` queue slots so any non-fast-path continuation matches exactly.
+        let decode_vertex = |chunk: &[u128; 3]| -> Vertex {
+            let q_st = chunk[0];
+            let q_rgba = chunk[1];
+            let q_xyzf = chunk[2];
+            let rgba = ((q_rgba as u32) & 0xFF)
+                | (((q_rgba >> 32) as u32) & 0xFF) << 8
+                | (((q_rgba >> 64) as u32) & 0xFF) << 16
+                | (((q_rgba >> 96) as u32) & 0xFF) << 24;
+            let w0 = q_xyzf as u32;
+            let w1 = (q_xyzf >> 32) as u32;
+            let w2 = (q_xyzf >> 64) as u32;
+            let w3 = (q_xyzf >> 96) as u32;
+            Vertex {
+                x: (w0 & 0xFFFF) as i32,
+                y: (w1 & 0xFFFF) as i32,
+                z: (w2 >> 4) & 0xFF_FFFF,
+                rgba,
+                q: f32::from_bits((q_st >> 64) as u32),
+                s: f32::from_bits(q_st as u32),
+                t: f32::from_bits((q_st >> 32) as u32),
+                u: uv_u,
+                v: uv_v,
+                fog: ((w3 >> 4) & 0xFF) as u8,
+            }
+        };
+        if n >= 2 {
+            queue[0] = decode_vertex(&chunks[n - 2]);
+            queue[1] = decode_vertex(&chunks[n - 1]);
+            *queued = 2;
+        } else {
+            // n == 1
+            let v = decode_vertex(&chunks[0]);
+            match *queued {
+                0 => {
+                    queue[0] = v;
+                    *queued = 1;
+                }
+                1 => {
+                    queue[1] = v;
+                    *queued = 2;
+                }
+                _ => {
+                    queue[0] = queue[1];
+                    queue[1] = v;
+                    *queued = 2;
+                }
+            }
+        }
+        n
     }
 
     /// Queues one GS primitive for GPU rasterisation.
@@ -639,8 +1013,13 @@ impl GpuGs {
             && !fc.q_dependent
             && !self.pending.is_empty()
             && self.vertices.len() + 6 <= MAX_BATCH_VERTICES
+            && !(kind == 6
+                && fc.check_sprite_min
+                && sprite_is_minified(&v, fc.uv_mode, fc.tex_w_f, fc.tex_h_f, self.scale) != fc.hw_sample_active)
         {
             if matches!(kind, 3..=5) {
+                let track_dirty = self.has_valid_feedback_snap && fc.writes_color;
+                let (fc_rt, fc_scissor) = (fc.rt_key, fc.scissor);
                 let flat = v[2].rgba;
                 let make_v = |vert: &Vertex| -> GpuVertex {
                     let x = (vert.x - fc.offset.0) as f32 * (1.0 / 16.0);
@@ -660,12 +1039,16 @@ impl GpuGs {
                         fog: f32::from(vert.fog),
                     }
                 };
-                self.vertices.push(make_v(&v[0]));
-                self.vertices.push(make_v(&v[1]));
-                self.vertices.push(make_v(&v[2]));
+                let gv = [make_v(&v[0]), make_v(&v[1]), make_v(&v[2])];
+                self.vertices.extend_from_slice(&gv);
                 self.pending.last_mut().unwrap().vertex_end = self.vertices.len() as u32;
+                if track_dirty {
+                    self.mark_feedback_dirty(fc_rt, prim_screen_rect(&gv, fc_scissor));
+                }
                 return;
             }
+            let track_dirty = self.has_valid_feedback_snap && fc.writes_color;
+            let (fc_rt, fc_scissor) = (fc.rt_key, fc.scissor);
             let mut prim_verts = [GpuVertex { pos: [0.0; 4], color: [0.0; 4], tex: [0.0; 3], fog: 0.0 }; 6];
             let vcount = build_vertices(
                 &mut prim_verts,
@@ -682,9 +1065,15 @@ impl GpuGs {
             if vcount > 0 {
                 self.vertices.extend_from_slice(&prim_verts[..vcount]);
                 self.pending.last_mut().unwrap().vertex_end = self.vertices.len() as u32;
+                if track_dirty {
+                    self.mark_feedback_dirty(fc_rt, prim_screen_rect(&prim_verts[..vcount], fc_scissor));
+                }
             }
             return;
         }
+        // Any slow-path draw may push a new `PendingDraw` (or split passes), so the
+        // previous `fast_draw` cache no longer corresponds to `self.pending.last()`.
+        self.fast_draw = None;
         let context = ((attributes >> 9) & 1) as u8;
         let r = |base: u8| regs[usize::from(base + context)];
         let (frame, zbuf, test, alpha) = (r(reg::FRAME_1), r(reg::ZBUF_1), r(reg::TEST_1), r(reg::ALPHA_1));
@@ -710,10 +1099,25 @@ impl GpuGs {
             let h = self.rts[&rt_key].height;
             self.last_rt = Some((rt_key, h, self.gen_clock));
         }
+        // Flush any deferred/coalesced CPU->GPU uploads targeting this RT before drawing into it.
+        if self.rts.get(&rt_key).is_some_and(|rt| !rt.pending_blits.is_empty()) {
+            self.flush_rt_blits(mem, rt_key);
+        }
         let (rt_w, rt_h, rt_pages) = {
             let rt = &self.rts[&rt_key];
             (rt.width, rt.height, rt.pages)
         };
+
+        // Physical scissor rectangle, clamped to render target dimensions (early exit before texture decode).
+        let (phys_w, phys_h) = (rt_w * self.scale, rt_h * self.scale);
+        let sx0 = (scissor[0].max(0) as u32 * self.scale).min(phys_w);
+        let sy0 = (scissor[2].max(0) as u32 * self.scale).min(phys_h);
+        let sx1 = ((scissor[1] + 1).max(0) as u32 * self.scale).min(phys_w);
+        let sy1 = ((scissor[3] + 1).max(0) as u32 * self.scale).min(phys_h);
+        if sx0 >= sx1 || sy0 >= sy1 {
+            return;
+        }
+        let scissor_rect = [sx0, sy0, sx1 - sx0, sy1 - sy0];
 
         let ztest = if test & (1 << 16) != 0 { ((test >> 17) as u8) & 3 } else { 1 };
         let zwrite = zbuf & (1 << 32) == 0;
@@ -724,11 +1128,21 @@ impl GpuGs {
             24 => 0xFF_FFFFu32 as f32,
             _ => 0xFFFFu32 as f32,
         };
-        let depth_key = (ztest != 1 || zwrite).then(|| {
-            let dk = DepthKey { zbp: zbuf as u32 & 0x1FF, fbw };
+        let dk = DepthKey { zbp: zbuf as u32 & 0x1FF, fbw };
+        let depth_key = if ztest != 1 || zwrite {
             self.ensure_depth(dk, rt_w, rt_h);
-            dk
-        });
+            Some(dk)
+        } else if let Some(prev_dk) = self.pending.last().filter(|d| d.rt == rt_key).and_then(|d| d.depth)
+            && self.depths.get(&prev_dk).is_some_and(|d| d.width >= rt_w && d.height >= rt_h)
+        {
+            // Keep the active depth attachment bound with Always/no-write so we do not split
+            // the render pass and force an extra MSAA resolve + reload.
+            Some(prev_dk)
+        } else if self.depths.get(&dk).is_some_and(|d| d.width >= rt_w && d.height >= rt_h) {
+            Some(dk)
+        } else {
+            None
+        };
 
         let textured = attributes & (1 << 4) != 0;
         let uv_mode = attributes & (1 << 8) != 0;
@@ -737,6 +1151,22 @@ impl GpuGs {
         let blend_en = attributes & (1 << 6) != 0;
         let fba = r(reg::FBA_1) & 1 != 0;
         let colclamp = regs[usize::from(reg::COLCLAMP)] & 1 != 0;
+
+        let (tex0, tw, th, tw_f, th_f) = if textured {
+            let tex0 = r(reg::TEX0_1);
+            let (tw_log, th_log) = ((tex0 >> 26) as u32 & 0xF, (tex0 >> 30) as u32 & 0xF);
+            let (tw, th) = (1i32 << tw_log.min(10), 1i32 << th_log.min(10));
+            (tex0, tw, th, tw as f32, th as f32)
+        } else {
+            (0, 1, 1, 1.0, 1.0)
+        };
+
+        // Build triangle-list vertices early so zero-area / degenerate primitives never decode textures.
+        let mut prim_verts = [GpuVertex { pos: [0.0; 4], color: [0.0; 4], tex: [0.0; 3], fog: 0.0 }; 6];
+        let vcount = build_vertices(&mut prim_verts, kind, &v, (ox, oy), textured, uv_mode, gouraud, tw_f, th_f, max_z);
+        if vcount == 0 {
+            return;
+        }
 
         let mut flags_bits = 0u32;
         if fog_en {
@@ -750,11 +1180,11 @@ impl GpuGs {
         }
 
         let mut q_dependent = false;
+        let mut is_feedback = false;
+        let mut check_sprite_min = false;
+        let mut hw_sample_active = false;
         let (tex_source, tex_w_f, tex_h_f, wrap_u, wrap_v, tex_dim, tex_off, tex_scale) = if textured {
-            let (tex0, tex1, clamp, texa) =
-                (r(reg::TEX0_1), r(reg::TEX1_1), r(reg::CLAMP_1), regs[usize::from(reg::TEXA)]);
-            let (tw_log, th_log) = ((tex0 >> 26) as u32 & 0xF, (tex0 >> 30) as u32 & 0xF);
-            let (tw, th) = (1i32 << tw_log.min(10), 1i32 << th_log.min(10));
+            let (tex1, clamp, texa) = (r(reg::TEX1_1), r(reg::CLAMP_1), regs[usize::from(reg::TEXA)]);
             let mag = tex1 & (1 << 5) != 0;
             let min_f = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
             let bilinear = if mag == min_f {
@@ -822,36 +1252,51 @@ impl GpuGs {
             };
 
             if let Some((src_rt_key, x_off, y_off)) = matching_rt {
-                // Only flush pending draws if they write to the RT being sampled.
-                if self.pending.iter().any(|d| d.rt == src_rt_key) {
-                    self.flush();
+                if self.rts.get(&src_rt_key).is_some_and(|rt| !rt.pending_blits.is_empty()) {
+                    self.flush_rt_blits(mem, src_rt_key);
                 }
                 let s = self.scale;
                 let si = s as i32;
-                wu = [wu[0], wu[1] * si, wu[2] * si, wu[3] * si];
-                wv = [wv[0], wv[1] * si, wv[2] * si, wv[3] * si];
-                let src_rt = &self.rts[&src_rt_key];
-                let (rt_phys_w, rt_phys_h) = ((src_rt.width * s) as i32, (src_rt.height * s) as i32);
                 if src_rt_key == rt_key {
-                    // Self-sampling feedback loop: snapshot just the sampled sub-rectangle.
-                    let copy_w = (decode_w.min(src_rt.width - x_off) * s).max(1);
-                    let copy_h = (decode_h.min(src_rt.height - y_off) * s).max(1);
-                    let bg = self.snapshot_rt_rect(src_rt_key, x_off * s, y_off * s, copy_w, copy_h);
-                    (
-                        TexSource::Feedback(bg),
-                        tw as f32,
-                        th as f32,
+                    is_feedback = true;
+                    let sample_rect = feedback_sample_rect(
+                        &prim_verts[..vcount],
+                        x_off as f32,
+                        y_off as f32,
+                        tw_f,
+                        th_f,
+                        decode_w as f32,
+                        decode_h as f32,
                         wu,
                         wv,
-                        [copy_w as i32, copy_h as i32, 0, 0],
-                        [0, 0, 0, 0],
+                        bilinear,
+                    );
+                    let (id, bg, rt_phys_w, rt_phys_h) = self.acquire_feedback_snapshot(src_rt_key, sample_rect);
+                    wu = [wu[0], wu[1] * si, wu[2] * si, wu[3] * si];
+                    wv = [wv[0], wv[1] * si, wv[2] * si, wv[3] * si];
+                    (
+                        TexSource::Bound(id, bg),
+                        tw_f,
+                        th_f,
+                        wu,
+                        wv,
+                        [rt_phys_w as i32, rt_phys_h as i32, 0, 0],
+                        [(x_off * s) as i32, (y_off * s) as i32, 0, 0],
                         s as f32,
                     )
                 } else {
+                    // Only flush pending draws if they write to the RT being sampled.
+                    if self.pending.iter().any(|d| d.rt == src_rt_key) {
+                        self.flush();
+                    }
+                    wu = [wu[0], wu[1] * si, wu[2] * si, wu[3] * si];
+                    wv = [wv[0], wv[1] * si, wv[2] * si, wv[3] * si];
+                    let src_rt = &self.rts[&src_rt_key];
+                    let (rt_phys_w, rt_phys_h) = ((src_rt.width * s) as i32, (src_rt.height * s) as i32);
                     (
                         TexSource::Rt(src_rt_key),
-                        tw as f32,
-                        th as f32,
+                        tw_f,
+                        th_f,
                         wu,
                         wv,
                         [rt_phys_w, rt_phys_h, 0, 0],
@@ -872,18 +1317,35 @@ impl GpuGs {
                 let texa_key = if is_indexed && cpsm == psm::CT32 || tpsm == psm::CT32 { 0 } else { texa };
                 let cache_key =
                     TexCacheKey { tbp, tbw, psm: tpsm, decode_w, decode_h, clut_hash, cpsm, texa: texa_key };
-                if self.last_tex != Some((cache_key, self.gen_clock)) {
-                    self.ensure_texture(mem, clut, cache_key, csa_blocks * 16, tex_pages);
-                    self.last_tex = Some((cache_key, self.gen_clock));
-                }
+
                 // REGION_CLAMP/REGION_REPEAT have no sampler equivalent; they stay exact.
-                if self.anisotropy > 1 && bilinear && wu[0] < 2 && wv[0] < 2 {
+                // Non-minified 2D sprites (menus, glyphs, HUD) only ever touch mip 0, so
+                // skip mipmap allocation/generation and keep exact PS2 sampling for them.
+                let eligible_hw = self.anisotropy > 1 && bilinear && wu[0] < 2 && wv[0] < 2;
+                check_sprite_min = eligible_hw;
+                let want_hw_sample =
+                    eligible_hw && (kind != 6 || sprite_is_minified(&v, uv_mode, tw_f, th_f, self.scale));
+                hw_sample_active = want_hw_sample;
+                if want_hw_sample {
                     flags_bits |= FLAG_HW_SAMPLE;
                 }
+
+                let (tex_id, tex_bg) = if let Some((lk, lg, lm, lid, lbg)) = &self.last_tex
+                    && *lk == cache_key
+                    && *lg == self.gen_clock
+                    && (!want_hw_sample || *lm)
+                {
+                    (*lid, lbg.clone())
+                } else {
+                    let (id, bg) =
+                        self.ensure_texture(mem, clut, cache_key, csa_blocks * 16, tex_pages, want_hw_sample);
+                    self.last_tex = Some((cache_key, self.gen_clock, want_hw_sample, id, bg.clone()));
+                    (id, bg)
+                };
                 (
-                    TexSource::Cached(cache_key),
-                    tw as f32,
-                    th as f32,
+                    TexSource::Bound(tex_id, tex_bg),
+                    tw_f,
+                    th_f,
                     wu,
                     wv,
                     [decode_w as i32, decode_h as i32, 0, 0],
@@ -929,25 +1391,6 @@ impl GpuGs {
 
         let fog_rgb = regs[usize::from(reg::FOGCOL)] as u32 & 0xFF_FFFF;
         let color_mask = color_mask_from_fbmsk(fbmsk, fpsm);
-
-        // Build triangle-list vertices for this primitive.
-        let mut prim_verts = [GpuVertex { pos: [0.0; 4], color: [0.0; 4], tex: [0.0; 3], fog: 0.0 }; 6];
-        let vcount =
-            build_vertices(&mut prim_verts, kind, &v, (ox, oy), textured, uv_mode, gouraud, tex_w_f, tex_h_f, max_z);
-        if vcount == 0 {
-            return;
-        }
-
-        // Physical scissor rectangle, clamped to render target dimensions.
-        let (phys_w, phys_h) = (rt_w * self.scale, rt_h * self.scale);
-        let sx0 = (scissor[0].max(0) as u32 * self.scale).min(phys_w);
-        let sy0 = (scissor[2].max(0) as u32 * self.scale).min(phys_h);
-        let sx1 = ((scissor[1] + 1).max(0) as u32 * self.scale).min(phys_w);
-        let sy1 = ((scissor[3] + 1).max(0) as u32 * self.scale).min(phys_h);
-        if sx0 >= sx1 || sy0 >= sy1 {
-            return;
-        }
-        let scissor_rect = [sx0, sy0, sx1 - sx0, sy1 - sy0];
 
         let params = DrawParams {
             viewport: [rt_w as f32, rt_h as f32, max_z, tex_scale],
@@ -999,6 +1442,10 @@ impl GpuGs {
             }
         };
 
+        let writes_color = match (alpha_always_fail, afail) {
+            (true, 0 | 2) => false,
+            _ => color_mask != 0,
+        };
         let p1 = PipelineKey { ztest, zwrite, has_depth: depth_key.is_some(), blend: blend_kind, color_mask };
         if alpha_always_fail {
             let verts = &prim_verts[..vcount];
@@ -1049,7 +1496,7 @@ impl GpuGs {
                 }
             }
         } else {
-            let can_cache = !matches!(tex_source, TexSource::Feedback(_));
+            let can_cache = !is_feedback;
             emit(self, p1, params, tex_source, &prim_verts[..vcount]);
             if can_cache {
                 self.fast_draw = Some(FastDrawCache {
@@ -1062,6 +1509,11 @@ impl GpuGs {
                     tex_h_f,
                     max_z,
                     q_dependent,
+                    check_sprite_min,
+                    hw_sample_active,
+                    rt_key,
+                    scissor,
+                    writes_color,
                 });
             }
         }
@@ -1069,48 +1521,103 @@ impl GpuGs {
         if let Some(rt) = self.rts.get_mut(&rt_key) {
             rt.gpu_dirty = true;
         }
+        if writes_color && self.has_valid_feedback_snap {
+            let draw_rect = prim_screen_rect(&prim_verts[..vcount], scissor);
+            self.mark_feedback_dirty(rt_key, draw_rect);
+        }
         // Invalidate any other RTs whose pages overlap what we just drew into.
         let _ = rt_pages;
     }
 
     /// Submits all queued GPU draws to the command queue.
     pub fn flush(&mut self) {
-        if self.pending.is_empty() {
+        self.flush_inner(None);
+    }
+
+    fn flush_inner(&mut self, present_copy: Option<(RtKey, u32, u32, wgpu::Texture, u32, u32)>) {
+        if self.pending.is_empty()
+            && self.pending_mips.is_empty()
+            && self.pending_copies.is_empty()
+            && present_copy.is_none()
+        {
             return;
         }
-        // Ensure vertex & uniform GPU buffers are large enough.
-        if self.vertices.len() > self.vertex_cap {
-            self.vertex_cap = self.vertices.len().next_power_of_two();
-            self.vertex_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gs_vertices"),
-                size: (self.vertex_cap * std::mem::size_of::<GpuVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if self.uniforms.len() > self.uniform_cap {
-            self.uniform_cap = self.uniforms.len().next_power_of_two();
-            self.uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gs_uniforms"),
-                size: self.uniform_cap as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.uniform_bg = make_uniform_bg(&self.device, &self.uniform_bgl, &self.uniform_buf);
-        }
+        let t_flush = gs_stats_enabled().then(Instant::now);
+        if !self.pending.is_empty() {
+            // Ensure vertex & uniform GPU buffers are large enough.
+            if self.vertices.len() > self.vertex_cap {
+                self.vertex_cap = self.vertices.len().next_power_of_two();
+                self.vertex_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gs_vertices"),
+                    size: (self.vertex_cap * std::mem::size_of::<GpuVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if self.uniforms.len() > self.uniform_cap {
+                self.uniform_cap = self.uniforms.len().next_power_of_two();
+                self.uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gs_uniforms"),
+                    size: self.uniform_cap as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.uniform_bg = make_uniform_bg(&self.device, &self.uniform_bgl, &self.uniform_buf);
+            }
 
-        self.queue.write_buffer(&self.vertex_buf, 0, vertices_as_bytes(&self.vertices));
-        self.queue.write_buffer(&self.uniform_buf, 0, &self.uniforms);
+            self.queue.write_buffer(&self.vertex_buf, 0, vertices_as_bytes(&self.vertices));
+            self.queue.write_buffer(&self.uniform_buf, 0, &self.uniforms);
 
-        // Pre-compile any missing pipelines before borrowing `self.pipelines` in passes.
-        for i in 0..self.pending.len() {
-            let pk = self.pending[i].pipeline;
-            self.ensure_pipeline(pk);
+            // Pre-compile any missing pipelines before borrowing `self.pipelines` in passes.
+            for i in 0..self.pending.len() {
+                let pk = self.pending[i].pipeline;
+                self.ensure_pipeline(pk);
+            }
         }
 
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_draw_encoder") });
 
+        // 1. Feedback RT sub-rectangle copies needed by draws in this batch.
+        for copy in self.pending_copies.drain(..) {
+            if let Some(rt) = self.rts.get(&copy.src_rt) {
+                let mut src = rt.texture.as_image_copy();
+                src.origin = wgpu::Origin3d { x: copy.src_x, y: copy.src_y, z: 0 };
+                encoder.copy_texture_to_texture(
+                    src,
+                    copy.dst.as_image_copy(),
+                    wgpu::Extent3d { width: copy.width, height: copy.height, depth_or_array_layers: 1 },
+                );
+                self.stats.feedback_copies += 1;
+            }
+        }
+
+        // 2. Batched mipmap generation for textures that actually need anisotropic sampling.
+        for mip in self.pending_mips.drain(..) {
+            for (i, bg) in mip.mip_bgs.iter().enumerate() {
+                let dst = &mip.mip_views[i + 1];
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("gs_mip_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blit_pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..3, 0..1);
+                self.stats.mip_passes += 1;
+            }
+        }
+
+        // 3. Draw passes grouped by `(rt, depth)`.
         let mut i = 0;
         while i < self.pending.len() {
             let rt_key = self.pending[i].rt;
@@ -1126,6 +1633,7 @@ impl GpuGs {
                 stencil_ops: None,
             });
             let (vp_w, vp_h) = ((rt.width * self.scale) as f32, (rt.height * self.scale) as f32);
+            self.stats.render_passes += 1;
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("gs_pass"),
@@ -1140,6 +1648,7 @@ impl GpuGs {
                 let mut cur_scissor: Option<[u32; 4]> = None;
                 let mut cur_blend_const: Option<u64> = None;
                 let mut cur_sampler: Option<usize> = None;
+                let mut cur_tex_id: Option<u64> = None;
 
                 for draw in &self.pending[i..end] {
                     if cur_pipeline != Some(draw.pipeline) {
@@ -1157,13 +1666,24 @@ impl GpuGs {
                         cur_blend_const = Some(bc_bits);
                     }
                     pass.set_bind_group(0, &self.uniform_bg, &[draw.uniform_offset]);
-                    let tex_bg = match &draw.tex {
-                        TexSource::Dummy => &self.dummy_tex_bg,
-                        TexSource::Cached(k) => &self.tex_cache[k].bind_group,
-                        TexSource::Rt(rk) => &self.rts[rk].tex_bind_group,
-                        TexSource::Feedback(bg) => bg,
-                    };
-                    pass.set_bind_group(1, tex_bg, &[]);
+                    match &draw.tex {
+                        TexSource::Dummy => {
+                            if cur_tex_id != Some(0) {
+                                pass.set_bind_group(1, &self.dummy_tex_bg, &[]);
+                                cur_tex_id = Some(0);
+                            }
+                        }
+                        TexSource::Bound(id, bg) => {
+                            if cur_tex_id != Some(*id) {
+                                pass.set_bind_group(1, bg, &[]);
+                                cur_tex_id = Some(*id);
+                            }
+                        }
+                        TexSource::Rt(rk) => {
+                            pass.set_bind_group(1, &self.rts[rk].tex_bind_group, &[]);
+                            cur_tex_id = None;
+                        }
+                    }
                     let si = sampler_index(&draw.params);
                     if cur_sampler != Some(si) {
                         pass.set_bind_group(2, &self.sampler_bgs[si], &[]);
@@ -1175,11 +1695,40 @@ impl GpuGs {
             i = end;
         }
 
+        // 4. Optional display snapshot copy folded into the exact same submit.
+        if let Some((rt_key, src_x, src_y, dst_tex, copy_w, copy_h)) = present_copy
+            && let Some(rt) = self.rts.get(&rt_key)
+        {
+            let mut src = rt.texture.as_image_copy();
+            src.origin = wgpu::Origin3d { x: src_x, y: src_y, z: 0 };
+            encoder.copy_texture_to_texture(
+                src,
+                dst_tex.as_image_copy(),
+                wgpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
+            );
+        }
+
+        self.stats.flushes += 1;
+        self.stats.draws += self.pending.len() as u32;
+        self.stats.verts += self.vertices.len() as u64;
+
         self.queue.submit([encoder.finish()]);
+        if let Some(t0) = t_flush {
+            self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
+        }
         self.pending.clear();
         self.vertices.clear();
         self.uniforms.clear();
+        self.flush_serial += 1;
         self.fast_draw = None;
+        self.last_tex = None;
+
+        // Safe to recycle retired textures now: subsequent `write_texture` calls
+        // are ordered strictly after this `queue.submit` on the GPU timeline.
+        let retired = std::mem::take(&mut self.retired_textures);
+        for res in retired {
+            self.recycle_texture(res);
+        }
     }
 
     /// Flushes queued GPU work and returns a frozen GPU copy of the displayed
@@ -1187,12 +1736,14 @@ impl GpuGs {
     /// frame's clear/draw commands on the live render target.
     pub fn display(&mut self, mem: &LocalMemory, shown: Shown) -> DisplayTexture {
         self.frame_clock += 1;
-        self.flush();
         let fbp = (shown.bp / 32) & 0x1FF;
         let fbw = shown.bw.max(1);
         let rt_key = RtKey { fbp, fbw, psm: shown.format };
         let need_h = (shown.at.1 + shown.size.1).max(1);
         self.ensure_rt(mem, rt_key, need_h);
+        if self.rts.get(&rt_key).is_some_and(|rt| !rt.pending_blits.is_empty()) {
+            self.flush_rt_blits(mem, rt_key);
+        }
         let rt = &self.rts[&rt_key];
         let src_x = shown.at.0.min(rt.width.saturating_sub(1));
         let src_y = shown.at.1.min(rt.height.saturating_sub(1));
@@ -1224,21 +1775,18 @@ impl GpuGs {
                 height: copy_h,
             });
         }
-        let slot = self.present_ring[idx].as_ref().unwrap();
-        let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_present_copy") });
-        let mut src = rt.texture.as_image_copy();
-        src.origin = wgpu::Origin3d { x: src_x * self.scale, y: src_y * self.scale, z: 0 };
-        encoder.copy_texture_to_texture(
-            src,
-            slot.texture.as_image_copy(),
-            wgpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
-        );
-        self.queue.submit([encoder.finish()]);
+        let (slot_id, slot_tex, slot_view) = {
+            let slot = self.present_ring[idx].as_ref().unwrap();
+            (slot.id, slot.texture.clone(), slot.view.clone())
+        };
+        let sx = src_x * self.scale;
+        let sy = src_y * self.scale;
+        self.flush_inner(Some((rt_key, sx, sy, slot_tex.clone(), copy_w, copy_h)));
+        self.stats.on_frame(shown.bp);
         DisplayTexture {
-            id: slot.id,
-            texture: slot.texture.clone(),
-            view: slot.view.clone(),
+            id: slot_id,
+            texture: slot_tex,
+            view: slot_view,
             width: copy_w,
             height: copy_h,
             uv: [0.0, 0.0, 1.0, 1.0],
@@ -1250,12 +1798,10 @@ impl GpuGs {
             let width = key.fbw * 64;
             let height = need_h;
             let pages = memory::pages(key.psm, key.fbp * 32, key.fbw, width, height);
-            let rt = self.create_rt(width, height, pages);
+            let mut rt = self.create_rt(width, height, pages);
+            rt.cpu_gen = self.max_page_gen(pages);
+            rt.pending_blits.push([0, 0, width, height]);
             self.rts.insert(key, rt);
-            // Initialise from LocalMemory in case pixels were uploaded before first draw/display.
-            self.blit_mem_rect_to_rt(mem, key, 0, 0, width, height);
-            let g = self.max_page_gen(pages);
-            self.rts.get_mut(&key).unwrap().cpu_gen = g;
             return;
         }
         self.ensure_rt_height(mem, key, need_h);
@@ -1266,7 +1812,7 @@ impl GpuGs {
         };
         let cur_gen = self.max_page_gen(pages);
         if cur_gen != cpu_gen {
-            self.blit_mem_rect_to_rt(mem, key, 0, 0, width, height);
+            self.queue_rt_blit(key, 0, 0, width, height);
             if let Some(rt) = self.rts.get_mut(&key) {
                 rt.cpu_gen = cur_gen;
             }
@@ -1279,6 +1825,7 @@ impl GpuGs {
             return;
         }
         self.flush();
+        self.flush_rt_blits(mem, key);
         let old = self.rts.remove(&key).unwrap();
         let new_h = need_h;
         let pages = memory::pages(key.psm, key.fbp * 32, key.fbw, old.width, new_h);
@@ -1299,10 +1846,10 @@ impl GpuGs {
             );
         }
         self.queue.submit([encoder.finish()]);
+        new_rt.pending_blits.push([0, old.height, old.width, new_h - old.height]);
         self.rts.insert(key, new_rt);
-        // Initialise only the newly grown bottom rows from LocalMemory.
-        self.blit_mem_rect_to_rt(mem, key, 0, old.height, old.width, new_h - old.height);
         self.last_rt = None;
+        self.has_valid_feedback_snap = self.rts.values().any(|r| r.feedback_snap.as_ref().is_some_and(|s| s.valid));
     }
 
     fn create_rt(&self, width: u32, height: u32, pages: (u32, u32)) -> RenderTarget {
@@ -1338,7 +1885,19 @@ impl GpuGs {
             });
             msaa.create_view(&wgpu::TextureViewDescriptor::default())
         });
-        RenderTarget { texture, view, msaa_view, tex_bind_group, width, height, pages, gpu_dirty: false, cpu_gen: 0 }
+        RenderTarget {
+            texture,
+            view,
+            msaa_view,
+            tex_bind_group,
+            width,
+            height,
+            pages,
+            gpu_dirty: false,
+            cpu_gen: 0,
+            pending_blits: Vec::new(),
+            feedback_snap: None,
+        }
     }
 
     fn ensure_depth(&mut self, key: DepthKey, width: u32, height: u32) {
@@ -1381,57 +1940,174 @@ impl GpuGs {
         self.depths.insert(key, DepthTarget { texture, view, width: new_w, height: new_h });
     }
 
-    fn snapshot_rt_rect(&self, key: RtKey, x: u32, y: u32, width: u32, height: u32) -> wgpu::BindGroup {
-        let rt = &self.rts[&key];
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let copy = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("gs_rt_feedback"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+    /// Returns a reusable full-RT snapshot `(id, bind_group, phys_w, phys_h)` for
+    /// self-sampling feedback draws. Consecutive draws whose sampled `sample_rect`
+    /// does not overlap any region written since the last snapshot reuse the exact
+    /// same snapshot with zero flush and zero copy.
+    fn acquire_feedback_snapshot(&mut self, key: RtKey, sample_rect: [f32; 4]) -> (u64, wgpu::BindGroup, u32, u32) {
+        let s = self.scale;
+        let (rt_phys_w, rt_phys_h) = {
+            let rt = &self.rts[&key];
+            (rt.width * s, rt.height * s)
+        };
+        let reuse_state = self.rts.get(&key).and_then(|rt| rt.feedback_snap.as_ref()).map(|snap| {
+            if !snap.valid {
+                0u8 // invalidated
+            } else if snap.dirty_rect.is_none_or(|d| !rects_overlap(d, sample_rect)) {
+                2u8 // reusable
+            } else {
+                1u8 // overlapped
+            }
         });
-        let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_feedback_copy") });
-        let mut src = rt.texture.as_image_copy();
-        src.origin = wgpu::Origin3d { x, y, z: 0 };
-        encoder.copy_texture_to_texture(src, copy.as_image_copy(), size);
-        self.queue.submit([encoder.finish()]);
-        let view = copy.create_view(&wgpu::TextureViewDescriptor::default());
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gs_feedback_bg"),
-            layout: &self.tex_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-        })
+        if reuse_state == Some(2) {
+            self.stats.feedback_reuses += 1;
+            let snap = self.rts[&key].feedback_snap.as_ref().unwrap();
+            return (snap.id, snap.bind_group.clone(), rt_phys_w, rt_phys_h);
+        }
+        if reuse_state == Some(1) {
+            self.stats.fb_miss_overlap += 1;
+        } else {
+            self.stats.fb_miss_invalid += 1;
+        }
+
+        // Only flush pending draws if they write to the RT being sampled.
+        if self.pending.iter().any(|d| d.rt == key) {
+            self.flush();
+        }
+        let needs_alloc = self.rts[&key].feedback_snap.is_none();
+        if needs_alloc {
+            let size = wgpu::Extent3d { width: rt_phys_w, height: rt_phys_h, depth_or_array_layers: 1 };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gs_rt_feedback"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gs_feedback_bg"),
+                layout: &self.tex_bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            });
+            self.stats.tex_allocs += 1;
+            self.rts.get_mut(&key).unwrap().feedback_snap = Some(FeedbackSnapshot {
+                id: NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed),
+                texture,
+                bind_group,
+                valid: false,
+                dirty_rect: None,
+            });
+        }
+        let (id, tex, bg) = {
+            let snap = self.rts.get_mut(&key).unwrap().feedback_snap.as_mut().unwrap();
+            snap.valid = true;
+            snap.dirty_rect = None;
+            (snap.id, snap.texture.clone(), snap.bind_group.clone())
+        };
+        self.has_valid_feedback_snap = true;
+        self.pending_copies.push(PendingCopy {
+            src_rt: key,
+            src_x: 0,
+            src_y: 0,
+            dst: tex,
+            width: rt_phys_w,
+            height: rt_phys_h,
+        });
+        (id, bg, rt_phys_w, rt_phys_h)
     }
 
-    fn blit_mem_rect_to_rt(&mut self, mem: &LocalMemory, key: RtKey, x0: u32, y0: u32, w: u32, h: u32) {
+    fn mark_feedback_dirty(&mut self, rt_key: RtKey, draw_rect: [f32; 4]) {
+        if !self.has_valid_feedback_snap {
+            return;
+        }
+        let mut invalidated = false;
+        if let Some(rt) = self.rts.get_mut(&rt_key)
+            && let Some(snap) = &mut rt.feedback_snap
+            && snap.valid
+        {
+            let merged = match snap.dirty_rect {
+                Some(cur) => [
+                    cur[0].min(draw_rect[0]),
+                    cur[1].min(draw_rect[1]),
+                    cur[2].max(draw_rect[2]),
+                    cur[3].max(draw_rect[3]),
+                ],
+                None => draw_rect,
+            };
+            if merged[0] <= 0.0 && merged[1] <= 0.0 && merged[2] >= rt.width as f32 && merged[3] >= rt.height as f32 {
+                snap.valid = false;
+                snap.dirty_rect = None;
+                invalidated = true;
+            } else {
+                snap.dirty_rect = Some(merged);
+            }
+        }
+        if invalidated {
+            self.has_valid_feedback_snap = self.rts.values().any(|r| r.feedback_snap.as_ref().is_some_and(|s| s.valid));
+        }
+    }
+
+    /// Queues a CPU->GPU upload rectangle `[x0, y0, w, h]` onto `key`, coalescing
+    /// exact-adjacent strips (e.g. title screen's 8× `640×32` background uploads)
+    /// without touching any pixels outside the uploaded areas.
+    fn queue_rt_blit(&mut self, key: RtKey, x0: u32, y0: u32, w: u32, h: u32) {
         if w == 0 || h == 0 {
             return;
         }
-        let Some(rt) = self.rts.get(&key) else { return };
+        let mut invalidated = false;
+        {
+            let Some(rt) = self.rts.get_mut(&key) else { return };
+            if let Some(snap) = &mut rt.feedback_snap
+                && snap.valid
+            {
+                snap.valid = false;
+                snap.dirty_rect = None;
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            self.has_valid_feedback_snap = self.rts.values().any(|r| r.feedback_snap.as_ref().is_some_and(|s| s.valid));
+        }
+        let Some(rt) = self.rts.get_mut(&key) else { return };
         let w = w.min(rt.width.saturating_sub(x0));
         let h = h.min(rt.height.saturating_sub(y0));
         if w == 0 || h == 0 {
             return;
         }
-        let sw = Swizzle::new(key.psm, key.fbp * 32, key.fbw);
-        self.decode_buf.clear();
-        self.decode_buf.reserve((w * h * 4) as usize);
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                let raw = sw.read(mem, x, y);
-                let rgba = fb_to_rgba(key.psm, raw);
-                self.decode_buf.extend_from_slice(&rgba.to_le_bytes());
+        let mut cur = [x0, y0, w, h];
+        // Full-RT upload supersedes any prior queued partial rects.
+        if cur[0] == 0 && cur[1] == 0 && cur[2] >= rt.width && cur[3] >= rt.height {
+            self.stats.rt_strips_coalesced += rt.pending_blits.len() as u32;
+            rt.pending_blits.clear();
+            rt.pending_blits.push(cur);
+            return;
+        }
+        while let Some(&last) = rt.pending_blits.last() {
+            if let Some(merged) = try_exact_merge_rect(last, cur) {
+                rt.pending_blits.pop();
+                cur = merged;
+                self.stats.rt_strips_coalesced += 1;
+            } else {
+                break;
             }
         }
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let staging = self.device.create_texture(&wgpu::TextureDescriptor {
+        rt.pending_blits.push(cur);
+    }
+
+    fn acquire_blit_staging(&mut self, w: u32, h: u32) -> (wgpu::Texture, wgpu::BindGroup) {
+        if let Some(list) = self.blit_staging_pool.get_mut(&(w, h))
+            && let Some(item) = list.pop()
+        {
+            self.blit_staging_count -= 1;
+            return item;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gs_upload_blit"),
-            size,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1439,27 +2115,105 @@ impl GpuGs {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            staging.as_image_copy(),
-            &self.decode_buf,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
-            size,
-        );
-        let sview = staging.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gs_upload_blit_bg"),
             layout: &self.blit_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&sview) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_nearest) },
             ],
         });
+        (texture, bg)
+    }
+
+    fn recycle_blit_staging(&mut self, w: u32, h: u32, item: (wgpu::Texture, wgpu::BindGroup)) {
+        if self.blit_staging_count < MAX_BLIT_STAGING_POOL {
+            self.blit_staging_pool.entry((w, h)).or_default().push(item);
+            self.blit_staging_count += 1;
+        }
+    }
+
+    /// Executes all queued CPU->GPU upload blits for `key` in a single render pass
+    /// and single command buffer submission, reusing pooled staging textures.
+    fn flush_rt_blits(&mut self, mem: &LocalMemory, key: RtKey) {
+        let Some(rt) = self.rts.get_mut(&key) else { return };
+        if rt.pending_blits.is_empty() {
+            return;
+        }
+        let blits = std::mem::take(&mut rt.pending_blits);
+        let (rt_w, rt_h) = (rt.width, rt.height);
+
+        // Preserve draw-before-upload order if any queued draw targets or reads this RT.
+        if self.pending.iter().any(|d| d.rt == key || matches!(d.tex, TexSource::Rt(rk) if rk == key)) {
+            self.flush();
+        }
+
+        let full_cover = blits.last().is_some_and(|&[x, y, w, h]| x == 0 && y == 0 && w >= rt_w && h >= rt_h);
+        let active_blits: &[[u32; 4]] = if full_cover { &blits[blits.len() - 1..] } else { &blits };
+
+        let sw = Swizzle::new(key.psm, key.fbp * 32, key.fbw);
+        let s = self.scale;
+        let mut staged: Vec<(u32, u32, wgpu::Texture, wgpu::BindGroup, [f32; 4])> =
+            Vec::with_capacity(active_blits.len());
+        for &[x0, y0, w, h] in active_blits {
+            let w = w.min(rt_w.saturating_sub(x0));
+            let h = h.min(rt_h.saturating_sub(y0));
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let total = (w * h * 4) as usize;
+            self.decode_buf.resize(total, 0);
+            let mut dst_i = 0usize;
+            for y in y0..y0 + h {
+                sw.read_row_range(mem, x0, y, w, |raw| {
+                    let rgba = fb_to_rgba(key.psm, raw).to_le_bytes();
+                    self.decode_buf[dst_i..dst_i + 4].copy_from_slice(&rgba);
+                    dst_i += 4;
+                });
+            }
+            let (tex, bg) = self.acquire_blit_staging(w, h);
+            self.queue.write_texture(
+                tex.as_image_copy(),
+                &self.decode_buf[..total],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let viewport = [(x0 * s) as f32, (y0 * s) as f32, (w * s) as f32, (h * s) as f32];
+            staged.push((w, h, tex, bg, viewport));
+        }
+        if staged.is_empty() {
+            return;
+        }
+
+        let load_op = if full_cover { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_upload_blit_enc") });
-        let s = self.scale;
-        let viewport = [(x0 * s) as f32, (y0 * s) as f32, (w * s) as f32, (h * s) as f32];
-        self.blit_view_with(&mut encoder, &bg, &self.rts[&key], viewport);
+        {
+            let rt = &self.rts[&key];
+            let pipeline = match (&rt.msaa_view, &self.blit_pipeline_msaa) {
+                (Some(_), Some(msaa)) => msaa,
+                _ => &self.blit_pipeline,
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gs_blit_pass"),
+                color_attachments: &[Some(rt.color_attachment_with(load_op))],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            for (_, _, _, bg, [x, y, w, h]) in &staged {
+                pass.set_viewport(*x, *y, *w, *h, 0.0, 1.0);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         self.queue.submit([encoder.finish()]);
+        self.stats.rt_blits += 1;
+
+        for (w, h, tex, bg, _) in staged {
+            self.recycle_blit_staging(w, h, (tex, bg));
+        }
     }
 
     /// Draws `src` into `viewport` of `dst`, without filtering.
@@ -1506,6 +2260,7 @@ impl GpuGs {
 
     fn readback_rt_to_mem(&mut self, mem: &LocalMemory, key: RtKey) {
         let Some(rt) = self.rts.get(&key) else { return };
+        self.stats.readbacks += 1;
         let (w, h) = (rt.width, rt.height);
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded_row = w * 4;
@@ -1608,48 +2363,19 @@ impl GpuGs {
         }
     }
 
-    fn ensure_texture(&mut self, mem: &LocalMemory, clut: &Clut, key: TexCacheKey, csa: u32, pages: (u32, u32)) {
-        let cur_gen = self.max_page_gen(pages);
-        if let Some(entry) = self.tex_cache.get_mut(&key) {
-            entry.last_used = self.frame_clock;
-            if entry.built_gen == cur_gen {
-                return;
-            }
-            // Stale entry: decode and upload in place without reallocating the GPU texture.
-            decode_texture(mem, clut, &key, csa, &mut self.decode_buf);
-            let size = wgpu::Extent3d { width: key.decode_w, height: key.decode_h, depth_or_array_layers: 1 };
-            self.queue.write_texture(
-                entry.texture.as_image_copy(),
-                &self.decode_buf,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
-                size,
-            );
-            entry.built_gen = cur_gen;
-            if entry.texture.mip_level_count() > 1 {
-                let texture = entry.texture.clone();
-                self.generate_mips(&texture);
-            }
-            return;
+    fn acquire_texture(&mut self, width: u32, height: u32, mip_level_count: u32) -> PooledTexture {
+        let pool_key = (width, height, mip_level_count);
+        if let Some(list) = self.tex_pool.get_mut(&pool_key)
+            && let Some(res) = list.pop()
+        {
+            self.tex_pool_count -= 1;
+            self.stats.tex_pool_hits += 1;
+            return res;
         }
-
-        // Evict oldest unused textures if cache grows large (only after flushing pending draws).
-        if self.tex_cache.len() >= MAX_TEX_CACHE {
-            self.flush();
-            self.last_tex = None;
-            let cutoff = self.frame_clock.saturating_sub(120);
-            self.tex_cache.retain(|_, e| e.last_used >= cutoff);
-            if self.tex_cache.len() >= MAX_TEX_CACHE {
-                self.tex_cache.clear();
-            }
-        }
-
-        decode_texture(mem, clut, &key, csa, &mut self.decode_buf);
-        let size = wgpu::Extent3d { width: key.decode_w, height: key.decode_h, depth_or_array_layers: 1 };
-        let (mip_level_count, usage) = if self.anisotropy > 1 {
-            (size.max_mips(wgpu::TextureDimension::D2), wgpu::TextureUsages::RENDER_ATTACHMENT)
-        } else {
-            (1, wgpu::TextureUsages::empty())
-        };
+        self.stats.tex_allocs += 1;
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let extra =
+            if mip_level_count > 1 { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gs_cached_tex"),
             size,
@@ -1657,73 +2383,257 @@ impl GpuGs {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | usage,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            texture.as_image_copy(),
-            &self.decode_buf,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
-            size,
-        );
-        if mip_level_count > 1 {
-            self.generate_mips(&texture);
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gs_cached_tex_bg"),
             layout: &self.tex_bgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
         });
-        self.tex_cache
-            .insert(key, CachedTexture { texture, bind_group, pages, built_gen: cur_gen, last_used: self.frame_clock });
+        let (mip_views, mip_bgs) = if mip_level_count > 1 {
+            let views: Vec<wgpu::TextureView> = (0..mip_level_count)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let bgs: Vec<wgpu::BindGroup> = (1..mip_level_count as usize)
+                .map(|level| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("gs_mip_bg"),
+                        layout: &self.blit_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&views[level - 1]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.blit_linear),
+                            },
+                        ],
+                    })
+                })
+                .collect();
+            (views, bgs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        PooledTexture { id: NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed), texture, bind_group, mip_views, mip_bgs }
     }
 
-    /// Fills mip levels 1.. of `texture` by repeatedly halving level 0 with a
-    /// linear blit.
-    fn generate_mips(&self, texture: &wgpu::Texture) {
-        let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs_mip_gen") });
-        let level_view = |level: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            })
-        };
-        let mut src = level_view(0);
-        for level in 1..texture.mip_level_count() {
-            let dst = level_view(level);
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gs_mip_bg"),
-                layout: &self.blit_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_linear) },
-                ],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("gs_mip_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &dst,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                pass.set_pipeline(&self.blit_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            src = dst;
+    fn recycle_texture(&mut self, res: PooledTexture) {
+        if self.tex_pool_count >= MAX_TEX_POOL {
+            return;
         }
-        self.queue.submit([encoder.finish()]);
+        let sz = res.texture.size();
+        let pool_key = (sz.width, sz.height, res.texture.mip_level_count());
+        self.tex_pool.entry(pool_key).or_default().push(res);
+        self.tex_pool_count += 1;
+    }
+
+    fn queue_mip_gen(pending_mips: &mut Vec<PendingMip>, res: &PooledTexture) {
+        if res.mip_bgs.is_empty() {
+            return;
+        }
+        pending_mips.push(PendingMip {
+            _texture: res.texture.clone(),
+            mip_views: res.mip_views.clone(),
+            mip_bgs: res.mip_bgs.clone(),
+        });
+    }
+
+    fn decode_into_buf(&mut self, mem: &LocalMemory, clut: &Clut, key: &TexCacheKey, csa: u32) {
+        let t0 = gs_stats_enabled().then(Instant::now);
+        decode_texture(mem, clut, key, csa, &mut self.decode_buf);
+        self.stats.tex_decodes += 1;
+        if let Some(t0) = t0 {
+            self.stats.dec_ns += t0.elapsed().as_nanos() as u64;
+        }
+    }
+
+    fn ensure_texture(
+        &mut self,
+        mem: &LocalMemory,
+        clut: &Clut,
+        key: TexCacheKey,
+        csa: u32,
+        pages: (u32, u32),
+        need_mips: bool,
+    ) -> (u64, wgpu::BindGroup) {
+        let size = wgpu::Extent3d { width: key.decode_w, height: key.decode_h, depth_or_array_layers: 1 };
+        let full_mips = size.max_mips(wgpu::TextureDimension::D2);
+
+        if let Some(entry) = self.tex_cache.get_mut(&key) {
+            let valid = if entry.validated_clock == self.gen_clock {
+                true
+            } else {
+                let mut cur_gen = 0u64;
+                for_each_page(pages, |p| cur_gen = cur_gen.max(self.page_gen[p]));
+                if entry.built_gen == cur_gen {
+                    entry.validated_clock = self.gen_clock;
+                    true
+                } else {
+                    false
+                }
+            };
+            if valid {
+                if !need_mips || entry.mips_valid || full_mips <= 1 {
+                    entry.last_used = self.frame_clock;
+                    entry.in_flight_flush = self.flush_serial;
+                    return (entry.res.id, entry.res.bind_group.clone());
+                }
+                if entry.res.texture.mip_level_count() > 1 {
+                    Self::queue_mip_gen(&mut self.pending_mips, &entry.res);
+                    entry.mips_valid = true;
+                    entry.last_used = self.frame_clock;
+                    entry.in_flight_flush = self.flush_serial;
+                    return (entry.res.id, entry.res.bind_group.clone());
+                }
+            }
+        }
+
+        let cur_gen = self.max_page_gen(pages);
+        if let Some(mut entry) = self.tex_cache.remove(&key) {
+            entry.last_used = self.frame_clock;
+            if entry.built_gen == cur_gen {
+                // Upgrade from 1-mip to mipmapped texture lazily when first drawn with AF.
+                let old_in_flight = entry.in_flight_flush == self.flush_serial;
+                let new_res = self.acquire_texture(key.decode_w, key.decode_h, full_mips);
+                self.decode_into_buf(mem, clut, &key, csa);
+                self.queue.write_texture(
+                    new_res.texture.as_image_copy(),
+                    &self.decode_buf,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(key.decode_w * 4),
+                        rows_per_image: None,
+                    },
+                    size,
+                );
+                Self::queue_mip_gen(&mut self.pending_mips, &new_res);
+                let old_res = std::mem::replace(&mut entry.res, new_res);
+                if old_in_flight {
+                    self.retired_textures.push(old_res);
+                } else {
+                    self.recycle_texture(old_res);
+                }
+                entry.mips_valid = true;
+                entry.validated_clock = self.gen_clock;
+                entry.in_flight_flush = self.flush_serial;
+                let out = (entry.res.id, entry.res.bind_group.clone());
+                self.tex_cache.insert(key, entry);
+                return out;
+            }
+
+            // Stale entry: if an earlier un-flushed draw in the current batch still binds
+            // `entry.res`, swap in a pooled texture instead of flushing the entire render pass!
+            let want_mips = if need_mips || (self.anisotropy > 1 && entry.res.texture.mip_level_count() > 1) {
+                full_mips
+            } else {
+                1
+            };
+            let need_swap =
+                entry.in_flight_flush == self.flush_serial || entry.res.texture.mip_level_count() != want_mips;
+            if need_swap {
+                let was_in_flight = entry.in_flight_flush == self.flush_serial;
+                let new_res = self.acquire_texture(key.decode_w, key.decode_h, want_mips);
+                let old_res = std::mem::replace(&mut entry.res, new_res);
+                if was_in_flight {
+                    self.retired_textures.push(old_res);
+                } else {
+                    self.recycle_texture(old_res);
+                }
+            }
+
+            self.decode_into_buf(mem, clut, &key, csa);
+            self.queue.write_texture(
+                entry.res.texture.as_image_copy(),
+                &self.decode_buf,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
+                size,
+            );
+            entry.built_gen = cur_gen;
+            entry.validated_clock = self.gen_clock;
+            entry.in_flight_flush = self.flush_serial;
+            if need_mips && entry.res.texture.mip_level_count() > 1 {
+                Self::queue_mip_gen(&mut self.pending_mips, &entry.res);
+                entry.mips_valid = true;
+            } else {
+                entry.mips_valid = false;
+            }
+            let out = (entry.res.id, entry.res.bind_group.clone());
+            self.tex_cache.insert(key, entry);
+            return out;
+        }
+
+        // Evict stale non-in-flight entries without flushing when cache grows large.
+        if self.tex_cache.len() >= MAX_TEX_CACHE {
+            let cutoff = self.frame_clock.saturating_sub(120);
+            let serial = self.flush_serial;
+            let stale: Vec<TexCacheKey> = self
+                .tex_cache
+                .iter()
+                .filter(|(_, e)| e.in_flight_flush != serial && e.last_used < cutoff)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in stale {
+                if let Some(e) = self.tex_cache.remove(&k) {
+                    self.recycle_texture(e.res);
+                }
+            }
+            if self.tex_cache.len() >= MAX_TEX_CACHE {
+                let evict: Vec<TexCacheKey> =
+                    self.tex_cache.iter().filter(|(_, e)| e.in_flight_flush != serial).map(|(&k, _)| k).collect();
+                for k in evict {
+                    if let Some(e) = self.tex_cache.remove(&k) {
+                        self.recycle_texture(e.res);
+                    }
+                }
+            }
+            if self.tex_cache.len() >= MAX_TEX_CACHE {
+                self.flush();
+                let all: Vec<CachedTexture> = self.tex_cache.drain().map(|(_, e)| e).collect();
+                for e in all {
+                    self.recycle_texture(e.res);
+                }
+            }
+            self.last_tex = None;
+        }
+
+        let mip_level_count = if need_mips { full_mips } else { 1 };
+        let res = self.acquire_texture(key.decode_w, key.decode_h, mip_level_count);
+        self.decode_into_buf(mem, clut, &key, csa);
+        self.queue.write_texture(
+            res.texture.as_image_copy(),
+            &self.decode_buf,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
+            size,
+        );
+        let mips_valid = if need_mips && mip_level_count > 1 {
+            Self::queue_mip_gen(&mut self.pending_mips, &res);
+            true
+        } else {
+            false
+        };
+        let out = (res.id, res.bind_group.clone());
+        self.tex_cache.insert(
+            key,
+            CachedTexture {
+                res,
+                built_gen: cur_gen,
+                validated_clock: self.gen_clock,
+                last_used: self.frame_clock,
+                in_flight_flush: self.flush_serial,
+                mips_valid,
+            },
+        );
+        out
     }
 
     fn ensure_pipeline(&mut self, key: PipelineKey) {
@@ -1779,7 +2689,7 @@ impl GpuGs {
         self.pipelines.insert(key, pipeline);
     }
 
-    fn max_page_gen(&self, pages: (u32, u32)) -> u64 {
+    pub fn max_page_gen(&self, pages: (u32, u32)) -> u64 {
         let mut best = 0u64;
         for_each_page(pages, |p| best = best.max(self.page_gen[p]));
         best
@@ -1865,10 +2775,133 @@ fn make_uniform_bg(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer
 fn tex_source_eq(a: &TexSource, b: &TexSource) -> bool {
     match (a, b) {
         (TexSource::Dummy, TexSource::Dummy) => true,
-        (TexSource::Cached(x), TexSource::Cached(y)) => x == y,
+        (TexSource::Bound(x, _), TexSource::Bound(y, _)) => x == y,
         (TexSource::Rt(x), TexSource::Rt(y)) => x == y,
         _ => false,
     }
+}
+
+/// Returns `Some(merged)` if two `[x, y, w, h]` rectangles can be merged without
+/// covering any pixel outside their exact set union (adjacent strips or containment).
+fn try_exact_merge_rect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let [ax, ay, aw, ah] = a;
+    let [bx, by, bw, bh] = b;
+    let (ax1, ay1) = (ax + aw, ay + ah);
+    let (bx1, by1) = (bx + bw, by + bh);
+    // Containment.
+    if ax <= bx && ay <= by && ax1 >= bx1 && ay1 >= by1 {
+        return Some(a);
+    }
+    if bx <= ax && by <= ay && bx1 >= ax1 && by1 >= ay1 {
+        return Some(b);
+    }
+    // Same X span, vertically adjacent or overlapping.
+    if ax == bx && aw == bw && ay <= by1 && by <= ay1 {
+        let y0 = ay.min(by);
+        let y1 = ay1.max(by1);
+        return Some([ax, y0, aw, y1 - y0]);
+    }
+    // Same Y span, horizontally adjacent or overlapping.
+    if ay == by && ah == bh && ax <= bx1 && bx <= ax1 {
+        let x0 = ax.min(bx);
+        let x1 = ax1.max(bx1);
+        return Some([x0, ay, x1 - x0, ah]);
+    }
+    None
+}
+
+/// Whether a 2D `SPRITE` primitive (`kind == 6`) minifies its texture at the
+/// current internal resolution `scale`, making mipmaps/AF relevant.
+#[inline]
+fn sprite_is_minified(v: &[Vertex; 3], uv_mode: bool, tw: f32, th: f32, scale: u32) -> bool {
+    let s = scale as f32;
+    let dx = ((v[1].x - v[0].x).abs() as f32 / 16.0) * s;
+    let dy = ((v[1].y - v[0].y).abs() as f32 / 16.0) * s;
+    let (du, dv) = if uv_mode {
+        ((v[1].u - v[0].u).abs(), (v[1].v - v[0].v).abs())
+    } else {
+        let q = v[1].q.abs();
+        if q == 0.0 {
+            return false;
+        }
+        (((v[1].s - v[0].s) * tw / q).abs(), ((v[1].t - v[0].t) * th / q).abs())
+    };
+    du > dx * 1.01 || dv > dy * 1.01
+}
+
+#[inline]
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Logical screen-space bounding box `[min_x, min_y, max_x, max_y]` of a primitive,
+/// clipped to the active GS scissor `[x0, x1, y0, y1]`.
+fn prim_screen_rect(verts: &[GpuVertex], scissor: [i32; 4]) -> [f32; 4] {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in verts {
+        min_x = min_x.min(v.pos[0]);
+        min_y = min_y.min(v.pos[1]);
+        max_x = max_x.max(v.pos[0]);
+        max_y = max_y.max(v.pos[1]);
+    }
+    let sx0 = scissor[0].max(0) as f32;
+    let sy0 = scissor[2].max(0) as f32;
+    let sx1 = (scissor[1] + 1).max(0) as f32;
+    let sy1 = (scissor[3] + 1).max(0) as f32;
+    [min_x.max(sx0), min_y.max(sy0), max_x.min(sx1), max_y.min(sy1)]
+}
+
+/// Logical RT pixel bounds `[min_x, min_y, max_x, max_y]` sampled by `verts`
+/// when reading from the current RT at page offset `(x_off, y_off)`.
+#[allow(clippy::too_many_arguments)]
+fn feedback_sample_rect(
+    verts: &[GpuVertex],
+    x_off: f32,
+    y_off: f32,
+    tw: f32,
+    th: f32,
+    decode_w: f32,
+    decode_h: f32,
+    wrap_u: [i32; 4],
+    wrap_v: [i32; 4],
+    bilinear: bool,
+) -> [f32; 4] {
+    let mut u_min = f32::INFINITY;
+    let mut u_max = f32::NEG_INFINITY;
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    for v in verts {
+        if v.tex[2] == 0.0 || !v.tex[2].is_finite() {
+            return [x_off, y_off, x_off + decode_w, y_off + decode_h];
+        }
+        let u = v.tex[0] / v.tex[2];
+        let vt = v.tex[1] / v.tex[2];
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(vt);
+        v_max = v_max.max(vt);
+    }
+    let pad = if bilinear { 1.0 } else { 0.0 };
+    let axis = |min_c: f32, max_c: f32, off: f32, size: f32, dec: f32, wrap: [i32; 4]| -> (f32, f32) {
+        match wrap[0] {
+            1 => (off + (min_c - pad).clamp(0.0, size), off + (max_c + pad).clamp(0.0, size)),
+            2 => {
+                let lo = wrap[2] as f32;
+                let hi = (wrap[3] + 1) as f32;
+                (off + (min_c - pad).clamp(lo, hi), off + (max_c + pad).clamp(lo, hi))
+            }
+            0 if min_c >= 0.0 && max_c <= size => {
+                (off + (min_c - pad).clamp(0.0, size), off + (max_c + pad).clamp(0.0, size))
+            }
+            _ => (off, off + dec),
+        }
+    };
+    let (x0, x1) = axis(u_min, u_max, x_off, tw, decode_w, wrap_u);
+    let (y0, y1) = axis(v_min, v_max, y_off, th, decode_h, wrap_v);
+    [x0, y0, x1, y1]
 }
 
 fn for_each_page((first, count): (u32, u32), mut f: impl FnMut(usize)) {
@@ -1898,21 +2931,22 @@ fn decode_texture(mem: &LocalMemory, clut: &Clut, key: &TexCacheKey, csa: u32, o
     let is_indexed = key.psm & 7 >= 3;
     let bits = psm::bits(key.psm);
     let total = (key.decode_w * key.decode_h * 4) as usize;
-    out.clear();
-    out.reserve(total);
+    out.resize(total, 0);
+    let dst = out.as_chunks_mut::<4>().0;
+    let mut i = 0usize;
     if is_indexed {
         if key.cpsm == psm::CT32 {
             for y in 0..key.decode_h {
                 sw.read_row(mem, y, key.decode_w, |v| {
-                    let rgba = clut.colour32((csa + v) as usize);
-                    out.extend_from_slice(&rgba.to_le_bytes());
+                    dst[i] = clut.colour32((csa + v) as usize).to_le_bytes();
+                    i += 1;
                 });
             }
         } else {
             for y in 0..key.decode_h {
                 sw.read_row(mem, y, key.decode_w, |v| {
-                    let rgba = texa.rgb16(u32::from(clut.half16((csa + v) as usize)));
-                    out.extend_from_slice(&rgba.to_le_bytes());
+                    dst[i] = texa.rgb16(u32::from(clut.half16((csa + v) as usize))).to_le_bytes();
+                    i += 1;
                 });
             }
         }
@@ -1921,21 +2955,24 @@ fn decode_texture(mem: &LocalMemory, clut: &Clut, key: &TexCacheKey, csa: u32, o
             24 => {
                 for y in 0..key.decode_h {
                     sw.read_row(mem, y, key.decode_w, |v| {
-                        out.extend_from_slice(&texa.rgb24(v).to_le_bytes());
+                        dst[i] = texa.rgb24(v).to_le_bytes();
+                        i += 1;
                     });
                 }
             }
             16 => {
                 for y in 0..key.decode_h {
                     sw.read_row(mem, y, key.decode_w, |v| {
-                        out.extend_from_slice(&texa.rgb16(v).to_le_bytes());
+                        dst[i] = texa.rgb16(v).to_le_bytes();
+                        i += 1;
                     });
                 }
             }
             _ => {
                 for y in 0..key.decode_h {
                     sw.read_row(mem, y, key.decode_w, |v| {
-                        out.extend_from_slice(&v.to_le_bytes());
+                        dst[i] = v.to_le_bytes();
+                        i += 1;
                     });
                 }
             }
@@ -2477,15 +3514,20 @@ mod tests {
     use crate::gs::Gs;
 
     fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        static SHARED: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                }))
+                .ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            })
+            .clone()
     }
 
     fn setup_64x64(gs: &mut Gs) {
@@ -2925,7 +3967,7 @@ mod tests {
     }
 
     fn cached_mip_levels(gs: &Gs) -> Vec<u32> {
-        gs.gpu.as_ref().unwrap().tex_cache.values().map(|t| t.texture.mip_level_count()).collect()
+        gs.gpu.as_ref().unwrap().tex_cache.values().map(|t| t.res.texture.mip_level_count()).collect()
     }
 
     fn region(frame: &[u32], (x0, y0): (u64, u64), size: u64) -> Vec<u32> {
@@ -2987,5 +4029,456 @@ mod tests {
             }
         }
         assert!(frames[3] == frames[0], "turning AF back off restores the exact picture");
+    }
+
+    /// Uploads a solid `16x16` PSMCT32 color block at VRAM block 128.
+    fn upload_solid_16x16(gs: &mut Gs, rgba: u32) {
+        gs.write(reg::BITBLTBUF, (128u64 << 32) | (1u64 << 48));
+        gs.write(reg::TRXPOS, 0);
+        gs.write(reg::TRXREG, 16 | (16u64 << 32));
+        gs.write(reg::TRXDIR, 0);
+        let pair = u64::from(rgba) | (u64::from(rgba) << 32);
+        for _ in 0..128 {
+            gs.write(reg::HWREG, pair);
+        }
+    }
+
+    #[test]
+    fn scratchpad_texture_overwrite_batches_without_midframe_flush() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_msaa(4);
+
+        for gs in [&mut sw, &mut hw] {
+            setup_64x64(gs);
+        }
+        let serial_before = hw.gpu.as_ref().unwrap().flush_serial;
+
+        let draw_half = |gs: &mut Gs, x0: u64, x1: u64| {
+            gs.write(reg::TEX0_1, 128 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35));
+            gs.write(reg::TEX1_1, 0);
+            gs.write(reg::CLAMP_1, 0);
+            gs.write(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+            gs.write(reg::UV, 0);
+            gs.write(reg::XYZ2, x0 << 4);
+            gs.write(reg::UV, (16 << 4) | ((16 << 4) << 16));
+            gs.write(reg::XYZ2, (x1 << 4) | ((64 << 4) << 16));
+        };
+
+        for gs in [&mut sw, &mut hw] {
+            upload_solid_16x16(gs, 0x8000_00FF); // red
+            draw_half(gs, 0, 32);
+            // Overwrite the exact same VRAM scratchpad address before any flush.
+            upload_solid_16x16(gs, 0x8000_FF00); // green
+            draw_half(gs, 32, 64);
+        }
+
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().flush_serial,
+            serial_before,
+            "overwriting a scratchpad texture mid-frame must not trigger a GPU flush"
+        );
+        assert_eq!(hw.gpu.as_ref().unwrap().retired_textures.len(), 1, "previous in-flight texture is retired");
+
+        let sw_frame = sw.display().unwrap();
+        let hw_frame = hw.display().unwrap();
+        assert_eq!(hw_frame.pixels[10 * 64 + 10] & 0xFF_FFFF, 0x00_00FF, "left half keeps red");
+        assert_eq!(hw_frame.pixels[10 * 64 + 50] & 0xFF_FFFF, 0x00_FF00, "right half gets green");
+        assert_eq!(hw_frame.pixels, sw_frame.pixels);
+        assert_eq!(hw.gpu.as_ref().unwrap().tex_pool_count, 1, "retired texture moves into pool after flush");
+    }
+
+    #[test]
+    fn adjacent_rt_upload_strips_coalesce_and_disjoint_uploads_preserve_drawn_pixels() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_msaa(4);
+
+        for gs in [&mut sw, &mut hw] {
+            setup_64x64(gs);
+            // Stream 8 adjacent 64x8 strips straight into the RT, like the title screen.
+            for strip in 0..8u64 {
+                let c = 0x8000_0000 | ((strip as u32 * 30) << 16) | ((strip as u32 * 20) << 8) | 0x40;
+                let pair = u64::from(c) | (u64::from(c) << 32);
+                gs.write(reg::BITBLTBUF, 1u64 << 48);
+                gs.write(reg::TRXPOS, (strip * 8) << 48);
+                gs.write(reg::TRXREG, 64 | (8u64 << 32));
+                gs.write(reg::TRXDIR, 0);
+                for _ in 0..256 {
+                    gs.write(reg::HWREG, pair);
+                }
+            }
+        }
+        let rt_key = RtKey { fbp: 0, fbw: 1, psm: 0 };
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().rts[&rt_key].pending_blits,
+            vec![[0, 0, 64, 64]],
+            "8 consecutive 64x8 strips must coalesce into one 64x64 full-RT blit"
+        );
+        assert_eq!(hw.display().unwrap().pixels, sw.display().unwrap().pixels);
+
+        // Two disjoint partial uploads over GPU-drawn red must NOT clobber pixels in between.
+        for gs in [&mut sw, &mut hw] {
+            draw_left_half_red(gs);
+            for (x0, y0) in [(2u64, 2u64), (20, 20)] {
+                gs.write(reg::BITBLTBUF, 1u64 << 48);
+                gs.write(reg::TRXPOS, (x0 << 32) | (y0 << 48));
+                gs.write(reg::TRXREG, 4 | (2u64 << 32));
+                gs.write(reg::TRXDIR, 0);
+                for _ in 0..4 {
+                    gs.write(reg::HWREG, 0x80AA_BBCC_80AA_BBCC);
+                }
+            }
+        }
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().rts[&rt_key].pending_blits.len(),
+            2,
+            "disjoint partial uploads must stay separate so untouched pixels between them survive"
+        );
+        let hw_px = hw.display().unwrap().pixels;
+        let sw_px = sw.display().unwrap().pixels;
+        assert_eq!(hw_px[10 * 64 + 10] & 0xFF_FFFF, RED, "GPU-drawn pixel between disjoint uploads survives");
+        assert_eq!(hw_px, sw_px);
+    }
+
+    #[test]
+    fn non_minified_2d_sprites_skip_mips_and_upgrade_lazily_when_minified() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_anisotropy(16);
+        setup_64x64(&mut hw);
+        upload_checkerboard(&mut hw);
+
+        // 1:1 2D bilinear sprite (like menu/HUD art): must not allocate or generate mipmaps.
+        draw_checker(&mut hw, ONE_TO_ONE, 16, 16, 0, true);
+        let levels_before = cached_mip_levels(&hw);
+        assert_eq!(levels_before, vec![1], "non-minified 2D sprite should skip mipmap allocation");
+        assert!(hw.gpu.as_ref().unwrap().pending_mips.is_empty(), "non-minified 2D sprite queues no mip passes");
+
+        // Now draw the exact same texture minified 4x: must lazily upgrade to full mip chain.
+        draw_checker(&mut hw, REPEAT_MIN, 4, 32, 0, true);
+        let levels_after = cached_mip_levels(&hw);
+        assert_eq!(levels_after, vec![5], "minified draw upgrades cached texture to full mip chain");
+        assert_eq!(hw.gpu.as_ref().unwrap().pending_mips.len(), 1, "upgraded texture queues batched mip pass");
+        let frame = hw.display().unwrap().pixels;
+        assert_grey(&frame, REPEAT_MIN, 4, "lazily mipmapped minified sprite");
+    }
+
+    #[test]
+    fn mixed_depth_and_always_no_write_draws_stay_in_one_render_pass() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_msaa(4);
+
+        for gs in [&mut sw, &mut hw] {
+            setup_64x64(gs);
+            // 1. Depth-tested triangle (ZTE=1, ZTST=GEQUAL, zwrite enabled).
+            gs.write(reg::TEST_1, (1 << 16) | (2 << 17));
+            gs.write(reg::ZBUF_1, 2 | (1u64 << 24));
+            gs.write(reg::PRIM, 3);
+            gs.write(reg::RGBAQ, 0x8000_00FF | (u64::from(1.0f32.to_bits()) << 32));
+            for (x, y) in [(4u64, 4u64), (36, 4), (20, 36)] {
+                gs.write(reg::XYZ2, (x << 4) | ((y << 4) << 16) | (200u64 << 32));
+            }
+            // 2. 2D overlay sprite with ZTST=ALWAYS and zwrite disabled.
+            gs.write(reg::TEST_1, (1 << 16) | (1 << 17));
+            gs.write(reg::ZBUF_1, 2 | (1u64 << 24) | (1u64 << 32));
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::RGBAQ, 0x8000_FF00 | (u64::from(1.0f32.to_bits()) << 32));
+            gs.write(reg::XYZ2, (40 << 4) | ((40 << 4) << 16));
+            gs.write(reg::XYZ2, (56 << 4) | ((56 << 4) << 16));
+            // 3. Another depth-tested triangle behind the first (z=100 < z=200 must be rejected).
+            gs.write(reg::TEST_1, (1 << 16) | (2 << 17));
+            gs.write(reg::ZBUF_1, 2 | (1u64 << 24));
+            gs.write(reg::PRIM, 3);
+            gs.write(reg::RGBAQ, 0x80FF_0000 | (u64::from(1.0f32.to_bits()) << 32));
+            for (x, y) in [(4u64, 4u64), (36, 4), (20, 36)] {
+                gs.write(reg::XYZ2, (x << 4) | ((y << 4) << 16) | (100u64 << 32));
+            }
+        }
+
+        let gpu = hw.gpu.as_ref().unwrap();
+        let depth_keys: Vec<_> = gpu.pending.iter().map(|d| d.depth).collect();
+        assert!(depth_keys.len() >= 3);
+        let first_depth = depth_keys[0];
+        assert!(first_depth.is_some());
+        assert!(
+            depth_keys.iter().all(|&dk| dk == first_depth),
+            "ALWAYS/no-write overlay must keep the active depth target to avoid MSAA pass splits: {depth_keys:?}"
+        );
+
+        let hw_px = hw.display().unwrap().pixels;
+        let sw_px = sw.display().unwrap().pixels;
+        assert_eq!(hw_px[12 * 64 + 20] & 0xFF_FFFF, 0x00_00FF, "front triangle wins depth test");
+        assert_eq!(hw_px[48 * 64 + 48] & 0xFF_FFFF, 0x00_FF00, "2D overlay renders cleanly");
+        assert_eq!(hw_px[48 * 64 + 48], sw_px[48 * 64 + 48]);
+    }
+
+    #[test]
+    fn disjoint_feedback_strips_reuse_single_snapshot_and_overlapping_pass_refreshes() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 2);
+        hw.set_gpu_msaa(4);
+
+        let draw_base = |gs: &mut Gs| {
+            setup_64x64(gs);
+            // Left half red (0x40), right half blue (0x40).
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::RGBAQ, 0x8000_0040 | (u64::from(1.0f32.to_bits()) << 32));
+            gs.write(reg::XYZ2, 0);
+            gs.write(reg::XYZ2, (32 << 4) | ((64 << 4) << 16));
+            gs.write(reg::RGBAQ, 0x8040_0000 | (u64::from(1.0f32.to_bits()) << 32));
+            gs.write(reg::XYZ2, 32 << 4);
+            gs.write(reg::XYZ2, (64 << 4) | ((64 << 4) << 16));
+        };
+        // Additive self-sampling feedback strip: doubles the colour in [x0..x0+16].
+        let draw_feedback_strip = |gs: &mut Gs, x0: u64, w: u64| {
+            gs.write(reg::TEX0_1, (1 << 14) | (6 << 26) | (6 << 30) | (1 << 34) | (1 << 35)); // fbp=0, 64x64 CT32 DECAL
+            gs.write(reg::TEX1_1, 0); // point
+            gs.write(reg::CLAMP_1, 1 | (1 << 2)); // CLAMP
+            gs.write(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80u64 << 32)); // Cs * 1 + Cd
+            gs.write(reg::PRIM, 6 | (1 << 4) | (1 << 6) | (1 << 8));
+            gs.write(reg::UV, x0 << 4);
+            gs.write(reg::XYZ2, x0 << 4);
+            gs.write(reg::UV, ((x0 + w) << 4) | ((64 << 4) << 16));
+            gs.write(reg::XYZ2, ((x0 + w) << 4) | ((64 << 4) << 16));
+        };
+
+        for gs in [&mut sw, &mut hw] {
+            draw_base(gs);
+        }
+        let serial_before = hw.gpu.as_ref().unwrap().flush_serial;
+
+        // 4 disjoint vertical strips across the 64px RT.
+        for strip in 0..4u64 {
+            for gs in [&mut sw, &mut hw] {
+                draw_feedback_strip(gs, strip * 16, 16);
+            }
+        }
+        let gpu = hw.gpu.as_ref().unwrap();
+        assert_eq!(
+            gpu.flush_serial,
+            serial_before + 1,
+            "4 disjoint feedback strips should flush only once (before strip 0), not 4 times"
+        );
+        assert_eq!(gpu.pending_copies.len(), 1, "only one snapshot copy needed for all 4 disjoint strips");
+        assert_eq!(gpu.stats.feedback_reuses, 3, "strips 1..3 reuse strip 0's snapshot");
+
+        // A 5th overlapping feedback pass over [0..32] MUST flush and refresh the snapshot!
+        for gs in [&mut sw, &mut hw] {
+            draw_feedback_strip(gs, 0, 32);
+        }
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().flush_serial,
+            serial_before + 2,
+            "overlapping feedback pass must flush and refresh the snapshot"
+        );
+
+        // An interleaved disjoint non-feedback draw in [0..16] must NOT invalidate the
+        // snapshot for a subsequent feedback strip in [48..64], while an overlapping
+        // non-feedback draw in [48..64] MUST refresh it.
+        let serial_before_nonfb = hw.gpu.as_ref().unwrap().flush_serial;
+        let reuses_before_nonfb = hw.gpu.as_ref().unwrap().stats.feedback_reuses;
+        for gs in [&mut sw, &mut hw] {
+            // Non-feedback solid green sprite in [0..16], disjoint from [48..64].
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::RGBAQ, 0x8000_3000 | (u64::from(1.0f32.to_bits()) << 32));
+            gs.write(reg::XYZ2, 0);
+            gs.write(reg::XYZ2, (16 << 4) | ((64 << 4) << 16));
+            // Feedback strip in [48..64]: should reuse the existing snapshot without flushing.
+            draw_feedback_strip(gs, 48, 16);
+        }
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().flush_serial,
+            serial_before_nonfb,
+            "disjoint non-feedback draw must preserve feedback snapshot reuse"
+        );
+        assert_eq!(hw.gpu.as_ref().unwrap().stats.feedback_reuses, reuses_before_nonfb + 1);
+
+        // Non-feedback draw in [48..64], followed by a feedback strip in [48..64]: MUST refresh!
+        for gs in [&mut sw, &mut hw] {
+            gs.write(reg::PRIM, 6);
+            gs.write(reg::RGBAQ, 0x8000_2000 | (u64::from(1.0f32.to_bits()) << 32));
+            gs.write(reg::XYZ2, 48 << 4);
+            gs.write(reg::XYZ2, (64 << 4) | ((64 << 4) << 16));
+            draw_feedback_strip(gs, 48, 16);
+        }
+        assert_eq!(
+            hw.gpu.as_ref().unwrap().flush_serial,
+            serial_before_nonfb + 1,
+            "overlapping non-feedback draw must refresh the feedback snapshot"
+        );
+
+        let hw_px = hw.display().unwrap().pixels;
+        let sw_px = sw.display().unwrap().pixels;
+        assert_eq!(hw_px[10 * 64 + 10] & 0xFF_FFFF, sw_px[10 * 64 + 10] & 0xFF_FFFF);
+        assert_eq!(hw_px[10 * 64 + 50] & 0xFF_FFFF, sw_px[10 * 64 + 50] & 0xFF_FFFF);
+        assert_eq!(hw_px, sw_px);
+    }
+
+    #[test]
+    fn packed_triangle_strip_fast_path_matches_software_gs() {
+        use crate::gif::{Gif, Path};
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+
+        let st_q = |s: f32, t: f32, q: f32| -> u128 {
+            u128::from(s.to_bits()) | (u128::from(t.to_bits()) << 32) | (u128::from(q.to_bits()) << 64)
+        };
+        let rgba_q = |r: u32, g: u32, b: u32, a: u32| -> u128 {
+            u128::from(r) | (u128::from(g) << 32) | (u128::from(b) << 64) | (u128::from(a) << 96)
+        };
+        let xyzf_q = |x: u32, y: u32, z: u32, fog: u32, no_kick: bool| -> u128 {
+            let w3 = (fog << 4) | if no_kick { 1 << 15 } else { 0 };
+            u128::from(x << 4) | (u128::from(y << 4) << 32) | (u128::from(z << 4) << 64) | (u128::from(w3) << 96)
+        };
+
+        // Two gouraud triangles forming a quad, then a no_kick restart, then a 3rd triangle.
+        let nloop = 7u64;
+        let giftag = u128::from(nloop | (1 << 15) | (3 << 60)) | (u128::from(0x412u64) << 64);
+        let packet = vec![
+            giftag,
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(255, 0, 0, 128),
+            xyzf_q(4, 4, 100, 255, false),
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(0, 255, 0, 128),
+            xyzf_q(28, 4, 100, 255, false),
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(0, 0, 255, 128),
+            xyzf_q(4, 28, 100, 255, false),
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(255, 255, 0, 128),
+            xyzf_q(28, 28, 100, 255, false),
+            // Restart via no_kick on two vertices, then kick a separate triangle at (36..60, 36..60).
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(255, 0, 255, 128),
+            xyzf_q(36, 36, 100, 255, true),
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(0, 255, 255, 128),
+            xyzf_q(60, 36, 100, 255, true),
+            st_q(0.0, 0.0, 1.0),
+            rgba_q(255, 255, 255, 128),
+            xyzf_q(48, 60, 100, 255, false),
+        ];
+
+        for gs in [&mut sw, &mut hw] {
+            setup_64x64(gs);
+            gs.write(reg::PRIM, 4 | (1 << 3)); // triangle strip, gouraud
+            let mut gif = Gif::default();
+            gif.write(Path::One, gs, &packet);
+        }
+
+        let sw_px = sw.display().unwrap().pixels;
+        let hw_px = hw.display().unwrap().pixels;
+        // Interior pixels of the first quad and restarted triangle must match within 1 LSB.
+        for &(x, y) in &[(10, 10), (22, 22), (48, 48), (48, 10)] {
+            let sp = sw_px[y * 64 + x];
+            let hp = hw_px[y * 64 + x];
+            for shift in [0, 8, 16] {
+                let sc = ((sp >> shift) & 0xFF) as i32;
+                let hc = ((hp >> shift) & 0xFF) as i32;
+                assert!((sc - hc).abs() <= 2, "pixel ({x},{y}) channel {shift}: sw={sc} hw={hc}");
+            }
+        }
+    }
+
+    #[test]
+    fn redundant_gs_state_and_clut_loads_preserve_fast_draw_until_vram_changes() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut sw = Gs::default();
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+
+        // Upload an 8x8 PSMT4 indexed texture (all index 1) at block 256 and a CT32 CLUT at block 320.
+        let upload_clut = |gs: &mut Gs, color_idx1: u32| {
+            let mut clut_bytes = vec![0u8; 8 * 2 * 4];
+            clut_bytes[4..8].copy_from_slice(&color_idx1.to_le_bytes());
+            gs.write(reg::BITBLTBUF, (320u64 << 32) | (1u64 << 48)); // CT32 at block 320
+            gs.write(reg::TRXPOS, 0);
+            gs.write(reg::TRXREG, 8 | (2u64 << 32));
+            gs.write(reg::TRXDIR, 0);
+            gs.image(&clut_bytes);
+        };
+        let tex0_cld1: u64 = 256
+            | (1u64 << 14)
+            | (u64::from(psm::T4) << 20)
+            | (3u64 << 26)
+            | (3u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35) // DECAL
+            | (320u64 << 37)
+            | (1u64 << 61); // CLD = 1 (unconditional reload)
+
+        for gs in [&mut sw, &mut hw] {
+            setup_64x64(gs);
+            let tex_bytes = vec![0x11u8; 8 * 8 / 2]; // every 4-bit texel = index 1
+            gs.write(reg::BITBLTBUF, (256u64 << 32) | (1u64 << 48) | (u64::from(psm::T4) << 56));
+            gs.write(reg::TRXPOS, 0);
+            gs.write(reg::TRXREG, 8 | (8u64 << 32));
+            gs.write(reg::TRXDIR, 0);
+            gs.image(&tex_bytes);
+            upload_clut(gs, 0x8000_00FF); // red
+            gs.write(reg::TEX0_1, tex0_cld1);
+            gs.write(reg::TEX1_1, 0);
+            gs.write(reg::CLAMP_1, 1 | (1 << 2));
+            gs.write(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+            gs.write(reg::UV, 0);
+            gs.write(reg::XYZ2, 0);
+            gs.write(reg::UV, (8 << 4) | ((8 << 4) << 16));
+            gs.write(reg::XYZ2, (16 << 4) | ((16 << 4) << 16));
+        }
+        assert!(hw.gpu.as_ref().unwrap().fast_draw.is_some(), "first draw populates fast_draw");
+
+        // Rewriting the exact same TEX0_1 (even with CLD=1) and CLAMP_1 must NOT invalidate fast_draw.
+        for gs in [&mut sw, &mut hw] {
+            gs.write(reg::TEX0_1, tex0_cld1);
+            gs.write(reg::CLAMP_1, 1 | (1 << 2));
+        }
+        assert!(
+            hw.gpu.as_ref().unwrap().fast_draw.is_some(),
+            "redundant CLD=1 TEX0_1 and CLAMP_1 on unchanged VRAM must preserve fast_draw"
+        );
+
+        // Updating the CLUT in VRAM and issuing TEX0_1 (CLD=1) MUST reload the new green palette!
+        for gs in [&mut sw, &mut hw] {
+            upload_clut(gs, 0x8000_FF00); // green
+            gs.write(reg::TEX0_1, tex0_cld1);
+            gs.write(reg::UV, 0);
+            gs.write(reg::XYZ2, 32 << 4);
+            gs.write(reg::UV, (8 << 4) | ((8 << 4) << 16));
+            gs.write(reg::XYZ2, (48 << 4) | ((16 << 4) << 16));
+        }
+
+        let hw_px = hw.display().unwrap().pixels;
+        let sw_px = sw.display().unwrap().pixels;
+        assert_eq!(hw_px[8 * 64 + 8] & 0xFF_FFFF, 0x00_00FF, "first quad stays red");
+        assert_eq!(hw_px[8 * 64 + 40] & 0xFF_FFFF, 0x00_FF00, "second quad picks up reloaded green CLUT");
+        assert_eq!(hw_px, sw_px);
     }
 }

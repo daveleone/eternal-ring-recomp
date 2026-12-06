@@ -13,6 +13,7 @@ pub use display::{
     set_half_offset, view_screen_matrix,
 };
 pub use gpu::DisplayTexture;
+pub(crate) use gpu::gs_stats_enabled as stats_enabled;
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
@@ -110,6 +111,8 @@ pub struct Gs {
     logged: BTreeSet<String>,
     primitives: BTreeSet<(u64, u64, u64)>,
     last_prim_key: Option<(u64, u64, u64)>,
+    /// Cached GPU CLUT load key `(tex0_clut_fields, texclut, page_gen)` to skip redundant CLD=1 reloads.
+    last_clut_load: Option<(u64, u64, u64)>,
     gpu: Option<gpu::GpuGs>,
     gpu_upload_pending: bool,
 }
@@ -140,6 +143,7 @@ impl Default for Gs {
             logged: BTreeSet::new(),
             primitives: BTreeSet::new(),
             last_prim_key: None,
+            last_clut_load: None,
             gpu: None,
             gpu_upload_pending: false,
         }
@@ -150,6 +154,7 @@ impl Gs {
     /// Enables the `wgpu` hardware renderer on this GS instance.
     pub fn attach_gpu(&mut self, device: wgpu::Device, queue: wgpu::Queue, scale: u32) {
         self.flush();
+        self.last_clut_load = None;
         self.gpu = Some(gpu::GpuGs::new(device, queue, scale));
     }
 
@@ -238,45 +243,55 @@ impl Gs {
             self.log_once(format!("write to GS register 0x{r:02X}, which does not exist"));
             return;
         };
+        let prev = *slot;
         *slot = value;
-        if !matches!(
-            r,
-            reg::PRIM
-                | reg::RGBAQ
-                | reg::ST
-                | reg::UV
-                | reg::XYZF2
-                | reg::XYZ2
-                | reg::XYZF3
-                | reg::XYZ3
-                | reg::FOG
-                | reg::HWREG
-                | reg::SIGNAL
-                | reg::FINISH
-        ) {
-            self.draw_cache = None;
-            self.draw_pushed = false;
-            if let Some(gpu) = &mut self.gpu {
-                gpu.invalidate_state();
-            }
-        }
         match r {
             reg::PRIM => self.queued = 0,
             reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => self.vertex(r, value),
-            reg::TEX0_1 | reg::TEX0_2 => self.load_clut(value),
+            reg::RGBAQ | reg::ST | reg::UV | reg::FOG => {}
+            reg::TEX0_1 | reg::TEX0_2 => {
+                let clut_changed = self.load_clut(value);
+                // Ignore CLD bits (61..64) when checking whether TEX0's rendering fields changed.
+                const RENDER_MASK: u64 = (1u64 << 61) - 1;
+                if (prev & RENDER_MASK) != (value & RENDER_MASK) || clut_changed {
+                    self.invalidate_draw_state();
+                }
+            }
             reg::TEX2_1 | reg::TEX2_2 => {
                 // TEX2 sets TEX0's format and CLUT fields.
                 const FIELDS: u64 = 0x3F << 20 | !0 << 37;
-                let tex0 = &mut self.regs[usize::from(r - reg::TEX2_1 + reg::TEX0_1)];
-                *tex0 = *tex0 & !FIELDS | value & FIELDS;
-                let tex0 = *tex0;
-                self.load_clut(tex0);
+                let idx = usize::from(r - reg::TEX2_1 + reg::TEX0_1);
+                let prev_tex0 = self.regs[idx];
+                let tex0 = prev_tex0 & !FIELDS | value & FIELDS;
+                self.regs[idx] = tex0;
+                let clut_changed = self.load_clut(tex0);
+                const RENDER_MASK: u64 = (1u64 << 61) - 1;
+                if (prev_tex0 & RENDER_MASK) != (tex0 & RENDER_MASK) || clut_changed {
+                    self.invalidate_draw_state();
+                }
             }
-            reg::TRXDIR => self.start_transfer(),
+            reg::BITBLTBUF | reg::TRXPOS | reg::TRXREG => {}
+            reg::TRXDIR => {
+                self.invalidate_draw_state();
+                self.start_transfer();
+            }
             reg::HWREG => self.image(&value.to_le_bytes()),
             reg::SIGNAL => self.events |= event::SIGNAL,
             reg::FINISH => self.events |= event::FINISH,
-            _ => {}
+            _ => {
+                if prev != value {
+                    self.invalidate_draw_state();
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn invalidate_draw_state(&mut self) {
+        self.draw_cache = None;
+        self.draw_pushed = false;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.invalidate_state();
         }
     }
 
@@ -288,6 +303,65 @@ impl Gs {
         let r = if no_kick { reg::XYZF3 } else { reg::XYZF2 };
         self.regs[usize::from(r)] = xyzf;
         self.vertex(r, xyzf);
+    }
+
+    /// Batch fast path for packed `ST` + `RGBAQ` + `XYZF2/XYZF3` triangle strips on
+    /// the hardware GPU renderer. Converts each strip vertex once instead of three
+    /// times per triangle, returning the number of triplets consumed (`0` if the
+    /// general single-vertex path should handle the next vertex).
+    pub fn write_st_rgbaq_xyzf_strip(&mut self, chunks: &[[u128; 3]]) -> usize {
+        if chunks.is_empty() || self.gpu_upload_pending {
+            return 0;
+        }
+        let prim = self.regs[usize::from(reg::PRIM)];
+        if prim & 7 != 4 {
+            return 0;
+        }
+        let attributes =
+            if self.regs[usize::from(reg::PRMODECONT)] & 1 != 0 { prim } else { self.regs[usize::from(reg::PRMODE)] };
+        let context = (attributes >> 9) as u8 & 1;
+        let textured = attributes & (1 << 4) != 0;
+        let blended = attributes & (1 << 6) != 0;
+        let prim_key = (
+            4 | attributes & 0x1F8,
+            if textured { self.regs[usize::from(reg::TEX0_1 + context)] >> 20 } else { 0 },
+            if blended { self.regs[usize::from(reg::ALPHA_1 + context)] } else { 0 },
+        );
+        if self.last_prim_key != Some(prim_key) {
+            return 0;
+        }
+        let uv = self.regs[usize::from(reg::UV)];
+        let uv_u = (uv & 0x3FFF) as f32 / 16.0;
+        let uv_v = ((uv >> 16) & 0x3FFF) as f32 / 16.0;
+        let Some(gpu) = &mut self.gpu else {
+            return 0;
+        };
+        let taken = gpu.push_packed_strip(attributes, chunks, &mut self.queue, &mut self.queued, uv_u, uv_v);
+        if taken > 0 {
+            let last = chunks[taken - 1];
+            let q_st = last[0];
+            let q_rgba = last[1];
+            let q_xyzf = last[2];
+            let q_bits = (q_st >> 64) as u32;
+            self.q = q_bits;
+            let rgba = ((q_rgba as u32) & 0xFF)
+                | (((q_rgba >> 32) as u32) & 0xFF) << 8
+                | (((q_rgba >> 64) as u32) & 0xFF) << 16
+                | (((q_rgba >> 96) as u32) & 0xFF) << 24;
+            let w0 = q_xyzf as u32;
+            let w1 = (q_xyzf >> 32) as u32;
+            let w2 = (q_xyzf >> 64) as u32;
+            let w3 = (q_xyzf >> 96) as u32;
+            let no_kick = w3 & (1 << 15) != 0;
+            let xyzf = u64::from(w0 & 0xFFFF)
+                | u64::from(w1 & 0xFFFF) << 16
+                | u64::from((w2 >> 4) & 0xFF_FFFF) << 32
+                | u64::from((w3 >> 4) & 0xFF) << 56;
+            self.regs[usize::from(reg::ST)] = q_st as u64;
+            self.regs[usize::from(reg::RGBAQ)] = u64::from(rgba) | u64::from(q_bits) << 32;
+            self.regs[usize::from(if no_kick { reg::XYZF3 } else { reg::XYZF2 })] = xyzf;
+        }
+        taken
     }
 
     pub fn image(&mut self, data: &[u8]) {
@@ -479,20 +553,35 @@ impl Gs {
 
     /// Primitives already queued keep the entries they were queued with. The
     /// new entries may come from pages being drawn into: those are drawn first.
-    fn load_clut(&mut self, tex0: u64) {
+    /// Returns `true` if CLUT entries were actually reloaded.
+    fn load_clut(&mut self, tex0: u64) -> bool {
         if !self.clut.loads(tex0) {
-            return;
+            return false;
         }
         self.flush_gpu_upload();
         let texclut = self.reg(reg::TEXCLUT);
         let pages = Clut::pages(tex0, texclut);
         if let Some(gpu) = &mut self.gpu {
+            if gpu.sync_to_mem(&self.mem, pages) {
+                self.last_clut_load = None;
+            }
+            // Bits affecting the CLUT load: PSM (20..26), CBP (37..51), CPSM (51..55), CSM (55), CSA (56..61).
+            const CLUT_LOAD_MASK: u64 = (0x3F << 20) | (0x3FFF << 37) | (0xF << 51) | (1 << 55) | (0x1F << 56);
+            let csm2_reg = if tex0 & (1 << 55) != 0 { texclut } else { 0 };
+            let cache_key = (tex0 & CLUT_LOAD_MASK, csm2_reg, gpu.max_page_gen(pages));
+            if self.last_clut_load == Some(cache_key) {
+                Arc::make_mut(&mut self.clut).update_cbp(tex0);
+                return false;
+            }
             gpu.invalidate_state();
-            gpu.sync_to_mem(&self.mem, pages);
+            Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
+            self.last_clut_load = Some(cache_key);
+            true
         } else {
             self.before_reading(pages);
+            Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
+            true
         }
-        Arc::make_mut(&mut self.clut).load(&self.mem, tex0, texclut);
     }
 
     /// Draws first whatever draws into `pages`, and writes the uploads held

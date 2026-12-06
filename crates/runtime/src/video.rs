@@ -139,6 +139,10 @@ impl Video {
         self.vsync_flag = Some((flag, csr));
     }
 
+    pub fn waiting_for_vsync(&self) -> bool {
+        self.vsync_flag.is_some()
+    }
+
     pub fn csr(&self) -> u64 {
         let field = if self.starts % 2 == 1 { CSR_FIELD } else { 0 };
         CSR_FIXED | field | self.csr_events

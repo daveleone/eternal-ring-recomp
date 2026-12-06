@@ -6,11 +6,11 @@
 //! the view and ignores all of it outside its own control (menus, events).
 
 use crate::mem::Memory;
-use crate::sif::pad::PRESSURE_ORDER;
+use crate::sif::pad::{PRESSURE_ORDER, button};
 use crate::{Ctx, Runtime};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod character {
@@ -34,11 +34,25 @@ mod camera {
 
 /// Non-zero while a message or an event holds the player.
 const EVENT: u32 = 0x001F_FAA4;
+/// Non-zero while the in-game pause / inventory menu is open (`0x001F_F890 + 620`).
+const MENU_OPEN: u32 = 0x001F_FAFC;
+/// Non-zero while a subscreen (Magic Lab, Save/Load) is active (`0x001F_F890 + 621`).
+const SUBSCREEN: u32 = 0x001F_FAFD;
+/// Equipped Magic Ring slot index (`0..=4`, `0x001F_F890 + 609`).
+const RING_INDEX: u32 = 0x001F_FAF1;
+/// Five equipped Magic Ring slot IDs (`0x001F_F890 + 610..615`).
+const RING_SLOTS: u32 = 0x001F_FAF2;
+/// Pointer to the Magic Ring table (`gp - 21140`), 256 bytes per ring entry.
+const RING_TABLE_PTR: u32 = 0x0035_B8DC;
 /// The buttons held this frame (`gp - 21320`), as the update reads them.
 const HELD: u32 = 0x0035_B828;
+/// Newly pressed buttons this frame (`gp - 21316`).
+const PRESSED: u32 = 0x0035_B82C;
 /// The game's copy of the pad's pressure bytes, in [`PRESSURE_ORDER`].
 const PRESSURES: u32 = 0x001F_6598;
 const PRESSURE_MODE: u32 = 2;
+/// Vblanks without an active gameplay update before `in_gameplay` clears.
+const GAMEPLAY_STALE_VBLANKS: u8 = 3;
 
 const PITCH_LIMIT: f32 = 1.0;
 /// Pitch grows looking up (L2 in the default key config).
@@ -68,6 +82,8 @@ pub struct Steering {
     turn: AtomicU64,
     /// (forward, right), each within -1..=1.
     walk: AtomicU64,
+    /// Queued Magic Ring cycle steps (`+1` next, `-1` previous, from mouse wheel).
+    ring_cycle: AtomicI32,
 }
 
 impl Steering {
@@ -88,14 +104,26 @@ impl Steering {
         self.walk.store(pack(forward, right), Ordering::Relaxed);
     }
 
+    /// Requests switching to the next (`+1`) or previous (`-1`) equipped Magic Ring.
+    pub fn cycle_ring(&self, delta: i32) {
+        if delta != 0 {
+            self.ring_cycle.fetch_add(delta.signum(), Ordering::Relaxed);
+        }
+    }
+
     pub fn stop(&self) {
         for v in [&self.look, &self.turn, &self.walk] {
             v.store(0, Ordering::Relaxed);
         }
+        self.ring_cycle.store(0, Ordering::Relaxed);
     }
 
     fn take_look(&self) -> (f32, f32) {
         unpack(self.look.swap(0, Ordering::Relaxed))
+    }
+
+    fn take_ring_cycle(&self) -> i32 {
+        self.ring_cycle.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -111,11 +139,29 @@ fn unpack(v: u64) -> (f32, f32) {
 pub struct Player {
     sources: Vec<Arc<Steering>>,
     last_update: Option<Instant>,
+    /// True while the player is actively exploring/fighting in 3D (not in menus/dialogs/title).
+    in_gameplay: Arc<AtomicBool>,
+    gameplay_ttl: u8,
 }
 
 impl Player {
     pub fn connect(&mut self, source: Arc<Steering>) {
         self.sources.push(source);
+    }
+
+    /// Shared flag telling the window layer whether 3D gameplay is currently active.
+    pub fn set_in_gameplay(&mut self, flag: Arc<AtomicBool>) {
+        self.in_gameplay = flag;
+    }
+
+    /// Called at every vblank; clears `in_gameplay` once `player_update` stops running.
+    pub fn vblank(&mut self) {
+        if self.gameplay_ttl > 0 {
+            self.gameplay_ttl -= 1;
+        }
+        if self.gameplay_ttl == 0 {
+            self.in_gameplay.store(false, Ordering::Relaxed);
+        }
     }
 
     /// All sources together, for an update `since` the previous one.
@@ -126,9 +172,11 @@ impl Player {
         for s in &self.sources {
             let (yaw, pitch) = s.take_look();
             let (turn_yaw, turn_pitch) = unpack(s.turn.load(Ordering::Relaxed));
+            let ring_cycle = s.take_ring_cycle();
             if fresh.is_some() {
                 steer.yaw += yaw;
                 steer.pitch += pitch;
+                steer.ring_cycle = steer.ring_cycle.saturating_add(ring_cycle);
             }
             steer.yaw += turn_yaw * dt;
             steer.pitch += turn_pitch * dt;
@@ -149,27 +197,47 @@ pub fn update(_: &mut Ctx, rt: &mut Runtime) {
     let now = Instant::now();
     let since = rt.player.last_update.replace(now).map(|last| now - last);
     let steer = rt.player.take(since);
-    if !rt.pause_menu.as_ref().is_some_and(|p| p.is_menu_open()) {
+    let pc_menu_open = rt.pause_menu.as_ref().is_some_and(|p| p.is_menu_open());
+    let active_3d = !pc_menu_open
+        && rt.mem.read8(EVENT) == 0
+        && rt.mem.read8(MENU_OPEN) == 0
+        && rt.mem.read8(SUBSCREEN) == 0
+        && rt.mem.read16(character::SCRIPTED) == 0;
+    if active_3d {
+        rt.player.gameplay_ttl = GAMEPLAY_STALE_VBLANKS;
+        rt.player.in_gameplay.store(true, Ordering::Relaxed);
+    } else {
+        rt.player.gameplay_ttl = 0;
+        rt.player.in_gameplay.store(false, Ordering::Relaxed);
+    }
+    if !pc_menu_open {
         steer.apply(&mut rt.mem);
     }
 }
 
-/// What one update gets: look in radians, walking within -1..=1.
+/// What one update gets: look in radians, walking within -1..=1, ring scroll delta.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Steer {
     yaw: f32,
     pitch: f32,
     forward: f32,
     right: f32,
+    ring_cycle: i32,
 }
 
 impl Steer {
     fn apply(self, mem: &mut Memory) {
         // As the update itself: BUSY reaches 0 before it reads the pad.
-        let in_control =
-            mem.read8(EVENT) == 0 && mem.read16(character::SCRIPTED) == 0 && mem.read32(character::BUSY) <= 1;
+        let in_control = mem.read8(EVENT) == 0
+            && mem.read8(MENU_OPEN) == 0
+            && mem.read8(SUBSCREEN) == 0
+            && mem.read16(character::SCRIPTED) == 0
+            && mem.read32(character::BUSY) <= 1;
         if !in_control {
             return;
+        }
+        if self.ring_cycle != 0 {
+            apply_ring_cycle(mem, self.ring_cycle.signum());
         }
         if self.yaw != 0.0 || self.pitch != 0.0 {
             let pitch = f32::from_bits(mem.read32(camera::PITCH)) + LOOK_UP * self.pitch;
@@ -190,6 +258,30 @@ impl Steer {
             }
         }
     }
+}
+
+/// Cycles to the next (`dir > 0`) or previous (`dir < 0`) occupied Magic Ring
+/// slot by feeding `button::CIRCLE` into `f_00119FE0`'s native ring-switch path
+/// so its SFX and HUD animation play identically.
+fn apply_ring_cycle(mem: &mut Memory, dir: i32) {
+    if dir < 0 {
+        let table = mem.read32(RING_TABLE_PTR);
+        if table != 0 {
+            let cur = usize::from(mem.read8(RING_INDEX)) % 5;
+            for step in 1..5 {
+                let candidate = (cur + 5 - step) % 5;
+                let slot_id = u32::from(mem.read8(RING_SLOTS + candidate as u32));
+                if mem.read8(table.wrapping_add(slot_id << 8)) != 0xFF {
+                    // Position `RING_INDEX` one slot before `candidate` so the
+                    // game's `+1` loop lands directly on `candidate`.
+                    mem.write8(RING_INDEX, ((candidate + 4) % 5) as u8);
+                    break;
+                }
+            }
+        }
+    }
+    mem.write32(HELD, mem.read32(HELD) | u32::from(button::CIRCLE));
+    mem.write32(PRESSED, mem.read32(PRESSED) | u32::from(button::CIRCLE));
 }
 
 /// Into -π..=π, as the update keeps it.
@@ -284,8 +376,9 @@ mod tests {
 
     #[test]
     fn nothing_changes_out_of_the_players_control() {
-        let steer = Steer { yaw: 0.1, pitch: 0.1, forward: 1.0, right: 1.0 };
-        for (at, value) in [(EVENT, 1), (character::SCRIPTED, 1), (character::BUSY, 2)] {
+        let steer = Steer { yaw: 0.1, pitch: 0.1, forward: 1.0, right: 1.0, ring_cycle: 1 };
+        for (at, value) in [(EVENT, 1), (MENU_OPEN, 1), (SUBSCREEN, 1), (character::SCRIPTED, 1), (character::BUSY, 2)]
+        {
             let mut mem = mem();
             mem.write8(at, value);
             steer.apply(&mut mem);
@@ -296,6 +389,35 @@ mod tests {
         mem.write32(character::BUSY, 1);
         steer.apply(&mut mem);
         assert_ne!(mem.read32(HELD), 0);
+    }
+
+    #[test]
+    fn ring_cycle_scrolls_forward_and_backward_over_occupied_slots() {
+        let mut mem = mem();
+        let table = 0x0100_0000u32;
+        mem.write32(RING_TABLE_PTR, table);
+        // Slots: 0 = Fire (id 1), 1 = empty (id 0 -> 0xFF), 2 = Water (id 2), 3 = empty, 4 = Wind (id 3).
+        mem.write8(table, 0xFF);
+        mem.write8(table + (1 << 8), 10);
+        mem.write8(table + (2 << 8), 20);
+        mem.write8(table + (3 << 8), 30);
+        mem.write_bytes(RING_SLOTS, &[1, 0, 2, 0, 3]);
+        mem.write8(RING_INDEX, 2);
+
+        // Scroll backward from slot 2 -> skips empty slot 1 -> positions at 4 so +1 lands on slot 0.
+        Steer { ring_cycle: -1, ..Steer::default() }.apply(&mut mem);
+        assert_eq!(mem.read8(RING_INDEX), 4);
+        assert_ne!(mem.read32(HELD) & u32::from(CIRCLE), 0);
+        assert_ne!(mem.read32(PRESSED) & u32::from(CIRCLE), 0);
+
+        // Scroll forward just triggers CIRCLE without shifting RING_INDEX.
+        mem.write8(RING_INDEX, 0);
+        mem.write32(HELD, 0);
+        mem.write32(PRESSED, 0);
+        Steer { ring_cycle: 1, ..Steer::default() }.apply(&mut mem);
+        assert_eq!(mem.read8(RING_INDEX), 0);
+        assert_ne!(mem.read32(HELD) & u32::from(CIRCLE), 0);
+        assert_ne!(mem.read32(PRESSED) & u32::from(CIRCLE), 0);
     }
 
     #[test]

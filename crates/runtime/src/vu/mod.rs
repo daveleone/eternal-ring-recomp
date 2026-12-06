@@ -38,10 +38,30 @@ const E_BIT: u32 = 1 << 30;
 pub const LIMIT: u32 = 1 << 24;
 const ONE: u32 = 0x3F80_0000;
 
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+pub struct VuData(pub [[u32; 4]; DATA_SIZE]);
+
+impl std::ops::Deref for VuData {
+    type Target = [[u32; 4]; DATA_SIZE];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for VuData {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[repr(align(16))]
 pub struct Vu1 {
     code: Box<[u64; CODE_SIZE]>,
     pairs: Box<[Pair; CODE_SIZE]>,
-    pub data: [[u32; 4]; DATA_SIZE],
+    pub data: VuData,
     vf: [[u32; 4]; 32],
     vi: [u16; 16],
     acc: [u32; 4],
@@ -92,7 +112,7 @@ impl Default for Vu1 {
         Vu1 {
             code: Box::new([0; CODE_SIZE]),
             pairs: (0..CODE_SIZE).map(|pc| Pair::decode(0, pc)).collect::<Box<_>>().try_into().unwrap(),
-            data: [[0; 4]; DATA_SIZE],
+            data: VuData([[0; 4]; DATA_SIZE]),
             vf,
             vi: [0; 16],
             acc: [0; 4],
@@ -174,6 +194,8 @@ impl Vu1 {
         let mut branch = None;
         let mut ending = false;
         let mut left = LIMIT;
+        let stats = crate::gs::stats_enabled();
+        let mut interp_insns = 0u64;
         // False for one instruction after compiled code gives up, so that the
         // interpreter gets past what stopped it.
         let mut compiled = true;
@@ -184,6 +206,9 @@ impl Vu1 {
                 match run(self, pc, &mut left, gif, gs) {
                     Exit::End(next) => {
                         self.tpc = next;
+                        if stats {
+                            crate::fibers::add_vu1_counts(1, interp_insns);
+                        }
                         return;
                     }
                     Exit::Interpret(at) => {
@@ -195,17 +220,24 @@ impl Vu1 {
             }
             compiled = true;
             left -= 1;
+            interp_insns += 1;
             let pair = self.pairs[pc];
             let jump = self.exec(pair, gif, gs);
             let next: usize = std::mem::replace(&mut branch, jump).unwrap_or(pc + 1) % CODE_SIZE;
             if ending {
                 self.tpc = next;
+                if stats {
+                    crate::fibers::add_vu1_counts(1, interp_insns);
+                }
                 return;
             }
             ending = pair.end;
             pc = next;
         }
         self.tpc = pc;
+        if stats {
+            crate::fibers::add_vu1_counts(1, interp_insns);
+        }
         self.log_once(u32::MAX, "a program ran for 16M instructions without ending: stopped");
     }
 
@@ -215,6 +247,19 @@ impl Vu1 {
         // Both halves read the registers as they were before the pair; when
         // both write one, the upper's result stays.
         let write = self.upper(pair.upper);
+        let jump = self.lower(pair.lower, gif, gs);
+        if let Some(w) = write {
+            self.commit(w);
+        }
+        jump
+    }
+
+    /// Runs one pair whose `mac` and non-sticky `status` bits are overwritten
+    /// by a later FMAC before any read, accumulating only the sticky `status`
+    /// flags into `sticky`.
+    #[inline(always)]
+    pub fn exec_deferred(&mut self, pair: Pair, sticky: &mut StickyFlags, gif: &mut Gif, gs: &mut Gs) -> Option<usize> {
+        let write = self.upper_deferred(pair.upper, sticky);
         let jump = self.lower(pair.lower, gif, gs);
         if let Some(w) = write {
             self.commit(w);
@@ -303,9 +348,9 @@ impl Vu1 {
     fn xgkick(&mut self, addr: u16, gif: &mut Gif, gs: &mut Gs) {
         let quad =
             |q: [u32; 4]| u128::from(q[0]) | u128::from(q[1]) << 32 | u128::from(q[2]) << 64 | u128::from(q[3]) << 96;
-        let mut at = addr as usize;
-        let mut packet = std::mem::take(&mut self.kick_buf);
-        packet.clear();
+        let start = addr as usize % DATA_SIZE;
+        let mut at = start;
+        let mut total = 0usize;
         loop {
             let tag = quad(self.data[at % DATA_SIZE]) as u64;
             let nloop = (tag & 0x7FFF) as usize;
@@ -318,18 +363,37 @@ impl Vu1 {
                 1 => (nloop * nreg).div_ceil(2),
                 _ => nloop,
             };
-            packet.extend((at..=at + len).map(|a| quad(self.data[a % DATA_SIZE])));
-            at += len + 1;
+            let step = len + 1;
+            at += step;
+            total += step;
             if tag & (1 << 15) != 0 {
                 break;
             }
-            if packet.len() > DATA_SIZE {
+            if total > DATA_SIZE {
                 self.log_once(u32::MAX - 1, "XGKICK: a packet longer than VU1 memory, cut short");
                 break;
             }
         }
+        let t0 = crate::gs::stats_enabled().then(std::time::Instant::now);
+        #[cfg(target_endian = "little")]
+        if start + total <= DATA_SIZE {
+            // SAFETY: `VuData` is `#[repr(align(16))]` holding `[[u32; 4]; DATA_SIZE]`,
+            // which has identical layout and alignment to `[u128; DATA_SIZE]` on little-endian.
+            let slice = unsafe { std::slice::from_raw_parts(self.data.0.as_ptr().add(start).cast::<u128>(), total) };
+            gif.write(Path::One, gs, slice);
+            if let Some(t0) = t0 {
+                crate::fibers::add_xgkick_ns(t0.elapsed().as_nanos() as u64);
+            }
+            return;
+        }
+        let mut packet = std::mem::take(&mut self.kick_buf);
+        packet.clear();
+        packet.extend((start..start + total).map(|a| quad(self.data[a % DATA_SIZE])));
         gif.write(Path::One, gs, &packet);
         self.kick_buf = packet;
+        if let Some(t0) = t0 {
+            crate::fibers::add_xgkick_ns(t0.elapsed().as_nanos() as u64);
+        }
     }
 }
 
@@ -352,9 +416,45 @@ pub struct State {
 /// Writes the fields `dest` selects: x is bit 3, w bit 0.
 #[inline(always)]
 fn set(to: &mut [u32; 4], dest: u32, value: [u32; 4]) {
-    let mask: [u32; 4] = std::array::from_fn(|k| 0u32.wrapping_sub(dest >> (3 - k) & 1));
-    for k in 0..4 {
-        to[k] = to[k] & !mask[k] | value[k] & mask[k];
+    if dest == 0xF {
+        *to = value;
+        return;
+    }
+    if dest == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on x86_64. Using a 16-byte masked blend keeps all
+        // VF/ACC accesses uniform 16-byte XMM operations, avoiding partial-store stalls.
+        unsafe {
+            let m = _mm_set_epi32(
+                if dest & 1 != 0 { -1 } else { 0 },
+                if dest & 2 != 0 { -1 } else { 0 },
+                if dest & 4 != 0 { -1 } else { 0 },
+                if dest & 8 != 0 { -1 } else { 0 },
+            );
+            let old = _mm_loadu_si128(to.as_ptr().cast::<__m128i>());
+            let new = _mm_loadu_si128(value.as_ptr().cast::<__m128i>());
+            let blended = _mm_or_si128(_mm_and_si128(new, m), _mm_andnot_si128(m, old));
+            _mm_storeu_si128(to.as_mut_ptr().cast::<__m128i>(), blended);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if dest & 8 != 0 {
+            to[0] = value[0];
+        }
+        if dest & 4 != 0 {
+            to[1] = value[1];
+        }
+        if dest & 2 != 0 {
+            to[2] = value[2];
+        }
+        if dest & 1 != 0 {
+            to[3] = value[3];
+        }
     }
 }
 
@@ -377,6 +477,10 @@ fn mask(b: bool) -> u32 {
 
 const SIGN: u32 = 0x8000_0000;
 
+/// Reverses the 4 bits of `_mm_movemask_ps` so lane 0 (X) lands in bit 3 and lane 3 (W) in bit 0.
+#[cfg(target_arch = "x86_64")]
+const REV4: [u32; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
 /// A VU float as an `f32`: no denormals, and exponent 255 is a number,
 /// read here as the largest `f32`.
 #[inline(always)]
@@ -386,37 +490,201 @@ fn float(x: u32) -> f32 {
     f32::from_bits(x & (!(zero | huge) | SIGN) | 0x7F7F_FFFF & huge)
 }
 
-/// `f32` results as VU floats, with their MAC flags: zero in bits 3 to 0
-/// for fields x to w, then sign, underflow and overflow 4, 8 and 12 bits up.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn results(r: [f32; 4]) -> ([u32; 4], u32) {
-    let bits = r.map(f32::to_bits);
-    let exp = bits.map(|b| b & 0x7F80_0000);
-    let (zero, over) = (exp.map(|e| mask(e == 0)), exp.map(|e| mask(e == 0x7F80_0000)));
-    let value = std::array::from_fn(|k| bits[k] & (!(zero[k] | over[k]) | SIGN) | 0x7FFF_FFFF & over[k]);
-    let under: [u32; 4] = std::array::from_fn(|k| zero[k] & mask(bits[k] & 0x7F_FFFF != 0));
-    (value, top_bits(zero) | top_bits(bits) << 4 | top_bits(under) << 8 | top_bits(over) << 12)
+pub(super) fn load_vu_f32x4(v: [u32; 4]) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        let bits = _mm_loadu_si128(v.as_ptr().cast::<__m128i>());
+        let exp_mask = _mm_set1_epi32(0x7F80_0000u32 as i32);
+        let sign_mask = _mm_set1_epi32(SIGN as i32);
+        let max_f32 = _mm_set1_epi32(0x7F7F_FFFFu32 as i32);
+        let exp = _mm_and_si128(bits, exp_mask);
+        let zero = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+        let huge = _mm_cmpeq_epi32(exp, exp_mask);
+        let keep = _mm_andnot_si128(_mm_or_si128(zero, huge), bits);
+        let clamped = _mm_or_si128(_mm_or_si128(keep, _mm_and_si128(bits, sign_mask)), _mm_and_si128(huge, max_f32));
+        _mm_castsi128_ps(clamped)
+    }
 }
 
-/// Each field's top bit: x in bit 3, w in bit 0.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn top_bits(m: [u32; 4]) -> u32 {
+pub(super) fn store_vu_results_sse2(r: std::arch::x86_64::__m128) -> ([u32; 4], u32) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        let bits = _mm_castps_si128(r);
+        let exp_mask = _mm_set1_epi32(0x7F80_0000u32 as i32);
+        let sign_mask = _mm_set1_epi32(SIGN as i32);
+        let max_vu = _mm_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let mant_mask = _mm_set1_epi32(0x007F_FFFFu32 as i32);
+        let zero_vec = _mm_setzero_si128();
+
+        let exp = _mm_and_si128(bits, exp_mask);
+        let zero = _mm_cmpeq_epi32(exp, zero_vec);
+        let over = _mm_cmpeq_epi32(exp, exp_mask);
+        let keep = _mm_andnot_si128(_mm_or_si128(zero, over), bits);
+        let val = _mm_or_si128(_mm_or_si128(keep, _mm_and_si128(bits, sign_mask)), _mm_and_si128(over, max_vu));
+        let mant_eq_zero = _mm_cmpeq_epi32(_mm_and_si128(bits, mant_mask), zero_vec);
+        let under = _mm_andnot_si128(mant_eq_zero, zero);
+
+        let mut out = [0u32; 4];
+        _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), val);
+        let z_bits = REV4[_mm_movemask_ps(_mm_castsi128_ps(zero)) as usize];
+        let s_bits = REV4[_mm_movemask_ps(r) as usize];
+        let u_bits = REV4[_mm_movemask_ps(_mm_castsi128_ps(under)) as usize];
+        let o_bits = REV4[_mm_movemask_ps(_mm_castsi128_ps(over)) as usize];
+        (out, z_bits | (s_bits << 4) | (u_bits << 8) | (o_bits << 12))
+    }
+}
+
+/// Deferred sticky FMAC status flags (`ZS | SS | US | OS`) accumulated across
+/// straight-line FMAC instructions whose `mac` and non-sticky `status` bits are
+/// overwritten before being read.
+#[derive(Clone, Copy)]
+pub struct StickyFlags {
+    #[cfg(target_arch = "x86_64")]
+    z: std::arch::x86_64::__m128i,
+    #[cfg(target_arch = "x86_64")]
+    s: std::arch::x86_64::__m128i,
+    #[cfg(target_arch = "x86_64")]
+    u: std::arch::x86_64::__m128i,
+    #[cfg(target_arch = "x86_64")]
+    o: std::arch::x86_64::__m128i,
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(super) bits: u32,
+}
+
+impl Default for StickyFlags {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StickyFlags {
+    #[inline(always)]
+    pub fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe {
+            let z = std::arch::x86_64::_mm_setzero_si128();
+            Self { z, s: z, u: z, o: z }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self { bits: 0 }
+        }
+    }
+
+    #[inline(always)]
+    pub fn flush(&mut self, vu: &mut Vu1) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe {
+            use std::arch::x86_64::*;
+            let z = u32::from(_mm_movemask_ps(_mm_castsi128_ps(self.z)) != 0);
+            let s = u32::from(_mm_movemask_ps(_mm_castsi128_ps(self.s)) != 0);
+            let u = u32::from(_mm_movemask_ps(_mm_castsi128_ps(self.u)) != 0);
+            let o = u32::from(_mm_movemask_ps(_mm_castsi128_ps(self.o)) != 0);
+            vu.status |= (z | (s << 1) | (u << 2) | (o << 3)) << 6;
+            *self = Self::new();
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            vu.status |= self.bits << 6;
+            self.bits = 0;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) fn store_vu_results_sse2_deferred(
+    r: std::arch::x86_64::__m128,
+    dest: u32,
+    sticky: &mut StickyFlags,
+) -> [u32; 4] {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        let bits = _mm_castps_si128(r);
+        let exp_mask = _mm_set1_epi32(0x7F80_0000u32 as i32);
+        let sign_mask = _mm_set1_epi32(SIGN as i32);
+        let max_vu = _mm_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let mant_mask = _mm_set1_epi32(0x007F_FFFFu32 as i32);
+        let zero_vec = _mm_setzero_si128();
+
+        let exp = _mm_and_si128(bits, exp_mask);
+        let zero = _mm_cmpeq_epi32(exp, zero_vec);
+        let over = _mm_cmpeq_epi32(exp, exp_mask);
+        let keep = _mm_andnot_si128(_mm_or_si128(zero, over), bits);
+        let val = _mm_or_si128(_mm_or_si128(keep, _mm_and_si128(bits, sign_mask)), _mm_and_si128(over, max_vu));
+        let mant_eq_zero = _mm_cmpeq_epi32(_mm_and_si128(bits, mant_mask), zero_vec);
+        let under = _mm_andnot_si128(mant_eq_zero, zero);
+
+        if dest == 0xF {
+            sticky.z = _mm_or_si128(sticky.z, zero);
+            sticky.s = _mm_or_si128(sticky.s, bits);
+            sticky.u = _mm_or_si128(sticky.u, under);
+            sticky.o = _mm_or_si128(sticky.o, over);
+        } else if dest != 0 {
+            let dm = _mm_set_epi32(
+                if dest & 1 != 0 { -1 } else { 0 },
+                if dest & 2 != 0 { -1 } else { 0 },
+                if dest & 4 != 0 { -1 } else { 0 },
+                if dest & 8 != 0 { -1 } else { 0 },
+            );
+            sticky.z = _mm_or_si128(sticky.z, _mm_and_si128(zero, dm));
+            sticky.s = _mm_or_si128(sticky.s, _mm_and_si128(bits, dm));
+            sticky.u = _mm_or_si128(sticky.u, _mm_and_si128(under, dm));
+            sticky.o = _mm_or_si128(sticky.o, _mm_and_si128(over, dm));
+        }
+
+        let mut out = [0u32; 4];
+        _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), val);
+        out
+    }
+}
+
+/// `f32` results as VU floats, with their MAC flags: zero in bits 3 to 0
+/// for fields x to w, then sign, underflow and overflow 4, 8 and 12 bits up.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline(always)]
+fn results(r: [f32; 4]) -> ([u32; 4], u32) {
     #[cfg(target_arch = "x86_64")]
     {
-        use std::arch::x86_64::{_mm_castsi128_ps, _mm_movemask_ps, _mm_set_epi32};
-        let [x, y, z, w] = m.map(|f| f as i32);
-        // SAFETY: every x86_64 CPU has SSE and SSE2.
-        unsafe { _mm_movemask_ps(_mm_castsi128_ps(_mm_set_epi32(x, y, z, w))) as u32 }
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe { store_vu_results_sse2(std::arch::x86_64::_mm_loadu_ps(r.as_ptr())) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        (m[0] >> 31) << 3 | (m[1] >> 31) << 2 | (m[2] >> 31) << 1 | m[3] >> 31
+        let bits = r.map(f32::to_bits);
+        let exp = bits.map(|b| b & 0x7F80_0000);
+        let (zero, over) = (exp.map(|e| mask(e == 0)), exp.map(|e| mask(e == 0x7F80_0000)));
+        let value = std::array::from_fn(|k| bits[k] & (!(zero[k] | over[k]) | SIGN) | 0x7FFF_FFFF & over[k]);
+        let under: [u32; 4] = std::array::from_fn(|k| zero[k] & mask(bits[k] & 0x7F_FFFF != 0));
+        (value, top_bits(zero) | top_bits(bits) << 4 | top_bits(under) << 8 | top_bits(over) << 12)
     }
 }
 
+/// Each field's top bit: x in bit 3, w in bit 0.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn top_bits(m: [u32; 4]) -> u32 {
+    (m[0] >> 31) << 3 | (m[1] >> 31) << 2 | (m[2] >> 31) << 1 | m[3] >> 31
+}
+
 /// One result, for the instructions that work on a single field.
+#[inline(always)]
 fn result(r: f32) -> u32 {
-    results([r; 4]).0[0]
+    let bits = r.to_bits();
+    let exp = bits & 0x7F80_0000;
+    let zero = mask(exp == 0);
+    let over = mask(exp == 0x7F80_0000);
+    bits & (!(zero | over) | SIGN) | 0x7FFF_FFFF & over
 }
 
 #[cfg(test)]
@@ -452,6 +720,54 @@ mod tests {
         assert_eq!((result(-1e-40), flags(-1e-40)), (0x8000_0000, 0x888));
         assert_eq!((result(-0.0), flags(-0.0)), (0x8000_0000, 0x88));
         assert_eq!((result(2.0), flags(2.0)), (f(2.0), 0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_vu_float_load_and_store_match_scalar_bit_for_bit() {
+        let scalar_results = |r: [f32; 4]| -> ([u32; 4], u32) {
+            let top = |m: [u32; 4]| (m[0] >> 31) << 3 | (m[1] >> 31) << 2 | (m[2] >> 31) << 1 | m[3] >> 31;
+            let bits = r.map(f32::to_bits);
+            let exp = bits.map(|b| b & 0x7F80_0000);
+            let (zero, over) = (exp.map(|e| mask(e == 0)), exp.map(|e| mask(e == 0x7F80_0000)));
+            let value = std::array::from_fn(|k| bits[k] & (!(zero[k] | over[k]) | SIGN) | 0x7FFF_FFFF & over[k]);
+            let under: [u32; 4] = std::array::from_fn(|k| zero[k] & mask(bits[k] & 0x7F_FFFF != 0));
+            (value, top(zero) | top(bits) << 4 | top(under) << 8 | top(over) << 12)
+        };
+        let raw_cases: &[u32] = &[
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x8000_0001,
+            0x007F_FFFF,
+            0x807F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x7F7F_FFFF,
+            0xFF7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FFF_FFFF,
+            0xFFFF_FFFF,
+        ];
+        for i in 0..raw_cases.len() {
+            let v = [
+                raw_cases[i],
+                raw_cases[(i + 3) % raw_cases.len()],
+                raw_cases[(i + 7) % raw_cases.len()],
+                raw_cases[(i + 11) % raw_cases.len()],
+            ];
+            let simd = load_vu_f32x4(v);
+            let mut got_load = [0.0f32; 4];
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe { std::arch::x86_64::_mm_storeu_ps(got_load.as_mut_ptr(), simd) };
+            let want_load = v.map(float);
+            assert_eq!(got_load.map(f32::to_bits), want_load.map(f32::to_bits), "load mismatch for {v:08X?}");
+
+            let f32_v = v.map(f32::from_bits);
+            assert_eq!(results(f32_v), scalar_results(f32_v), "store mismatch for {v:08X?}");
+        }
     }
 
     #[test]

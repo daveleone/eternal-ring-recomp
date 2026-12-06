@@ -327,7 +327,14 @@ impl Swizzle {
     /// Reads `width` pixels along scanline `y` starting at `x = 0`, passing
     /// each raw stored pixel value to `f`, with the row swizzle hoisted.
     #[inline(always)]
-    pub fn read_row(&self, mem: &LocalMemory, y: u32, width: u32, mut f: impl FnMut(u32)) {
+    pub fn read_row(&self, mem: &LocalMemory, y: u32, width: u32, f: impl FnMut(u32)) {
+        self.read_row_range(mem, 0, y, width, f);
+    }
+
+    /// Reads `width` pixels along scanline `y` starting at `x = x0`, passing
+    /// each raw stored pixel value to `f`, with the row swizzle hoisted.
+    #[inline(always)]
+    pub fn read_row_range(&self, mem: &LocalMemory, x0: u32, y: u32, width: u32, mut f: impl FnMut(u32)) {
         let y = y as usize & (COORDS - 1);
         let set = if self.swaps { ((y >> 2) ^ (y >> 1)) & 1 } else { 0 };
         let row_base = self.base.wrapping_add(self.tables.rows[y]);
@@ -340,7 +347,8 @@ impl Swizzle {
         let mask = self.mask;
         let xor = self.xor;
         let words = &mem.words;
-        for x in 0..width as usize {
+        let start = x0 as usize;
+        for x in start..start + width as usize {
             let u = (row_base.wrapping_add(cols[x & (COORDS - 1)]) ^ xor) & u_mask;
             let sh = (u & sub_mask) * shift_mul + fixed_shift;
             f((words[(u >> bits) as usize].load(Relaxed) >> sh) & mask);

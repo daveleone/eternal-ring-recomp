@@ -381,3 +381,30 @@
   and higher FOV so edge geometry does not pop out
 - [x] FPS counter moves to the top-right corner, drawn as a small PC Options
   box in the game's own font, scaling with the window like the menu
+- [x] Modern PC controls overhaul and dynamic Keyboard/Mouse vs. Controller
+  button prompts (`crates/runtime/src/prompts.rs`, `player.rs`, `controls.rs`,
+  `config.rs`, `menu.rs`): remaps defaults to match Eternal Ring's actual
+  actions (`LMB` sword attack / Triangle, `RMB` cast magic / Square, `Mouse
+  Wheel` & `Q` cycle Magic Rings / Circle, `E` interact/walk / Cross, `F` quick
+  item / Select, `Tab` inventory / Start, moving GS memory view to `F8`), lets
+  `WASD` navigate in-game menus when not in 3D gameplay, adds mouse button
+  remapping, and automatically swaps both PC Options prompts and Eternal Ring's
+  in-game button sprite sheet (`Sprite::Buttons`, index 41 in EE RAM) between
+  procedural KB/M keycap/mouse icons and the original PlayStation sprites based
+  on the last-used input device (with an `Auto / KB & Mouse / Controller`
+  setting in PC Options)
+- [x] Steady 60 FPS GPU GS, VU1, VIF1/GIF, and vsync-pacing performance
+  optimizations (`crates/runtime/src/gs/gpu.rs`, `gs/mod.rs`, `gs/texture.rs`,
+  `gs/memory.rs`, `gif.rs`, `dmac.rs`, `vif.rs`, `vu/`, `fibers.rs`,
+  `registers.rs`, `intc.rs`, `crates/recomp/src/vu1.rs`, `Cargo.toml`):
+  eliminates mid-frame flushes via pooled texture retirement, coalesced
+  deferred RT upload blits, lazy 3D-only batched mipmap generation under AF,
+  depth-attachment retention across `ZTST=ALWAYS`/no-write draws, reusable
+  dirty-rect-tracked RT feedback snapshots, and single-submit present copies;
+  skips redundant GS state writes and caches `CLD=1` CLUT reloads; adds a
+  packed `ST+RGBAQ+XYZF2` triangle-strip batch path, zero-copy VIF1/XGKICK
+  transfers, SSE2-vectorized VU1 FMAC/`FTOI`/`ITOF`/`CLIP`/masked `set`,
+  self-looping compiled VU1 blocks with bit-exact deferred sticky flags,
+  thin LTO, high-resolution Windows waitable-timer vsync sleeping (including
+  `sceGsSyncV`'s direct `INTC_STAT` poll loop), and `ER_GS_STATS=1` frame
+  profiling telemetry

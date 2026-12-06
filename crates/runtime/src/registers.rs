@@ -11,8 +11,27 @@ fn physical(addr: u32) -> u32 {
 
 impl Runtime {
     pub(crate) fn read_register(&mut self, addr: u32) -> Option<u64> {
-        Some(match physical(addr) {
-            intc::STAT => u64::from(self.intc.stat),
+        let phys = physical(addr);
+        if phys != intc::STAT {
+            self.intc.vblank_poll_streak = 0;
+        }
+        Some(match phys {
+            intc::STAT => {
+                // `sceGsSyncV` polls `INTC_STAT` in a tight spin loop (either after
+                // `SetVSyncFlag` or directly clearing/polling `VBLANK_START` in `f_001D05D0`).
+                // Sleep precisely until the next vblank edge instead of burning 100% CPU
+                // and starving the GPU/window threads.
+                let vblank_clear = (self.intc.stat & (1 << intc::cause::VBLANK_START)) == 0;
+                if vblank_clear && !self.intc.busy {
+                    self.intc.vblank_poll_streak = self.intc.vblank_poll_streak.saturating_add(1);
+                    if self.video.waiting_for_vsync() || self.intc.vblank_poll_streak >= 2 {
+                        crate::fibers::sleep_until_recorded(&self.started, self.video.next_change());
+                    }
+                } else {
+                    self.intc.vblank_poll_streak = 0;
+                }
+                u64::from(self.intc.stat)
+            }
             intc::MASK => u64::from(self.kernel.intc.enabled & intc::CAUSES),
             video::GS_CSR => self.video.csr(),
             vif::VIF1_STAT => u64::from(self.vif.vif1_stat(self.gs.download_len())),
@@ -24,6 +43,7 @@ impl Runtime {
     }
 
     pub(crate) fn write_register(&mut self, addr: u32, value: u64) -> bool {
+        self.intc.vblank_poll_streak = 0;
         match physical(addr) {
             intc::STAT => self.intc.stat &= !(value as u32),
             intc::MASK => self.kernel.intc.enabled ^= value as u32 & intc::CAUSES,
@@ -45,6 +65,7 @@ impl Runtime {
     }
 
     pub(crate) fn read_register128(&mut self, addr: u32) -> Option<u128> {
+        self.intc.vblank_poll_streak = 0;
         match physical(addr) {
             vif::VIF1_FIFO => Some(self.gs.read_fifo().unwrap_or(0)),
             _ => None,
@@ -52,6 +73,7 @@ impl Runtime {
     }
 
     pub(crate) fn write_register128(&mut self, addr: u32, value: u128) -> bool {
+        self.intc.vblank_poll_streak = 0;
         match physical(addr) {
             gif::FIFO => self.gif.write(Path::Three, &mut self.gs, &[value]),
             vif::VIF1_FIFO => {
