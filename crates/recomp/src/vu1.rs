@@ -169,20 +169,66 @@ fn block(p: &Program, start: usize, starts: &BTreeSet<usize>) -> Block {
     Block { start, pairs, exit }
 }
 
+/// The blocks of `p`, in address order.
+fn blocks_of(p: &Program) -> Vec<Block> {
+    let starts = starts(p);
+    starts.iter().map(|&s| block(p, s, &starts)).collect()
+}
+
+/// Where compiled code can enter `p`: the starts of its non-empty blocks.
+/// The runtime also uses them to recognise the program in code memory.
+pub fn entries(p: &Program) -> Vec<u16> {
+    blocks_of(p).iter().filter(|b| !b.pairs.is_empty()).map(|b| b.start as u16).collect()
+}
+
+/// C for the programs, for a gamecode library: `vu1_programs`, a
+/// `Vu1ProgramDesc` for each, and `VU1_PROGRAM_COUNT`. The runtime
+/// interprets them; only their code and entries are needed.
+pub fn emit_c(programs: &[Program]) -> String {
+    let mut out = String::new();
+    for p in programs {
+        let name = format!("{:03X}", p.addr);
+        let _ = write!(out, "static const uint64_t VU1_CODE_{name}[{}] = {{", p.code.len());
+        for (k, instr) in p.code.iter().enumerate() {
+            out.push_str(if k % 4 == 0 { "\n    " } else { " " });
+            let _ = write!(out, "0x{instr:016X}ull,");
+        }
+        let entries = entries(p);
+        let list: Vec<String> = entries.iter().map(|s| format!("0x{s:03X}")).collect();
+        let list = if list.is_empty() { "0".to_string() } else { list.join(", ") };
+        let _ = writeln!(out, "\n}};\nstatic const uint16_t VU1_STARTS_{name}[{}] = {{{list}}};", entries.len().max(1));
+    }
+    let _ = writeln!(out, "#define VU1_PROGRAM_COUNT {}u", programs.len());
+    // C has no empty arrays: without programs the table holds one unused entry.
+    out.push_str("static const Vu1ProgramDesc vu1_programs[] = {\n");
+    for p in programs {
+        let name = format!("{:03X}", p.addr);
+        let _ = writeln!(
+            out,
+            "    {{0x{name}u, {}u, VU1_CODE_{name}, VU1_STARTS_{name}, {}u}},",
+            p.code.len(),
+            entries(p).len()
+        );
+    }
+    if programs.is_empty() {
+        out.push_str("    {0u, 0u, NULL, NULL, 0u},\n");
+    }
+    out.push_str("};\n");
+    out
+}
+
 /// Rust for the programs: `PROGRAMS`, a `runtime::vu::Program` for each.
 pub fn emit(programs: &[Program]) -> String {
     let mut body = String::new();
     let mut table = String::new();
     for p in programs {
-        let starts = starts(p);
-        let blocks: Vec<Block> = starts.iter().map(|&s| block(p, s, &starts)).collect();
-        let entries: Vec<String> =
-            blocks.iter().filter(|b| !b.pairs.is_empty()).map(|b| format!("0x{:03X}", b.start)).collect();
+        let blocks = blocks_of(p);
+        let entries: Vec<String> = entries(p).iter().map(|s| format!("0x{s:03X}")).collect();
         // Statics are named in upper case, functions in lower case.
         let (name, id) = (format!("{:03X}", p.addr), format!("{:03x}", p.addr));
         let _ = writeln!(
             table,
-            "    Program {{ addr: 0x{name}, code: &CODE_{name}, starts: &[{}], run: run_{id} }},",
+            "    Program {{ addr: 0x{name}, code: &CODE_{name}, starts: &[{}], run: Some(run_{id}) }},",
             entries.join(", ")
         );
 
@@ -352,8 +398,7 @@ mod tests {
     }
 
     fn blocks(p: &Program) -> Vec<Block> {
-        let starts = starts(p);
-        starts.iter().map(|&s| block(p, s, &starts)).collect()
+        blocks_of(p)
     }
 
     #[test]
@@ -405,6 +450,18 @@ mod tests {
             ]
         );
         assert!(emit(&[p]).contains("starts: &[0x000, 0x003]"), "compiled code is not entered at 4");
+    }
+
+    #[test]
+    fn c_tables_carry_code_and_entries() {
+        let p = Program { addr: 0x100, code: vec![NOP, branch(0x29, -2), NOP, end(NOP), NOP] };
+        let c = emit_c(&[p]);
+        assert!(c.contains("static const uint64_t VU1_CODE_100[5] = {"));
+        assert!(c.contains("0x000002FF520007FEull,"));
+        assert!(c.contains("static const uint16_t VU1_STARTS_100[2] = {0x100, 0x103};"));
+        assert!(c.contains("{0x100u, 5u, VU1_CODE_100, VU1_STARTS_100, 2u},"));
+        assert!(c.contains("#define VU1_PROGRAM_COUNT 1u"));
+        assert!(emit_c(&[]).contains("{0u, 0u, NULL, NULL, 0u},"));
     }
 
     #[test]

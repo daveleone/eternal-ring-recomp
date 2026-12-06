@@ -22,7 +22,20 @@ This repository contains **no game code or data**. You build the port from your 
 copy of the game: the tools read your disc image, translate the game's code locally,
 and compile it into a native executable on your machine.
 
-## Requirements
+## Quick Setup (Prebuilt Release)
+
+If you just want to play without installing Rust or Visual Studio:
+
+1. Download **`eternal-ring-setup`** for your OS from the [Releases](https://github.com/daveleone/eternal-ring-recomp/releases) page.
+2. Open it and drop your dumped *Eternal Ring* (USA) disc image (`.iso`, `.bin`, or `.cue`) into the window, or click **Browse…**.
+3. Pick an output folder and click **Install**. Setup verifies the disc, extracts the game files, recompiles the PS2 code locally into `gamecode.dll` / `libgamecode.so` (using an installed `clang`/`zig`, or automatically downloading portable Zig on first run), and places a ready-to-play `eternal-ring` executable in your chosen folder.
+4. Click **Play** (or run `eternal-ring` directly from that folder later).
+
+A headless CLI mode is also available: `eternal-ring-setup --iso path/to/game.iso --out <output-dir>`.
+
+## Building from Source
+
+### Requirements
 
 - Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it automatically)
 - **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
@@ -31,17 +44,20 @@ and compile it into a native executable on your machine.
 - **ffmpeg** on `PATH` (optional), used to play `.PSS` cutscenes; skipped if absent
 - A disc image of *Eternal Ring* (USA) dumped from your own disc
 
-## Building
+### Commands
 
 ```sh
 # 1. Copy the game files out of your disc image (checks it is the supported version)
-cargo xtask extract path/to/eternal-ring.iso
+cargo xtask extract path/to/game.iso
 
 # 2. Translate the game's code into C, and its VU1 programs into Rust (written to generated/)
 cargo xtask recomp
 
 # 3. Build and run
 cargo xtask run
+
+# Or build the standalone distributable setup executable (no game code embedded)
+cargo xtask dist
 ```
 
 `cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, `ER_GPU_VU1=0` disables the GPU VU1 vertex shader, `ER_FPS_LIMIT=60|120|144|165|240|uncapped` sets the presentation frame-rate cap, `ER_ANISOTROPY=off|2x|4x|8x|16x` sets anisotropic filtering, `ER_FOV=0.75..1.35` scales the field of view, `ER_HUD_ASPECT=anchored|centered|stretched` picks how 2D UI fits a wide screen, `ER_VSYNC=0` turns VSync off, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
@@ -104,8 +120,9 @@ elsewhere): each save is a directory in it, as on a real card.
 | `crates/recomp` | The recompiler: finds functions and emits C, and turns the VU1 programs into Rust |
 | `crates/vu1-check` | Random VU1 programs, compiled and checked against the interpreter |
 | `crates/runtime` | The PS2 environment the translated code runs in (memory, kernel, graphics, audio, I/O) |
-| `crates/game` | The final executable: links the runtime with the generated code |
-| `crates/xtask` | Project commands (`extract`, `recomp`, `run`) |
+| `crates/game` | The final executable: links the runtime with generated code (or loads `gamecode.dll` / `libgamecode.so` in `--features dist` builds) |
+| `crates/setup` | Standalone drag-and-drop GUI & CLI setup app (`eternal-ring-setup`) that recompiles a user's disc image locally |
+| `crates/xtask` | Project commands (`extract`, `recomp`, `run`, `dist`) |
 | `include/` | C headers shared by the generated code and the runtime |
 | `config/` | Per-game configuration (hashes, function overrides, jump tables, hooks) |
 | `docs/` | Architecture notes, disc analysis findings, progress log |

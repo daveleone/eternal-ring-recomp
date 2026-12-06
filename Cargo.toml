@@ -8,6 +8,7 @@ members = [
     "crates/game",
     "crates/xtask",
     "crates/vu1-check",
+    "crates/setup",
 ]
 default-members = ["crates/game"]
 
@@ -33,6 +34,7 @@ wgpu = "30"
 winit = "0.30"
 gilrs = "0.11"
 cpal = "0.15"
+libloading = "0.8"
 
 [profile.dev]
 # The generated game code is huge; some optimisation keeps debug builds playable.

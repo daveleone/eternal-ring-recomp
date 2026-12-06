@@ -24,6 +24,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
       # No game data in CI: the game crate builds without generated code.
       - run: cargo build --workspace --all-targets
+      - run: cargo check --package game --features dist
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -40,3 +41,4 @@ jobs:
       - uses: actions/checkout@v4
       # Checks the Ctx layout _Static_asserts against the Rust side's numbers.
       - run: echo '#include "ps2recomp.h"' | clang -std=c11 -Iinclude -fsyntax-only -x c -
+      - run: echo '#include "ps2recomp.h"' | clang -std=c11 -DPS2RECOMP_DYNAMIC -Iinclude -fsyntax-only -x c -

@@ -899,11 +899,9 @@ pub fn parse_aspect(raw: &str) -> Option<f32> {
     (ratio.is_finite() && ratio > 0.0).then(|| ratio.clamp(0.5, 4.0))
 }
 
-/// `ER_CONFIG`, else `settings.toml` at the top of the checkout.
+/// `ER_CONFIG`, else `settings.toml` in [`crate::paths::base_dir`].
 pub fn default_path() -> PathBuf {
-    std::env::var_os("ER_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../settings.toml"))
+    std::env::var_os("ER_CONFIG").map(PathBuf::from).unwrap_or_else(|| crate::paths::base_dir().join("settings.toml"))
 }
 
 struct State {

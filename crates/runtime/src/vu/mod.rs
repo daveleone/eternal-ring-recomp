@@ -101,9 +101,14 @@ pub struct Program {
     pub code: &'static [u64],
     /// Where `run` can start: each is the start of a block.
     pub starts: &'static [u16],
-    /// Runs blocks from `pc` while each fits in the instructions left.
-    pub run: fn(vu: &mut Vu1, pc: usize, left: &mut u32, gif: &mut Gif, gs: &mut Gs) -> Exit,
+    /// Runs blocks from `pc` while each fits in the instructions left. None
+    /// for programs from a gamecode library: the GPU path or the interpreter
+    /// runs them.
+    pub run: Option<RunFn>,
 }
+
+/// A compiled program's entry: runs blocks from `pc`, spending `left`.
+pub type RunFn = fn(vu: &mut Vu1, pc: usize, left: &mut u32, gif: &mut Gif, gs: &mut Gs) -> Exit;
 
 pub enum Exit {
     /// The program ended: MSCNT continues there.
@@ -220,8 +225,15 @@ impl Vu1 {
         let mut compiled = true;
         while left > 0 {
             let program = self.entries[pc];
-            if program != 0 && compiled && branch.is_none() && !ending {
-                let run = self.programs[usize::from(program - 1)].run;
+            let run = match program {
+                0 => None,
+                n => self.programs[usize::from(n - 1)].run,
+            };
+            if let Some(run) = run
+                && compiled
+                && branch.is_none()
+                && !ending
+            {
                 match run(self, pc, &mut left, gif, gs) {
                     Exit::End(next) => {
                         self.tpc = next;

@@ -12,3 +12,4 @@ serde.workspace = true
 toml.workspace = true
 formats.workspace = true
 r5900.workspace = true
+sha2.workspace = true
