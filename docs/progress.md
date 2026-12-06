@@ -433,4 +433,13 @@
   (`crates/runtime/src/vu/mod.rs`). High-FPS replay reprojects these draws from
   raw clip space. `CODE_600`, unvalidated packets, `ER_SW_GS=1`,
   `ER_VU1_INTERPRET=1` and `ER_GPU_VU1=0` fall back to the CPU path; offloaded
-  batches show as `g` in `ER_GS_STATS=1`
+  batches show as `g` in `ER_GS_STATS=1`. Accepts `PRE`-flagged A+D preambles so
+  real VU1 batches reach `vs_vu1`, reports fallback reasons in `ER_GS_STATS=1`,
+  and adds `ER_AUDIO_DEBUG=1` IOP/SPU2 telemetry
+- [x] High-FPS replay & texture-churn fixes (`crates/runtime/src/interp.rs`,
+  `crates/runtime/src/gs/gpu.rs`, `crates/runtime/src/hooks.rs`,
+  `config/slus_200.15.toml`): rebuilds stale `ViewScreen`/`WorldView` matrices
+  from `WORLD_SCREEN` so village scenes stay on the interpolated high-FPS path,
+  skips mipmap chain generation for textures rewritten on consecutive frames,
+  and updates the outdoor sky disc transform as the game does during high-FPS
+  replay

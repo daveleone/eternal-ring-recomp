@@ -9,8 +9,9 @@ A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native
 > and plays the `.PSS` cutscenes with `ffmpeg`. A `wgpu` hardware GS renderer
 > draws at integer-scaled resolution (`ER_RES_SCALE=1..=4`, default `2`, with
 > `ER_SW_GS=1` software fallback) and progressive output (interlace half-offset
-> disabled), running at ~60 fps in 3D scenes and menus with compiled VU1
-> programs. Widescreen (16:9 Hor+, with aspect-correct 2D and HUD), anisotropic
+> disabled), offloading VU1 vertex batches to a native GPU vertex shader and
+> supporting high-FPS interpolated rendering (up to 240 Hz / uncapped over the
+> 60 Hz simulation). Widescreen (16:9 Hor+, with aspect-correct 2D and HUD), anisotropic
 > filtering, an FOV slider, modern controls (WASD + mouse look,
 > dual-stick gamepad), and an in-game PC Options overlay (`Esc` / `F9`) with
 > persistent settings (`settings.toml`) are included, and music, sound effects,
@@ -43,7 +44,7 @@ cargo xtask recomp
 cargo xtask run
 ```
 
-`cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, `ER_ANISOTROPY=off|2x|4x|8x|16x` sets anisotropic filtering, `ER_FOV=0.75..1.35` scales the field of view, `ER_HUD_ASPECT=anchored|centered|stretched` picks how 2D UI fits a wide screen, `ER_VSYNC=0` turns VSync off, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
+`cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, `ER_GPU_VU1=0` disables the GPU VU1 vertex shader, `ER_FPS_LIMIT=60|120|144|165|240|uncapped` sets the presentation frame-rate cap, `ER_ANISOTROPY=off|2x|4x|8x|16x` sets anisotropic filtering, `ER_FOV=0.75..1.35` scales the field of view, `ER_HUD_ASPECT=anchored|centered|stretched` picks how 2D UI fits a wide screen, `ER_VSYNC=0` turns VSync off, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
 
 ## Controls
 
@@ -77,7 +78,8 @@ classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
 Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
 resolution, aspect ratio, widescreen HUD (Anchored / 4:3 Safe / Stretched),
 field of view 75%–135%, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
-anisotropic filtering up to 16×, scaling filter, VSync, FPS counter; Controls: scheme,
+anisotropic filtering up to 16×, scaling filter, frame rate (60–240 / Uncapped),
+VSync, FPS counter; Controls: scheme,
 button prompts (Auto / KB & Mouse / Controller), mouse/stick sensitivity, invert Y,
 deadzone, rumble, keyboard & mouse remapping; Audio: master volume, mute in background).
 The menu draws with the game's own font and menu art once the game has loaded them. F1
