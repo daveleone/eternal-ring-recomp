@@ -252,11 +252,20 @@ impl Runtime {
         }
         self.player.vblank();
         self.sif.pad.vblank(&mut self.mem);
+        let timed = gs::stats_enabled();
         let cycles = self.iop_cycles(now);
+        let t_iop = timed.then(Instant::now);
         self.sif.iop.run(cycles);
         self.sif.copy_to_ee(&mut self.mem);
+        if let Some(t0) = t_iop {
+            fibers::add_iop_ns(t0.elapsed().as_nanos() as u64);
+        }
         if let Some(hook) = &mut self.on_vblank {
+            let t_hook = timed.then(Instant::now);
             hook(&mut self.gs, &mut self.mem);
+            if let Some(t0) = t_hook {
+                fibers::add_vblank_hook_ns(t0.elapsed().as_nanos() as u64);
+            }
         }
     }
 

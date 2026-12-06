@@ -201,7 +201,11 @@ impl Stream {
                 (if left == 0 { Next::Code } else { Next::Direct { left, quad, have } }, used)
             }
             Next::Unpack(mut u) => {
+                let t0 = crate::gs::stats_enabled().then(std::time::Instant::now);
                 let used = self.unpack(&mut u, words, vu1);
+                if let Some(t0) = t0 {
+                    crate::fibers::add_vif_unpack_ns(t0.elapsed().as_nanos() as u64);
+                }
                 (if u.left > 0 { Next::Unpack(u) } else { Next::Code }, used)
             }
         };
@@ -377,7 +381,11 @@ impl Stream {
         {
             eprintln!("[vif] VU1 runs the program at 0x{:04X}", addr * 8);
         }
+        let t0 = crate::gs::stats_enabled().then(std::time::Instant::now);
         vu1.run(start, self.top, self.itop, gif, gs);
+        if let Some(t0) = t0 {
+            crate::fibers::add_vu1_ns(t0.elapsed().as_nanos() as u64);
+        }
     }
 
     fn log_once(&mut self, key: u32, message: &str) {

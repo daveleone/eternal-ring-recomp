@@ -92,7 +92,15 @@ impl Gif {
                     Some(Format::Packed) if p.nreg == 3 && p.reg == 0 && (p.regs & 0xFFF) == 0x412 => {
                         let loops = (p.loops as usize).min((data.len() - i) / 3);
                         if loops > 0 {
-                            for chunk in data[i..i + loops * 3].as_chunks::<3>().0 {
+                            let chunks = data[i..i + loops * 3].as_chunks::<3>().0;
+                            let mut idx = 0;
+                            while idx < chunks.len() {
+                                let taken = gs.write_st_rgbaq_xyzf_strip(&chunks[idx..]);
+                                if taken > 0 {
+                                    idx += taken;
+                                    continue;
+                                }
+                                let chunk = chunks[idx];
                                 let q_st = chunk[0];
                                 let q_rgba = chunk[1];
                                 let q_xyzf = chunk[2];
@@ -117,6 +125,7 @@ impl Gif {
                                     no_kick,
                                     xyzf,
                                 );
+                                idx += 1;
                             }
                             p.loops -= loops as u32;
                             i += loops * 3;

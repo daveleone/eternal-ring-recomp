@@ -393,3 +393,18 @@
   procedural KB/M keycap/mouse icons and the original PlayStation sprites based
   on the last-used input device (with an `Auto / KB & Mouse / Controller`
   setting in PC Options)
+- [x] Steady 60 FPS GPU GS, VU1, VIF1/GIF, and vsync-pacing performance
+  optimizations (`crates/runtime/src/gs/gpu.rs`, `gs/mod.rs`, `gs/texture.rs`,
+  `gs/memory.rs`, `gif.rs`, `dmac.rs`, `vif.rs`, `vu/`, `fibers.rs`,
+  `registers.rs`, `intc.rs`, `crates/recomp/src/vu1.rs`, `Cargo.toml`):
+  eliminates mid-frame flushes via pooled texture retirement, coalesced
+  deferred RT upload blits, lazy 3D-only batched mipmap generation under AF,
+  depth-attachment retention across `ZTST=ALWAYS`/no-write draws, reusable
+  dirty-rect-tracked RT feedback snapshots, and single-submit present copies;
+  skips redundant GS state writes and caches `CLD=1` CLUT reloads; adds a
+  packed `ST+RGBAQ+XYZF2` triangle-strip batch path, zero-copy VIF1/XGKICK
+  transfers, SSE2-vectorized VU1 FMAC/`FTOI`/`ITOF`/`CLIP`/masked `set`,
+  self-looping compiled VU1 blocks with bit-exact deferred sticky flags,
+  thin LTO, high-resolution Windows waitable-timer vsync sleeping (including
+  `sceGsSyncV`'s direct `INTC_STAT` poll loop), and `ER_GS_STATS=1` frame
+  profiling telemetry

@@ -52,6 +52,9 @@ pub struct Intc {
     queue: VecDeque<Handler>,
     /// A handler or RPC end function is running.
     pub busy: bool,
+    /// Consecutive polls of `INTC_STAT` while `VBLANK_START` is clear (detects tight
+    /// spin loops like `sceGsSyncV` that wait on `INTC_STAT` without `SetVSyncFlag`).
+    pub vblank_poll_streak: u8,
 }
 
 fn accepts(status: u32, line: u32) -> bool {

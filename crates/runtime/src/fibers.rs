@@ -15,6 +15,86 @@ use anyhow::{Context, Result, bail};
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static IDLE_SLEEP_NS: AtomicU64 = AtomicU64::new(0);
+static VIF_DMA_NS: AtomicU64 = AtomicU64::new(0);
+static VIF_UNPACK_NS: AtomicU64 = AtomicU64::new(0);
+static VU1_RUN_NS: AtomicU64 = AtomicU64::new(0);
+static XGKICK_NS: AtomicU64 = AtomicU64::new(0);
+static VU1_CALLS: AtomicU64 = AtomicU64::new(0);
+static VU1_INTERP_INSNS: AtomicU64 = AtomicU64::new(0);
+static GIF_DMA_NS: AtomicU64 = AtomicU64::new(0);
+static IOP_RUN_NS: AtomicU64 = AtomicU64::new(0);
+static VBLANK_HOOK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns nanoseconds spent sleeping in [`idle`] or vsync-poll waits since the previous call.
+pub(crate) fn take_idle_ns() -> u64 {
+    IDLE_SLEEP_NS.swap(0, Ordering::Relaxed)
+}
+
+pub(crate) fn add_vif_ns(ns: u64) {
+    VIF_DMA_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_vif_unpack_ns(ns: u64) {
+    VIF_UNPACK_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_vu1_ns(ns: u64) {
+    VU1_RUN_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_xgkick_ns(ns: u64) {
+    XGKICK_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_vu1_counts(calls: u64, interp_insns: u64) {
+    VU1_CALLS.fetch_add(calls, Ordering::Relaxed);
+    if interp_insns > 0 {
+        VU1_INTERP_INSNS.fetch_add(interp_insns, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn add_gif_ns(ns: u64) {
+    GIF_DMA_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_iop_ns(ns: u64) {
+    IOP_RUN_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn add_vblank_hook_ns(ns: u64) {
+    VBLANK_HOOK_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn take_subsystem_ns() -> (u64, u64, u64, u64) {
+    (
+        VIF_DMA_NS.swap(0, Ordering::Relaxed),
+        GIF_DMA_NS.swap(0, Ordering::Relaxed),
+        IOP_RUN_NS.swap(0, Ordering::Relaxed),
+        VBLANK_HOOK_NS.swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn take_vif_detail_ns() -> (u64, u64, u64, u64, u64) {
+    (
+        VIF_UNPACK_NS.swap(0, Ordering::Relaxed),
+        VU1_RUN_NS.swap(0, Ordering::Relaxed),
+        XGKICK_NS.swap(0, Ordering::Relaxed),
+        VU1_CALLS.swap(0, Ordering::Relaxed),
+        VU1_INTERP_INSNS.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Sleeps precisely until `started.elapsed() >= target` and records the slept
+/// duration for `ER_GS_STATS=1`.
+pub(crate) fn sleep_until_recorded(started: &Instant, target: Duration) {
+    let t0 = Instant::now();
+    sleep_until(started, target);
+    IDLE_SLEEP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 
 /// Host stack per thread. Pages are committed as the stack grows.
 const STACK_SIZE: usize = 16 << 20;
@@ -148,9 +228,108 @@ unsafe fn idle(rt: *mut Runtime) -> Result<()> {
     let r = unsafe { &mut *rt };
     r.fibers.shared.copy_shared_state(&r.fibers.idle);
     if r.kernel.threads.next().is_none() {
-        std::thread::sleep(r.video.next_change().saturating_sub(r.started.elapsed()));
+        sleep_until_recorded(&r.started, r.video.next_change());
     }
     Ok(())
+}
+
+/// Sleeps precisely until `started.elapsed() >= target` without oversleeping on
+/// Windows' default 15.6 ms system timer tick.
+fn sleep_until(started: &Instant, target: Duration) {
+    let now = started.elapsed();
+    let Some(remaining) = target.checked_sub(now) else {
+        return;
+    };
+    if remaining.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const SPIN_HEADROOM: Duration = Duration::from_micros(1200);
+        if let Some(sleep_dur) = remaining.checked_sub(SPIN_HEADROOM)
+            && !win_high_res_sleep(sleep_dur)
+        {
+            // Fallback on pre-Windows 10 1803: leave a wider spin margin only if very short.
+            std::thread::sleep(sleep_dur);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        const SPIN_HEADROOM: Duration = Duration::from_millis(2);
+        if let Some(sleep_dur) = remaining.checked_sub(SPIN_HEADROOM) {
+            std::thread::sleep(sleep_dur);
+        }
+    }
+    while started.elapsed() < target {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(windows)]
+fn win_high_res_sleep(duration: Duration) -> bool {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct TimerHandle(Cell<*mut c_void>);
+    impl Drop for TimerHandle {
+        fn drop(&mut self) {
+            let h = self.0.get();
+            if !h.is_null() {
+                unsafe { CloseHandle(h) };
+            }
+        }
+    }
+
+    thread_local! {
+        static HIGH_RES_TIMER: TimerHandle = TimerHandle(Cell::new(unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        }));
+    }
+
+    HIGH_RES_TIMER.with(|cell| {
+        let handle = cell.0.get();
+        if handle.is_null() {
+            return false;
+        }
+        // Negative value means relative time in 100-nanosecond intervals.
+        let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        let ok = unsafe { SetWaitableTimer(handle, &due_time, 0, std::ptr::null(), std::ptr::null(), 0) };
+        if ok == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(handle, INFINITE) };
+        true
+    })
 }
 
 /// Suspends the running thread if another should run, until it is its turn

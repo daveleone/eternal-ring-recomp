@@ -1340,6 +1340,26 @@ impl Canvas<'_> {
     }
 
     fn fill_backdrop(&mut self) {
+        if self.width == MENU_W as i32 && self.height == MENU_H as i32 {
+            static BACKDROP: OnceLock<Vec<u8>> = OnceLock::new();
+            let cached = BACKDROP.get_or_init(|| {
+                let mut buf = vec![0u8; (MENU_W * MENU_H * 4) as usize];
+                let (cx, cy) = (MENU_W as f32 * 0.5, MENU_H as f32 * 0.5);
+                for y in 0..MENU_H {
+                    let dy = (y as f32 - cy) / cy;
+                    for x in 0..MENU_W {
+                        let dx = (x as f32 - cx) / cx;
+                        let vig = (dx * dx + dy * dy).min(1.0);
+                        let alpha = (148.0 + vig * 68.0) as u8;
+                        let o = ((y * MENU_W + x) * 4) as usize;
+                        buf[o..o + 4].copy_from_slice(&[8, 9, 12, alpha]);
+                    }
+                }
+                buf
+            });
+            self.pixels.copy_from_slice(cached);
+            return;
+        }
         let (cx, cy) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
         for y in 0..self.height {
             let dy = (y as f32 - cy) / cy;
