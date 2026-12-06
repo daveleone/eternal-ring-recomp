@@ -5,6 +5,7 @@ mod draw;
 mod gpu;
 pub mod memory;
 mod pool;
+pub mod texpack;
 mod texture;
 mod transfer;
 
@@ -199,6 +200,26 @@ impl Gs {
         self.flush_gpu_upload();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_anisotropy(level);
+        }
+    }
+
+    /// Sets up texture dumping and HD replacement packs for the hardware renderer.
+    pub fn set_gpu_texture_packs(&mut self, config: texpack::TexturePackConfig) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_texture_packs(Some(texpack::TexturePacks::new(config)));
+        }
+    }
+
+    pub fn gpu_custom_textures(&self) -> bool {
+        self.gpu.as_ref().is_some_and(gpu::GpuGs::custom_textures)
+    }
+
+    /// Turns HD texture replacements on (rescanning the folder) or off.
+    pub fn set_gpu_custom_textures(&mut self, on: bool) {
+        self.flush_gpu_upload();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_custom_textures(on);
         }
     }
 

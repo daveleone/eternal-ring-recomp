@@ -12,6 +12,7 @@ corosensei.workspace = true
 formats.workspace = true
 r5900.workspace = true
 wgpu.workspace = true
+png.workspace = true
 # Added as each subsystem lands:
 # cpal          -> audio/ (output is in crates/game)
 # ffmpeg        -> fmv (subprocess in crates/game, audio demuxed in formats::pss)

@@ -159,6 +159,9 @@ fn live_display(
                         display.anisotropy.label()
                     );
                 }
+                if gs.gpu_custom_textures() != display.custom_textures {
+                    gs.set_gpu_custom_textures(display.custom_textures);
+                }
                 let want_record = display.fps_limit.allows_high_fps();
                 if gs.is_gpu_recording() != want_record {
                     gs.set_gpu_record_replay(want_record);
@@ -236,6 +239,11 @@ fn run(
         rt.gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
         rt.gs.set_gpu_anisotropy(display.anisotropy.level());
         rt.gs.set_gpu_record_replay(display.fps_limit.allows_high_fps());
+        rt.gs.set_gpu_texture_packs(runtime::gs::texpack::TexturePackConfig {
+            replace_dir: paths::texture_dir(),
+            replace: display.custom_textures,
+            dump_dir: paths::texture_dump_dir(),
+        });
         eprintln!(
             "[gs] hardware renderer (wgpu, {}x, {}, AF {})",
             display.res_scale,
