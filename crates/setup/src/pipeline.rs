@@ -465,47 +465,14 @@ fn extract_files(
 }
 
 fn run_recompiler(elf_path: &Path, out_dir: &Path, tx: &Sender<ProgressEvent>) -> Result<Vec<PathBuf>> {
-    let config_file = out_dir.join("_slus_200.15.toml");
-    fs::write(&config_file, CONFIG_TOML)?;
-    let cfg = recomp::config::Config::load(&config_file)?;
-    let _ = fs::remove_file(&config_file);
-
-    let file = fs::read(elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
-    let elf = formats::elf::Elf::parse(&file)?;
-    ensure!(
-        elf.entry == cfg.game.entry,
-        "{} has entry point 0x{:08X}, expected 0x{:08X}",
-        elf_path.display(),
-        elf.entry,
-        cfg.game.entry
-    );
-
-    let text = elf.segments.iter().find(|s| s.executable).context("executable has no code segment")?;
-    let code = recomp::analysis::Code::new(text.vaddr, &text.data, cfg.recomp.text_start, cfg.recomp.text_end)?;
-    let analysis = recomp::analysis::analyze(&code, elf.entry, &cfg.recomp)?;
-
-    let options = recomp::codegen::Options {
-        functions_per_file: cfg.recomp.functions_per_file,
-        hooks: cfg
-            .hook
-            .iter()
-            .map(|h| (h.address, recomp::codegen::Hook { name: h.runtime.clone(), before: h.before }))
-            .collect(),
-    };
-    let stats = recomp::codegen::emit(&code, &analysis, &options, out_dir)?;
+    let elf_bytes = fs::read(elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
+    let stats = recomp::run_recomp(CONFIG_TOML, &elf_bytes, out_dir)?;
     let _ = tx.send(ProgressEvent::Log(format!(
-        "Recompiled {} functions ({:.1}% of instructions translated)",
-        analysis.functions.len(),
-        stats.percent_translated()
+        "Recompiled {} functions and {} VU1 programs",
+        stats.func_count, stats.vu1_program_count
     )));
-
-    let mut c_files: Vec<PathBuf> = fs::read_dir(out_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|ext| ext == "c"))
-        .collect();
-    c_files.sort();
-    ensure!(!c_files.is_empty(), "recompiler produced no C files");
-    Ok(c_files)
+    ensure!(!stats.c_files.is_empty(), "recompiler produced no C files");
+    Ok(stats.c_files)
 }
 
 fn install_runtime_exe(dest: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {

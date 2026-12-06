@@ -60,7 +60,7 @@ fn play(
         None => None,
     };
 
-    let child = match Command::new("ffmpeg")
+    let child = match Command::new(crate::paths::ffmpeg())
         .args(["-hide_banner", "-v", "error", "-i"])
         .arg(&path)
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
@@ -71,7 +71,7 @@ fn play(
     {
         Ok(child) => child,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            eprintln!("[fmv] {name}: ffmpeg not found on PATH, skipping");
+            eprintln!("[fmv] {name}: ffmpeg not found next to the game or on PATH, skipping");
             return Ok(());
         }
         Err(e) => return Err(e).context("spawning ffmpeg"),

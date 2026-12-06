@@ -419,12 +419,11 @@ fn compile_one(
         "-std=c11",
         "-fno-strict-aliasing",
         "-fno-math-errno",
-        "-fvisibility=hidden",
         "-DPS2RECOMP_DYNAMIC",
         "-w",
     ]);
     #[cfg(not(windows))]
-    cmd.arg("-fPIC");
+    cmd.args(["-fPIC", "-fvisibility=hidden"]);
     cmd.arg("-I").arg(include_dir);
     cmd.arg(src);
     cmd.arg("-o").arg(obj);

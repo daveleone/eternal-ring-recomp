@@ -3,12 +3,17 @@
 //!
 //! Without generated code (fresh clone, CI) the crate still builds: the
 //! `has_game_code` cfg stays off and the binary explains what to run first.
+//! With the `dist` feature generated/ is ignored altogether: the game code
+//! is loaded from a gamecode library at run time.
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_game_code)");
     println!("cargo::rustc-check-cfg=cfg(has_vu1_code)");
+    if std::env::var_os("CARGO_FEATURE_DIST").is_some() {
+        return;
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let generated = root.join("generated");
     let include = root.join("include");

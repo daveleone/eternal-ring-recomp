@@ -231,7 +231,7 @@ fn compile(dir: &Path, generated: &Path, exe: &Path) {
 }
 
 /// Same lookup as crates/game/build.rs.
-fn clang() -> PathBuf {
+pub fn clang() -> PathBuf {
     if let Some(cc) = std::env::var_os("ER_CC") {
         return cc.into();
     }

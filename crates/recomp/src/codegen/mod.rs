@@ -98,6 +98,49 @@ pub fn emit(code: &Code, analysis: &Analysis, options: &Options, out_dir: &Path)
     Ok(stats)
 }
 
+/// The tail of `table.c` that only a gamecode library (`PS2RECOMP_DYNAMIC`)
+/// compiles: the runtime's entry points, the VU1 programs (`vu1_c`, from
+/// [`crate::vu1::emit_c`]) and `gamecode_init`.
+pub fn dynamic_table(vu1_c: &str, elf_sha256: &str) -> String {
+    const INIT: &str = r#"
+static GameCodeInfo gamecode_info;
+
+PS2_EXPORT const GameCodeInfo *gamecode_init(const RtApi *api) {
+    if (api == NULL || api->version != PS2RT_API_VERSION || api->size != sizeof(RtApi))
+        return NULL;
+    ps2_rt = api;
+    gamecode_info = (GameCodeInfo){
+        .version = PS2RT_API_VERSION,
+        .size = sizeof(GameCodeInfo),
+        .funcs = recomp_funcs,
+        .func_count = recomp_func_count,
+        .hooks = recomp_hooks,
+        .hook_count = recomp_hook_count,
+        .vu1 = VU1_PROGRAM_COUNT ? vu1_programs : NULL,
+        .vu1_count = VU1_PROGRAM_COUNT,
+        .elf_sha256 = ELF_SHA256,
+    };
+    return &gamecode_info;
+}
+#endif
+"#;
+    format!(
+        "\n#ifdef PS2RECOMP_DYNAMIC\nconst RtApi *ps2_rt = NULL;\n#define ELF_SHA256 \"{elf_sha256}\"\n\n{vu1_c}{INIT}"
+    )
+}
+
+/// Appends [`dynamic_table`] to the `table.c` that [`emit`] wrote.
+pub fn append_dynamic_table(out_dir: &Path, vu1_c: &str, elf_sha256: &str) -> Result<()> {
+    ensure!(
+        elf_sha256.len() == 64 && elf_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "`{elf_sha256}` is not a lowercase SHA-256"
+    );
+    let path = out_dir.join("table.c");
+    let mut table = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    table.push_str(&dynamic_table(vu1_c, elf_sha256));
+    std::fs::write(&path, table).with_context(|| format!("writing {}", path.display()))
+}
+
 fn remove_old_output(out_dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(out_dir)? {
         let path = entry?.path();
