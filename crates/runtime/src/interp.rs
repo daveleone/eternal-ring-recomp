@@ -576,6 +576,18 @@ impl Interpolator {
             self.tick_dt = Some(self.tick_dt.map_or(dt, |old| old + 0.2 * (dt - old)));
         }
 
+        let reconciled = reconcile(&cam);
+        match reconciled {
+            Some((_, Some(rebuilt))) => {
+                self.log.note(now, "reconcile", || format!("rebuilt {rebuilt:?} from WORLD_SCREEN"))
+            }
+            Some(_) => {}
+            None => self.log.note(now, "mismatch", || {
+                let (r, c, product, stored) = worst_mismatch(&cam);
+                format!("VIEW_SCREEN * WORLD_VIEW [{r}][{c}] = {product} but WORLD_SCREEN holds {stored}")
+            }),
+        }
+        let cam = reconciled.map_or(cam, |(fixed, _)| fixed);
         let wv = to_m4(&cam.world_view);
         let vs = to_m4(&cam.view_screen);
         let pose = Pose::from_world_view(&wv);
@@ -587,7 +599,7 @@ impl Interpolator {
         if inactive.is_none() && (vs_inv.is_none() || cam.az() == 0.0) {
             inactive = Some("no projection");
         }
-        if inactive.is_none() && !consistent(&cam) {
+        if inactive.is_none() && reconciled.is_none() {
             inactive = Some("WORLD_SCREEN != VIEW_SCREEN * WORLD_VIEW");
         }
 
@@ -755,6 +767,75 @@ impl Interpolator {
     }
 }
 
+/// Which factor [`reconcile`] rebuilt from `WORLD_SCREEN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuilt {
+    ViewScreen,
+    WorldView,
+}
+
+/// Factors of `WORLD_SCREEN`, which is what VU1 drew with. When the game has
+/// already moved on one of `VIEW_SCREEN` or `WORLD_VIEW` (a FOV change, a camera
+/// update) after building it, that one is rebuilt from `WORLD_SCREEN` and the
+/// other factor. None if neither fits.
+fn reconcile(cam: &CameraSnap) -> Option<(CameraSnap, Option<Rebuilt>)> {
+    if consistent(cam) {
+        return Some((*cam, None));
+    }
+    let (vs, wv, ws) = (to_m4(&cam.view_screen), to_m4(&cam.world_view), to_m4(&cam.world_screen));
+    if let Some(wv_inv) = invert(&wv) {
+        let used = mul4(&ws, &wv_inv);
+        let fixed = CameraSnap { view_screen: from_m4(&used), ..*cam };
+        if same_depth(&used, &vs) && consistent(&fixed) {
+            return Some((fixed, Some(Rebuilt::ViewScreen)));
+        }
+    }
+    if let Some(vs_inv) = invert(&vs) {
+        let used = mul4(&vs_inv, &ws);
+        let fixed = CameraSnap { world_view: from_m4(&used), ..*cam };
+        if Pose::from_world_view(&used).is_some() && consistent(&fixed) {
+            return Some((fixed, Some(Rebuilt::WorldView)));
+        }
+    }
+    None
+}
+
+/// A `ViewScreen` whose depth rows match `vs` and whose x and y rows only
+/// scale and offset, as a FOV or aspect change leaves it.
+fn same_depth(m: &M4, vs: &M4) -> bool {
+    let near = |a: f64, b: f64, scale: f64| (a - b).abs() <= 1e-3 * scale.max(1.0);
+    let rows_kept = (2..4).all(|r| {
+        let scale = vs[r].iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        (0..4).all(|c| near(m[r][c], vs[r][c], scale))
+    });
+    let zeros = [(0, 1), (0, 3), (1, 0), (1, 3)];
+    rows_kept
+        && zeros.iter().all(|&(r, c)| {
+            let scale = m[r].iter().fold(0.0f64, |s, v| s.max(v.abs()));
+            near(m[r][c], 0.0, scale)
+        })
+}
+
+/// The largest mismatch between `VIEW_SCREEN * WORLD_VIEW` and `WORLD_SCREEN`,
+/// for the debug log: row, column, product, stored.
+fn worst_mismatch(cam: &CameraSnap) -> (usize, usize, f64, f64) {
+    let ws = mul4(&to_m4(&cam.view_screen), &to_m4(&cam.world_view));
+    let actual = to_m4(&cam.world_screen);
+    let mut worst = (0, 0, 0.0, 0.0);
+    let mut worst_err = -1.0;
+    for r in 0..4 {
+        let scale = (0..4).map(|c| actual[r][c].abs()).fold(1.0, f64::max);
+        for c in 0..4 {
+            let err = (ws[r][c] - actual[r][c]).abs() / scale;
+            if err > worst_err {
+                worst_err = err;
+                worst = (r, c, ws[r][c], actual[r][c]);
+            }
+        }
+    }
+    worst
+}
+
 /// `WORLD_SCREEN` is what VU1 used; corrections are built from its factors.
 fn consistent(cam: &CameraSnap) -> bool {
     let ws = mul4(&to_m4(&cam.view_screen), &to_m4(&cam.world_view));
@@ -877,6 +958,11 @@ fn read_mat(mem: &Memory, addr: u32) -> Option<[f32; 16]> {
 /// From EE column-major floats.
 fn to_m4(m: &[f32; 16]) -> M4 {
     std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[c * 4 + r])))
+}
+
+/// Back to EE memory's column-major `f32`.
+fn from_m4(m: &M4) -> [f32; 16] {
+    std::array::from_fn(|i| m[i % 4][i / 4] as f32)
 }
 
 /// To WGSL column-major.
@@ -1095,6 +1181,61 @@ mod tests {
 
     fn ws(cam: &CameraSnap) -> M4 {
         to_m4(&cam.world_screen)
+    }
+
+    /// Equal up to `f32` rounding of `WORLD_SCREEN` at world coordinates in the thousands.
+    fn near_all(a: &[f32; 16], b: &[f32; 16]) -> bool {
+        let scale = b.iter().fold(1.0f32, |s, v| s.max(v.abs()).min(4096.0));
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-3 * scale.max(x.abs()))
+    }
+
+    #[test]
+    fn a_view_screen_changed_after_world_screen_is_rebuilt() {
+        let drawn = camera(0.4, 0.1, [3000.0, 120.0, -8000.0]);
+        let mut cam = drawn;
+        // The game's FOV callback rescales x and y after WORLD_SCREEN was built.
+        cam.view_screen[0] *= 1.15;
+        cam.view_screen[5] *= 1.15;
+        assert!(!consistent(&cam));
+        let (fixed, rebuilt) = reconcile(&cam).expect("explained by a stale VIEW_SCREEN");
+        assert_eq!(rebuilt, Some(Rebuilt::ViewScreen));
+        assert!(near_all(&fixed.view_screen, &drawn.view_screen));
+        assert_eq!(fixed.world_view, drawn.world_view);
+
+        let interp = SharedInterpolator::default();
+        let t0 = Instant::now();
+        let dt = Duration::from_micros(16_667);
+        interp.on_tick(t0, drawn, gameplay(), (0.0, 0.0), vec![]);
+        interp.on_tick(t0 + dt, cam, gameplay(), (0.0, 0.0), vec![]);
+        assert!(interp.sample(t0 + dt + dt / 2, (0.0, 0.0)).active);
+    }
+
+    #[test]
+    fn a_world_view_changed_after_world_screen_is_rebuilt() {
+        let drawn = camera(0.4, 0.1, [3000.0, 120.0, -8000.0]);
+        let mut cam = drawn;
+        // The camera already moved on for the next tick.
+        cam.world_view = camera(0.45, 0.1, [3010.0, 120.0, -7990.0]).world_view;
+        assert!(!consistent(&cam));
+        let (fixed, rebuilt) = reconcile(&cam).expect("explained by a stale WORLD_VIEW");
+        assert_eq!(rebuilt, Some(Rebuilt::WorldView));
+        assert!(near_all(&fixed.world_view, &drawn.world_view));
+        assert_eq!(fixed.view_screen, drawn.view_screen);
+    }
+
+    #[test]
+    fn an_unexplained_world_screen_still_cuts() {
+        let mut cam = camera(0.4, 0.1, [30.0, 12.0, -80.0]);
+        // Skew no rigid camera or FOV change produces.
+        cam.world_screen[4] += 0.5 * cam.world_screen[0];
+        assert!(reconcile(&cam).is_none());
+
+        let interp = SharedInterpolator::default();
+        let t0 = Instant::now();
+        let dt = Duration::from_micros(16_667);
+        interp.on_tick(t0, cam, gameplay(), (0.0, 0.0), vec![]);
+        interp.on_tick(t0 + dt, cam, gameplay(), (0.0, 0.0), vec![]);
+        assert!(!interp.sample(t0 + dt + dt / 2, (0.0, 0.0)).active);
     }
 
     #[test]

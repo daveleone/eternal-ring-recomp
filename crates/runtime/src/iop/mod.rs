@@ -91,6 +91,21 @@ pub struct Iop {
     audio: Option<Arc<AudioBuffer>>,
     pending_audio: Vec<[i16; 2]>,
     logged: BTreeSet<(&'static str, u16)>,
+    debug: DebugStats,
+}
+
+/// `ER_AUDIO_DEBUG=1`: what the IOP did, reported once a second of IOP time.
+#[derive(Debug, Default)]
+struct DebugStats {
+    enabled: bool,
+    last_report: u64,
+    rpc_ok: u32,
+    rpc_timeout: u32,
+    /// Calls dropped because the server's thread was still in an earlier call.
+    rpc_busy: u32,
+    last_failed: Option<(u32, u32)>,
+    cd_reads: u32,
+    cd_errors: u32,
 }
 
 struct Module {
@@ -146,6 +161,10 @@ impl Default for Iop {
             audio: None,
             pending_audio: Vec::new(),
             logged: BTreeSet::new(),
+            debug: DebugStats {
+                enabled: std::env::var_os("ER_AUDIO_DEBUG").is_some_and(|v| v != "0"),
+                ..Default::default()
+            },
         }
     }
 }
@@ -156,6 +175,39 @@ impl Iop {
         let until = self.now + cycles;
         self.run_until(until, |_| false);
         self.flush_audio();
+        if self.debug.enabled && self.now - self.debug.last_report >= CLOCK_HZ {
+            self.debug.last_report = self.now;
+            self.report();
+        }
+    }
+
+    fn report(&mut self) {
+        let threads: Vec<String> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.state != State::Deleted)
+            .map(|(k, t)| {
+                let pc = if self.current == Some(k) { self.cpu.pc } else { t.cpu.pc };
+                format!("{}:p{}:{:?}@{}", k + 1, t.priority, t.state, self.module_at(pc))
+            })
+            .collect();
+        let d = &mut self.debug;
+        let failed = d.last_failed.map_or(String::new(), |(s, f)| format!(" last_failed=0x{s:X}#{f}"));
+        let line = format!(
+            "[audio] rpc ok={} timeout={} busy={}{failed} cd={}/{}err | {} | host_ring={} | threads {}",
+            d.rpc_ok,
+            d.rpc_timeout,
+            d.rpc_busy,
+            d.cd_reads,
+            d.cd_errors,
+            self.mem.spu2.debug_summary(),
+            self.audio.as_ref().map_or(0, |a| a.len()),
+            threads.join(" "),
+        );
+        let d = &mut self.debug;
+        (d.rpc_ok, d.rpc_timeout, d.rpc_busy, d.cd_reads, d.cd_errors) = (0, 0, 0, 0, 0);
+        eprintln!("{line}");
     }
 
     /// Runs until `done` or `until`; returns whether `done` became true.
@@ -369,6 +421,8 @@ impl Iop {
         };
         // Still in a call that did not answer.
         if self.threads[t].state != State::Rpc {
+            self.debug.rpc_busy += 1;
+            self.debug.last_failed = Some((server, function));
             return None;
         }
         self.mem.write_bytes(s.buffer, send);
@@ -389,9 +443,12 @@ impl Iop {
                 self.module_at(self.cpu.pc),
                 if self.irq.running.is_some() { "running" } else { "idle" }
             );
+            self.debug.rpc_timeout += 1;
+            self.debug.last_failed = Some((server, function));
             self.flush_audio();
             return None;
         }
+        self.debug.rpc_ok += 1;
         self.flush_audio();
         let at = self.reply.unwrap_or(0);
         Some(if at == 0 { Vec::new() } else { self.mem.read_bytes(at, receive_size as usize) })

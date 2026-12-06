@@ -114,6 +114,8 @@ pub struct Spu2 {
     regs: Box<[u16]>,
     cores: [Core; 2],
     irq: bool,
+    /// Loudest output sample since the last [`Spu2::debug_summary`].
+    peak: u16,
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +198,7 @@ impl Default for Spu2 {
             regs: vec![0; REGS].into_boxed_slice(),
             cores: Default::default(),
             irq: false,
+            peak: 0,
         }
     }
 }
@@ -348,7 +351,30 @@ impl Spu2 {
     pub fn step_sample(&mut self) -> [i16; 2] {
         let external = self.step_core(0, [0; 2]);
         let out = self.step_core(1, external);
-        [clamp16(out[0]) as i16, clamp16(out[1]) as i16]
+        let out = [clamp16(out[0]) as i16, clamp16(out[1]) as i16];
+        self.peak = self.peak.max(out[0].unsigned_abs()).max(out[1].unsigned_abs());
+        out
+    }
+
+    /// Per-core state for `ER_AUDIO_DEBUG`: voices playing, ATTR, master
+    /// volume, auto-DMA and queued input, then the output peak since last time.
+    pub fn debug_summary(&mut self) -> String {
+        let mut s = String::new();
+        for core in 0..2 {
+            let base = core as u32 * CORE;
+            let c = &self.cores[core];
+            let on = c.voices.iter().filter(|v| v.adsr.on()).count();
+            s += &format!(
+                "c{core}[on={on} attr={:04X} mvol=({},{}) adma={} in={}] ",
+                self.reg(base + ATTR),
+                c.mvol[0].level(),
+                c.mvol[1].level(),
+                u8::from(self.is_auto_dma(core)),
+                c.input.samples.len(),
+            );
+        }
+        s += &format!("peak={}", std::mem::take(&mut self.peak));
+        s
     }
 
     /// Whether a core's interrupt address has been touched since the last ask.

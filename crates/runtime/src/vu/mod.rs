@@ -264,8 +264,14 @@ impl Vu1 {
     /// vertex batch directly to the GPU `vs_vu1` vertex shader.
     fn try_gpu_vu1(&mut self, pc: usize, gif: &mut Gif, gs: &mut Gs, stats: bool) -> GpuVu1Outcome {
         let program = self.entries[pc];
+        let fallback = |reason: usize, sample: u64, resume: usize| {
+            if stats {
+                crate::fibers::add_vu1_gpu_fallback(reason, sample);
+            }
+            GpuVu1Outcome::Fallback(resume)
+        };
         if program == 0 {
-            return GpuVu1Outcome::Fallback(pc);
+            return fallback(0, 0xFFFF_0000_0000 | pc as u64, pc);
         }
         let p_addr = self.programs[usize::from(program - 1)].addr;
         let (variant, stride, setup_end, preamble_limit, cont_pc) = match (p_addr, pc) {
@@ -275,7 +281,7 @@ impl Vu1 {
             (0x200, 0x228 | 0x2A5) => (gs::Vu1Variant::Lit200, 4, None, 263, 0x2A5),
             (0x400, 0x400) => (gs::Vu1Variant::PointLit400, 4, Some(0x444), 263, 0x4DA),
             (0x400, 0x444 | 0x4DA) => (gs::Vu1Variant::PointLit400, 4, None, 263, 0x4DA),
-            _ => return GpuVu1Outcome::Fallback(pc),
+            _ => return fallback(0, (p_addr as u64) << 32 | pc as u64, pc),
         };
 
         // Run the tiny straight-line MSCAL set-up block on CPU so `vf` and `data[8..=11]`
@@ -309,7 +315,7 @@ impl Vu1 {
             || nreg != 3
             || (regs & 0xFFF) != 0x412
         {
-            return GpuVu1Outcome::Fallback(resume_pc);
+            return fallback(1, u64::from(tag[1]) << 32 | u64::from(tag[0]), resume_pc);
         }
         let fan_flag = (tag[3] & 1) != 0;
 
@@ -319,7 +325,7 @@ impl Vu1 {
         let pre_start = top + 256;
         let pre_cap = top + preamble_limit;
         if in_end > DATA_SIZE || in_end > pre_start || pre_cap > DATA_SIZE {
-            return GpuVu1Outcome::Fallback(resume_pc);
+            return fallback(2, (top as u64) << 32 | u64::from(n_verts), resume_pc);
         }
 
         // Validate that the preamble at TOP+256 is a bounded, idempotent A+D GIF packet
@@ -327,24 +333,24 @@ impl Vu1 {
         let mut cursor = pre_start;
         loop {
             if cursor >= pre_cap {
-                return GpuVu1Outcome::Fallback(resume_pc);
+                return fallback(3, 0xC0FF_0000_0000 | (cursor - pre_start) as u64, resume_pc);
             }
             let ptag = self.data[cursor];
             let p_nloop = (ptag[0] & 0x7FFF) as usize;
             let p_eop = (ptag[0] >> 15) & 1 != 0;
-            let p_pre = (ptag[1] >> 14) & 1 != 0;
             let p_flg = (ptag[1] >> 26) & 3;
             let p_nreg = match (ptag[1] >> 28) & 0xF {
                 0 => 16usize,
                 n => n as usize,
             };
             let p_reg0 = ptag[2] & 0xF;
-            if p_pre || p_flg != 0 || (p_nloop > 0 && (p_nreg != 1 || p_reg0 != 0xE)) {
-                return GpuVu1Outcome::Fallback(resume_pc);
+            // PRE only writes the tag's PRIM field, which the batch's own tag overwrites.
+            if p_flg != 0 || (p_nloop > 0 && (p_nreg != 1 || p_reg0 != 0xE)) {
+                return fallback(3, u64::from(ptag[1]) << 32 | u64::from(ptag[0]), resume_pc);
             }
             let next = cursor + 1 + p_nloop;
             if next > pre_cap {
-                return GpuVu1Outcome::Fallback(resume_pc);
+                return fallback(3, 0x0E0D_0000_0000 | p_nloop as u64, resume_pc);
             }
             for q in &self.data[(cursor + 1)..next] {
                 let reg_id = (q[2] & 0xFF) as u8;
@@ -359,7 +365,7 @@ impl Vu1 {
                         | gs::reg::SIGNAL
                         | gs::reg::FINISH
                 ) {
-                    return GpuVu1Outcome::Fallback(resume_pc);
+                    return fallback(3, 0x0AD0_0000_0000 | u64::from(reg_id), resume_pc);
                 }
             }
             cursor = next;
@@ -469,7 +475,7 @@ impl Vu1 {
             }
             GpuVu1Outcome::Handled
         } else {
-            GpuVu1Outcome::Fallback(resume_pc)
+            fallback(4, prim, resume_pc)
         }
     }
 
