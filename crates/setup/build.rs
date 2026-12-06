@@ -11,15 +11,4 @@ fn main() {
         println!("cargo::rustc-cfg=has_embedded_game_exe");
         println!("cargo::rustc-env=ER_EMBEDDED_GAME_EXE={}", p.canonicalize().unwrap_or(p).display());
     }
-
-    #[cfg(windows)]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon.ico");
-        if icon.exists() {
-            println!("cargo::rerun-if-changed={}", icon.display());
-            let mut res = winresource::WindowsResource::new();
-            res.set_icon(icon.to_str().unwrap());
-            res.compile().expect("embedding Windows icon resource");
-        }
-    }
 }

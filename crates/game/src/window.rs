@@ -345,15 +345,8 @@ impl ApplicationHandler<Wake> for App {
             return;
         }
         let display = self.config.snapshot().display;
-        let icon = winit::window::Icon::from_rgba(
-            include_bytes!("../../../assets/icon_64.rgba").to_vec(),
-            64,
-            64,
-        )
-        .ok();
         let mut attributes = Window::default_attributes()
             .with_title(TITLE)
-            .with_window_icon(icon)
             .with_inner_size(LogicalSize::new(display.window_width, display.window_height));
         if display.fullscreen {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));

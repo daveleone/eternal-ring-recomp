@@ -25,11 +25,8 @@ const BAR_TRACK: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
 const OK: Color32 = Color32::from_rgb(0x74, 0xC9, 0x8A);
 const ERR: Color32 = Color32::from_rgb(0xE8, 0x62, 0x5C);
 const WARN: Color32 = Color32::from_rgb(0xEB, 0xB8, 0x4E);
-const GEM: Color32 = Color32::from_rgb(0x9C, 0x88, 0xFF);
 const CTRL_HOVER: Color32 = Color32::from_rgb(0x22, 0x22, 0x28);
 const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
-
-const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
 
 enum IsoState {
     Empty,
@@ -641,7 +638,8 @@ impl eframe::App for SetupApp {
             }
         }
 
-        // Crisp 1px outer frame around the borderless window when not maximized.
+        // On Windows, DWM draws the native rounded border & shadow.
+        #[cfg(not(windows))]
         if !is_maximized {
             let screen = ctx.screen_rect();
             ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win_border")))
@@ -676,11 +674,9 @@ fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            // Left: mini vector ring icon + "Setup"
-            let icon_center = Pos2::new(bar_rect.min.x + 22.0, bar_rect.center().y + 1.0);
-            paint_mini_ring_icon(ui.painter(), icon_center);
+            // Left: window title
             ui.painter().text(
-                Pos2::new(bar_rect.min.x + 36.0, bar_rect.center().y),
+                Pos2::new(bar_rect.min.x + 16.0, bar_rect.center().y),
                 Align2::LEFT_CENTER,
                 "Setup",
                 FontId::proportional(12.5),
@@ -759,15 +755,6 @@ fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
-}
-
-fn paint_mini_ring_icon(painter: &egui::Painter, center: Pos2) {
-    painter.circle_stroke(Pos2::new(center.x, center.y + 1.0), 5.2, Stroke::new(1.7_f32, GOLD));
-    let top = Pos2::new(center.x, center.y - 6.8);
-    let right = Pos2::new(center.x + 2.4, center.y - 4.0);
-    let bottom = Pos2::new(center.x, center.y - 1.2);
-    let left = Pos2::new(center.x - 2.4, center.y - 4.0);
-    painter.add(egui::Shape::convex_polygon(vec![top, right, bottom, left], GEM, Stroke::NONE));
 }
 
 fn handle_frameless_resize(ctx: &egui::Context) {
@@ -1074,16 +1061,52 @@ fn open_folder(dir: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn apply_windows_round_corners(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    // COLORREF is 0x00BBGGRR -> matches #2A2A30
+    const BORDER_COLORREF: u32 = 0x0030_2A2A;
+
+    if let Ok(handle) = cc.window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = win32.hwnd.get() as *mut c_void;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&DWMWCP_ROUND as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&BORDER_COLORREF as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
 pub fn run_gui(initial_iso: Option<PathBuf>, initial_out: Option<PathBuf>) -> anyhow::Result<()> {
-    let icon = Arc::new(egui::IconData {
-        rgba: ICON_64_RGBA.to_vec(),
-        width: 64,
-        height: 64,
-    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Setup")
-            .with_icon(icon)
             .with_decorations(false)
             .with_inner_size([660.0, 560.0])
             .with_min_inner_size([520.0, 440.0])
@@ -1094,6 +1117,8 @@ pub fn run_gui(initial_iso: Option<PathBuf>, initial_out: Option<PathBuf>) -> an
         "Setup",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            apply_windows_round_corners(cc);
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = BG;
             visuals.window_fill = BG;
