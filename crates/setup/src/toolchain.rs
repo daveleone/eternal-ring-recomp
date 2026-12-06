@@ -159,6 +159,7 @@ pub fn ensure_compiler(
 }
 
 fn find_working_clang(cache_dir: &Path) -> Option<PathBuf> {
+    #[allow(unused_mut)]
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from("clang")];
     #[cfg(windows)]
     {
