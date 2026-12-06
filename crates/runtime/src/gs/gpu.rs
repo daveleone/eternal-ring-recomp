@@ -330,6 +330,16 @@ struct CachedTexture {
     in_flight_flush: u64,
     /// Whether mip levels `1..` match the current level-0 pixels.
     mips_valid: bool,
+    /// `frame_clock` when its pages last changed under it and it was decoded again.
+    last_rebuild: Option<u64>,
+}
+
+impl CachedTexture {
+    /// Rebuilt on consecutive frames (an animated texture): mip chains are
+    /// skipped until it settles, instead of regenerating them every frame.
+    fn volatile(&self, frame_clock: u64) -> bool {
+        self.last_rebuild.is_some_and(|f| f + 2 > frame_clock)
+    }
 }
 
 struct PendingMip {
@@ -3286,7 +3296,8 @@ impl GpuGs {
                 }
             };
             if valid {
-                if !need_mips || entry.mips_valid || full_mips <= 1 {
+                let settling = entry.res.texture.mip_level_count() == 1 && entry.volatile(self.frame_clock);
+                if !need_mips || entry.mips_valid || full_mips <= 1 || settling {
                     entry.last_used = self.frame_clock;
                     entry.in_flight_flush = self.flush_serial;
                     return (entry.res.id, entry.res.bind_group.clone());
@@ -3337,11 +3348,10 @@ impl GpuGs {
 
             // Stale entry: if an earlier un-flushed draw (or a recently recorded replay frame)
             // still binds `entry.res`, swap in a pooled texture instead of overwriting in place.
-            let want_mips = if need_mips || (self.anisotropy > 1 && entry.res.texture.mip_level_count() > 1) {
-                full_mips
-            } else {
-                1
-            };
+            let volatile = entry.volatile(self.frame_clock);
+            entry.last_rebuild = Some(self.frame_clock);
+            let wants_mips = need_mips || (self.anisotropy > 1 && entry.res.texture.mip_level_count() > 1);
+            let want_mips = if wants_mips && !volatile { full_mips } else { 1 };
             let in_use = entry.in_flight_flush == self.flush_serial
                 || (self.record_replay && entry.last_used + 2 > self.frame_clock);
             let need_swap = in_use || entry.res.texture.mip_level_count() != want_mips;
@@ -3435,6 +3445,7 @@ impl GpuGs {
                 last_used: self.frame_clock,
                 in_flight_flush: self.flush_serial,
                 mips_valid,
+                last_rebuild: None,
             },
         );
         out
@@ -5949,6 +5960,41 @@ mod tests {
         assert_eq!(hw.gpu.as_ref().unwrap().pending_mips.len(), 1, "upgraded texture queues batched mip pass");
         let frame = hw.display().unwrap().pixels;
         assert_grey(&frame, REPEAT_MIN, 4, "lazily mipmapped minified sprite");
+    }
+
+    #[test]
+    fn textures_rewritten_every_frame_skip_mips_until_they_settle() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+        hw.set_gpu_anisotropy(16);
+        setup_64x64(&mut hw);
+        let pending_mips = |hw: &Gs| hw.gpu.as_ref().unwrap().pending_mips.len();
+
+        // Frames 1 and 2: built, then rebuilt once (a one-off change keeps its mips).
+        for _ in 0..2 {
+            upload_checkerboard(&mut hw);
+            draw_checker(&mut hw, REPEAT_MIN, 4, 32, 0, true);
+            assert_eq!(cached_mip_levels(&hw), vec![5]);
+            assert_eq!(pending_mips(&hw), 1);
+            hw.display_texture().unwrap();
+        }
+        // Frame 3: rebuilt again right after: animated, so no mip chain this frame.
+        upload_checkerboard(&mut hw);
+        draw_checker(&mut hw, REPEAT_MIN, 4, 32, 0, true);
+        draw_checker(&mut hw, REPEAT_MIN, 4, 32, 0, true);
+        assert_eq!(cached_mip_levels(&hw), vec![1], "an animated texture skips its mip chain");
+        assert_eq!(pending_mips(&hw), 0, "and queues no mip passes, even drawn twice");
+        hw.display_texture().unwrap();
+        hw.display_texture().unwrap();
+
+        // Unchanged for two frames: settled, so it gets its mips back.
+        draw_checker(&mut hw, REPEAT_MIN, 4, 32, 0, true);
+        assert_eq!(cached_mip_levels(&hw), vec![5], "a settled texture is mipmapped again");
+        assert_eq!(pending_mips(&hw), 1);
+        assert_grey(&hw.display().unwrap().pixels, REPEAT_MIN, 4, "settled texture is mipmapped");
     }
 
     #[test]
