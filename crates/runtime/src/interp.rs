@@ -7,9 +7,11 @@
 //! provenance, which reprojects it for the moment the frame is shown:
 //!
 //! - [`PROV_2D`]: identity (HUD, menus).
-//! - [`PROV_CAMERA`]: `WS_render * WS_N^-1` (static world, sky, other 3D).
+//! - [`PROV_CAMERA`]: `WS_render * WS_N^-1` (static world, other 3D).
 //! - [`PROV_VIEW`]: identity (camera-attached depth-tested 3D viewmodels such
 //!   as the player's first-person arm and sword).
+//! - [`PROV_SKY`]: the outdoor sky disc, built in camera space; moved on screen
+//!   as the game would move it for the shown yaw and pitch.
 //! - `PROV_OBJECT_BASE + i`: `WS_render * M_alpha * M_N^-1 * WS_N^-1` for the
 //!   `i`-th object or part matrix captured during tick N.
 //!
@@ -38,8 +40,10 @@ pub const PROV_CAMERA: u32 = 1;
 /// Distinct from [`PROV_2D`] so GPU fallback provenance for depth-tested draws
 /// never reclassifies it as [`PROV_CAMERA`].
 pub const PROV_VIEW: u32 = 2;
+/// The outdoor sky disc drawn by `0x0010AAA0` ([`sky_correction`]).
+pub const PROV_SKY: u32 = 3;
 /// First per-object / per-part provenance.
-pub const PROV_OBJECT_BASE: u32 = 3;
+pub const PROV_OBJECT_BASE: u32 = 4;
 
 /// Player's first-person arm & sword object (glued to the camera each tick and
 /// kicked via `0x00107BF8` with a depth-biased copy of `WORLD_SCREEN`).
@@ -53,6 +57,17 @@ const WORLD_VIEW: u32 = 0x001F_F180;
 const WORLD_SCREEN: u32 = 0x001F_F200;
 const CAMERA_PITCH: u32 = 0x001F_F350;
 const CAMERA_YAW: u32 = 0x001F_F354;
+
+/// The sky disc's view-space offset (`0x003541A0`): it sits `SKY_Z` ahead and
+/// `SKY_Y` along view Y, lifted by `SKY_Z * sin(pitch)` (`0x0010DD30`).
+const SKY_Y: f64 = -160_000.0;
+const SKY_Z: f64 = 32_768.0;
+/// Current map (`gp - 21324`) and the per-map table whose word at `+12` is how
+/// many pixels `0x0010AAA0` shifts the sky up (`0x0010AB44`).
+const GP_MAP_ID: u32 = (-21324i32) as u32;
+const MAP_TABLE: u32 = 0x001F_5910;
+const MAP_STRIDE: u32 = 32;
+const MAP_SKY_SHIFT: u32 = 12;
 
 /// Object fields read at a VU1 kick.
 const OBJ_PART_COUNT: u32 = 4;
@@ -161,7 +176,7 @@ impl CameraSnap {
 }
 
 /// What the runtime knows about a tick besides its camera.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TickSignals {
     /// The player controls the camera: look may be shown ahead of the game.
     pub gameplay: bool,
@@ -173,6 +188,8 @@ pub struct TickSignals {
     pub loading: bool,
     /// Any other discontinuity the caller knows of.
     pub cut: bool,
+    /// The sky disc was drawn, shifted up this many pixels.
+    pub sky_shift: Option<f32>,
 }
 
 impl TickSignals {
@@ -192,6 +209,7 @@ pub struct DrawCapture {
     objects: Vec<(ObjectKey, u64, [f32; 16], u32)>,
     by_key: HashMap<ObjectKey, u32>,
     part_addrs: HashMap<u32, u32>,
+    sky_shift: Option<f32>,
 }
 
 impl Default for DrawCapture {
@@ -202,6 +220,7 @@ impl Default for DrawCapture {
             objects: Vec::new(),
             by_key: HashMap::new(),
             part_addrs: HashMap::new(),
+            sky_shift: None,
         }
     }
 }
@@ -240,6 +259,12 @@ impl DrawCapture {
         self.by_key.clear();
         self.part_addrs.clear();
         self.current = PROV_CAMERA;
+        self.sky_shift = None;
+    }
+
+    /// Pixels the sky disc drawn this tick is shifted up, if it was drawn.
+    pub fn sky_shift(&self) -> Option<f32> {
+        self.sky_shift
     }
 
     /// This tick's slots: `(key, generation, matrix, provenance)`, provenance
@@ -330,6 +355,23 @@ pub fn vu1_kick_view(ctx: &mut Ctx, rt: &mut Runtime) {
     if packet != 0 && packet == arm_packet {
         rt.interp_capture.record_view_kick(&rt.mem, VIEW_ARM_OBJ);
     }
+}
+
+/// Entry to `0x0010AAA0`, which draws the sky disc over GIF path 3.
+pub fn sky_draw(ctx: &mut Ctx, rt: &mut Runtime) {
+    if !rt.interp_capture.enabled {
+        return;
+    }
+    let gp = ctx.gpr[crate::ctx::reg::GP].lo as u32;
+    let map = rt.mem.read32(gp.wrapping_add(GP_MAP_ID));
+    let shift = if map < 256 { rt.mem.read32(MAP_TABLE + map * MAP_STRIDE + MAP_SKY_SHIFT) as i32 } else { 0 };
+    rt.interp_capture.sky_shift = Some(shift as f32);
+    rt.gs.set_gpu_provenance(PROV_SKY);
+}
+
+/// The frame loop's next call after the opaque pass that ends with the sky.
+pub fn sky_drawn(_ctx: &mut Ctx, rt: &mut Runtime) {
+    rt.gs.set_gpu_provenance(PROV_2D);
 }
 
 /// The interpolator, shared between the game thread (ticks) and the presenter (samples).
@@ -540,9 +582,12 @@ struct Tick {
     inactive: Option<&'static str>,
     /// Tick N-1's pose, when it can be interpolated from.
     prev_pose: Option<Pose>,
+    /// Tick N-1's `(yaw, pitch)` when its pose is `prev_pose`.
+    prev_look: Option<(f64, f64)>,
     slots: Vec<Slot>,
     matrices: HashMap<ObjectKey, (u64, M4)>,
     gameplay: bool,
+    sky_shift: Option<f32>,
     frame: Option<(Arc<RecordedFrame>, f32)>,
 }
 
@@ -604,6 +649,7 @@ impl Interpolator {
         }
 
         let mut prev_pose = None;
+        let mut prev_look = None;
         let usable_prev = prev
             .as_ref()
             .filter(|p| p.inactive.is_none() && gap.is_some_and(|g| g <= MAX_TICK_GAP) && inactive.is_none());
@@ -618,6 +664,7 @@ impl Interpolator {
                 inactive = Some("camera snapped round");
             } else {
                 prev_pose = Some(p_pose);
+                prev_look = Some((f64::from(p.cam.yaw), f64::from(p.cam.pitch)));
                 let dyaw = wrap_angle(f64::from(cam.yaw) - f64::from(p.cam.yaw));
                 let dpitch = f64::from(cam.pitch) - f64::from(p.cam.pitch);
                 let residual = self.calibration.observe(&p_pose.r, &pose.r, dyaw, dpitch);
@@ -677,9 +724,11 @@ impl Interpolator {
             vs_inv,
             inactive,
             prev_pose,
+            prev_look,
             slots,
             matrices,
             gameplay: signals.gameplay,
+            sky_shift: signals.sky_shift,
             frame,
         });
         self.last_lead = None;
@@ -718,6 +767,17 @@ impl Interpolator {
         };
         // The render camera relative to tick N's, in N's view space:
         // `view_render = turn * view_N + turn * R_N * (pos_N - pos_render)`.
+        let (yaw, pitch) = (f64::from(tick.cam.yaw), f64::from(tick.cam.pitch));
+        let sky_look = if lead_yaw.is_some() || lead_pitch.is_some() {
+            (dyaw, dpitch)
+        } else {
+            tick.prev_look
+                .map_or((0.0, 0.0), |(py, pp)| ((1.0 - alpha) * wrap_angle(py - yaw), (1.0 - alpha) * (pp - pitch)))
+        };
+        let sky = tick
+            .sky_shift
+            .and_then(|shift| sky_correction(&tick.vs, f64::from(shift), pitch, sky_look.0, sky_look.1))
+            .map_or(IDENTITY, |m| to_mat4(&m));
         let turn = if lead_yaw.is_some() || lead_pitch.is_some() {
             self.last_lead = Some((dyaw, dpitch));
             look_delta(&pose.r, lead_yaw.unwrap_or(0.0) * dyaw, lead_pitch.unwrap_or(0.0) * dpitch)
@@ -740,6 +800,7 @@ impl Interpolator {
         matrices.push(IDENTITY);
         matrices.push(camera);
         matrices.push(IDENTITY);
+        matrices.push(sky);
         for slot in &tick.slots {
             let (Some(prev), Some(inv)) = (slot.prev, slot.inv) else {
                 matrices.push(camera);
@@ -765,6 +826,47 @@ impl Interpolator {
         self.cur = None;
         self.last_lead = None;
     }
+}
+
+/// Moves the sky disc on screen from tick N's look to `(yaw + dyaw, pitch + dpitch)`.
+///
+/// `0x0010DC60` places the disc's points `q` in view space at
+/// `(Rz(yaw / 4) q + (0, ty(pitch)), SKY_Z)`, `ty = SKY_Y + SKY_Z sin(pitch)`,
+/// so on screen (`ViewScreen` is perspective, and the disc lies at one depth)
+/// it maps through the affine `s = A (R q + (0, ty)) + o`. `0x0010AAA0` then
+/// draws it `shift` pixels higher. Changing the look rolls `R q` by `dyaw / 4`
+/// and moves `ty`, which in screen space is another affine map.
+fn sky_correction(vs: &M4, shift: f64, pitch: f64, dyaw: f64, dpitch: f64) -> Option<M4> {
+    if dyaw == 0.0 && dpitch == 0.0 {
+        return None;
+    }
+    let w0 = vs[3][2] * SKY_Z + vs[3][3];
+    if vs[3][0].abs() > 1e-9 || vs[3][1].abs() > 1e-9 || w0.abs() < 1e-9 {
+        return None;
+    }
+    let a = [[vs[0][0] / w0, vs[0][1] / w0], [vs[1][0] / w0, vs[1][1] / w0]];
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let a_inv = [[a[1][1] / det, -a[0][1] / det], [-a[1][0] / det, a[0][0] / det]];
+    let o = [(vs[0][2] * SKY_Z + vs[0][3]) / w0, (vs[1][2] * SKY_Z + vs[1][3]) / w0];
+    let (sn, cs) = (0.25 * dyaw).sin_cos();
+    let r = [[cs, -sn], [sn, cs]];
+    let mul = |x: &[[f64; 2]; 2], y: &[[f64; 2]; 2]| -> [[f64; 2]; 2] {
+        std::array::from_fn(|i| std::array::from_fn(|j| x[i][0] * y[0][j] + x[i][1] * y[1][j]))
+    };
+    let apply = |x: &[[f64; 2]; 2], v: [f64; 2]| [x[0][0] * v[0] + x[0][1] * v[1], x[1][0] * v[0] + x[1][1] * v[1]];
+    let ar = mul(&a, &r);
+    let b = mul(&ar, &a_inv);
+    let ty = |p: f64| SKY_Y + SKY_Z * p.sin();
+    // s_true = s_drawn + (0, shift); s' = B (s_true - o) + o + A (0, ty') - A R (0, ty).
+    let b_shift = apply(&b, [-o[0], shift - o[1]]);
+    let from = apply(&ar, [0.0, ty(pitch)]);
+    let to = apply(&a, [0.0, ty(pitch + dpitch)]);
+    let t: [f64; 2] = std::array::from_fn(|i| b_shift[i] + o[i] - from[i] + to[i] - if i == 1 { shift } else { 0.0 });
+    let m = [[b[0][0], b[0][1], 0.0, t[0]], [b[1][0], b[1][1], 0.0, t[1]], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    m.iter().flatten().all(|v| v.is_finite()).then_some(m)
 }
 
 /// Which factor [`reconcile`] rebuilt from `WORLD_SCREEN`.
@@ -1247,7 +1349,7 @@ mod tests {
         interp.on_tick(t0 + Duration::from_millis(16), cam, gameplay(), (0.0, 0.0), vec![]);
         let fc = interp.sample(t0 + Duration::from_millis(24), (0.0, 0.0));
         assert!(fc.active);
-        assert_eq!(fc.matrices, vec![IDENTITY, IDENTITY, IDENTITY]);
+        assert_eq!(fc.matrices, vec![IDENTITY; PROV_OBJECT_BASE as usize]);
         assert_eq!((fc.az, fc.cz), (cam.az(), cam.cz()));
         assert!((fc.cz - cam.view_screen[10]).abs() < 1e-3 && cam.view_screen[11] == 1.0);
     }
@@ -1520,5 +1622,28 @@ mod tests {
         assert_eq!(fc.matrix(PROV_VIEW), &IDENTITY);
         assert_eq!(fc.matrix(99)[3][3], 2.0);
         assert_eq!(fc.matrices.len(), PROV_OBJECT_BASE as usize + 1);
+    }
+
+    #[test]
+    fn sky_correction_moves_the_disc_as_the_game_would() {
+        // A PS2-style ViewScreen: scrz 512, centre (2048, 2048), w = view z.
+        let vs: M4 =
+            [[512.0, 0.0, 2048.0, 0.0], [0.0, 480.0, 2048.0, 0.0], [0.0, 0.0, -100.0, 1.0e7], [0.0, 0.0, 1.0, 0.0]];
+        let shift = 37.0;
+        let drawn = |yaw: f64, pitch: f64, q: [f64; 2]| {
+            let (sn, cs) = (0.25 * (yaw + std::f64::consts::PI)).sin_cos();
+            let p = [cs * q[0] - sn * q[1], sn * q[0] + cs * q[1] + SKY_Y + SKY_Z * pitch.sin(), SKY_Z, 1.0];
+            let c: [f64; 4] = std::array::from_fn(|r| (0..4).map(|k| vs[r][k] * p[k]).sum());
+            [c[0] / c[3], c[1] / c[3] - shift]
+        };
+        let (yaw, pitch, dyaw, dpitch) = (2.9, -0.3, 0.45, 0.2);
+        let m = sky_correction(&vs, shift, pitch, dyaw, dpitch).expect("a correction");
+        for q in [[0.0, 0.0], [64000.0, -20000.0], [-90000.0, 150000.0], [120000.0, 120000.0]] {
+            let s = drawn(yaw, pitch, q);
+            let want = drawn(yaw + dyaw, pitch + dpitch, q);
+            let got: [f64; 4] = std::array::from_fn(|r| m[r][0] * s[0] + m[r][1] * s[1] + m[r][3]);
+            assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{q:?}: {got:?} vs {want:?}");
+        }
+        assert!(sky_correction(&vs, shift, pitch, 0.0, 0.0).is_none());
     }
 }

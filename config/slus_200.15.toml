@@ -218,3 +218,18 @@ before = true
 address = 0x00107BF8
 runtime = "vu1_kick_view"
 before = true
+
+# Outdoor sky: a textured disc built in camera space (`0x0010DC60`) that only
+# rolls with a quarter of the yaw and rises with pitch, sent over GIF path 3
+# by `0x0010AAA0` at the end of the opaque pass. Its draws get `PROV_SKY` so
+# high-refresh replay moves the disc as the game would instead of turning it
+# like world geometry. `0x001640C8` is the frame loop's next call.
+[[hook]]
+address = 0x0010AAA0
+runtime = "sky_draw"
+before = true
+
+[[hook]]
+address = 0x001640C8
+runtime = "sky_drawn"
+before = true

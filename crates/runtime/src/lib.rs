@@ -339,6 +339,7 @@ impl Runtime {
         interp::TickSignals {
             gameplay: self.player.in_gameplay(),
             menu: pc_menu || player::menu_open(&self.mem),
+            sky_shift: self.interp_capture.sky_shift(),
             ..interp::TickSignals::default()
         }
     }

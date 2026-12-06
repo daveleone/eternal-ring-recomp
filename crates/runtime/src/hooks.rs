@@ -29,6 +29,8 @@ const HOOKS: &[(&str, Hook)] = &[
     ("vu1_kick_lit", interp::vu1_kick_lit),
     ("vu1_kick_basic", interp::vu1_kick_basic),
     ("vu1_kick_view", interp::vu1_kick_view),
+    ("sky_draw", interp::sky_draw),
+    ("sky_drawn", interp::sky_drawn),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {
