@@ -176,6 +176,66 @@ impl HudAspectPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FpsLimit {
+    #[serde(rename = "60")]
+    Fps60,
+    #[serde(rename = "120")]
+    Fps120,
+    #[serde(rename = "144")]
+    Fps144,
+    #[serde(rename = "165")]
+    Fps165,
+    #[serde(rename = "240")]
+    Fps240,
+    #[default]
+    #[serde(rename = "uncapped")]
+    Uncapped,
+}
+
+impl FpsLimit {
+    pub const ALL: [FpsLimit; 6] =
+        [Self::Fps60, Self::Fps120, Self::Fps144, Self::Fps165, Self::Fps240, Self::Uncapped];
+
+    pub fn target_fps(self) -> Option<u32> {
+        match self {
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+            Self::Fps144 => Some(144),
+            Self::Fps165 => Some(165),
+            Self::Fps240 => Some(240),
+            Self::Uncapped => None,
+        }
+    }
+
+    pub fn allows_high_fps(self) -> bool {
+        self != Self::Fps60
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+            Self::Fps144 => "144 FPS",
+            Self::Fps165 => "165 FPS",
+            Self::Fps240 => "240 FPS",
+            Self::Uncapped => "Uncapped",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "60" | "60fps" => Some(Self::Fps60),
+            "120" | "120fps" => Some(Self::Fps120),
+            "144" | "144fps" => Some(Self::Fps144),
+            "165" | "165fps" => Some(Self::Fps165),
+            "240" | "240fps" => Some(Self::Fps240),
+            "0" | "uncapped" | "unlimited" | "max" | "auto" => Some(Self::Uncapped),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayConfig {
@@ -191,6 +251,7 @@ pub struct DisplayConfig {
     pub anisotropy: Anisotropy,
     pub sharp_filter: bool,
     pub vsync: bool,
+    pub fps_limit: FpsLimit,
     pub show_fps: bool,
 }
 
@@ -208,6 +269,7 @@ impl Default for DisplayConfig {
             anisotropy: Anisotropy::Off,
             sharp_filter: false,
             vsync: true,
+            fps_limit: FpsLimit::Uncapped,
             show_fps: false,
         }
     }
@@ -781,6 +843,9 @@ impl Config {
                 _ => {}
             }
         }
+        if let Some(limit) = var("ER_FPS_LIMIT").as_deref().and_then(FpsLimit::parse) {
+            self.display.fps_limit = limit;
+        }
         match var("ER_CLASSIC_CONTROLS").as_deref().map(str::trim) {
             Some("1") => self.controls.modern = false,
             Some("0") => self.controls.modern = true,
@@ -975,6 +1040,7 @@ mod tests {
         config.display.anti_aliasing = AntiAliasing::Msaa4xFxaa;
         config.display.anisotropy = Anisotropy::X8;
         config.display.vsync = false;
+        config.display.fps_limit = FpsLimit::Fps144;
         config.display.res_scale = 3;
         config.controls.mouse_sensitivity = 0.2;
         config.controls.invert_stick_y = true;
@@ -998,6 +1064,7 @@ mute_in_background = true"
         assert!(text.contains("anti_aliasing = \"msaa4x+fxaa\""), "{text}");
         assert!(text.contains("anisotropy = \"8x\""), "{text}");
         assert!(text.contains("vsync = false\n"), "{text}");
+        assert!(text.contains("fps_limit = \"144\"\n"), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
         assert!(text.contains("rumble = false\n"), "{text}");
         assert!(text.contains("button_prompts = \"kbm\"\n"), "{text}");
@@ -1055,6 +1122,7 @@ mute_in_background = true"
             ("ER_FOV", "1.25"),
             ("ER_ANISOTROPY", "16x"),
             ("ER_VSYNC", "off"),
+            ("ER_FPS_LIMIT", "120"),
             ("ER_RES_SCALE", "3"),
             ("ER_CLASSIC_CONTROLS", "1"),
             ("ER_MOUSE_SENSITIVITY", "9"),
@@ -1065,6 +1133,7 @@ mute_in_background = true"
         assert_eq!(config.display.fov_scale, 1.25);
         assert_eq!(config.display.anisotropy, Anisotropy::X16);
         assert!(!config.display.vsync);
+        assert_eq!(config.display.fps_limit, FpsLimit::Fps120);
         assert_eq!(config.display.res_scale, 3);
         assert!(!config.controls.modern);
         assert_eq!(config.controls.mouse_sensitivity, 3.0);

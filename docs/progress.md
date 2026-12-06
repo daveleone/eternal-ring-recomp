@@ -408,3 +408,18 @@
   thin LTO, high-resolution Windows waitable-timer vsync sleeping (including
   `sceGsSyncV`'s direct `INTC_STAT` poll loop), and `ER_GS_STATS=1` frame
   profiling telemetry
+- [x] High-FPS interpolated rendering (`60` / `120` / `144` / `165` / `240` /
+  `Uncapped` Hz at 60 Hz simulation speed, `ER_FPS_LIMIT`, PC Options Display →
+  Frame Rate): decouples GPU presentation from the 60 Hz EE simulation via
+  `RecordedFrame` and `SceneReplayer` (`crates/runtime/src/gs/gpu.rs`),
+  reprojecting 3D draws in homogeneous clip space with per-camera (`PROV_CAMERA`)
+  and per-object/part (`PROV_OBJECT_BASE + i`) correction matrices while keeping
+  2D HUD/menus (`PROV_2D`) fixed (`crates/runtime/src/interp.rs`, `dmac.rs`,
+  `vif.rs`, `hooks.rs`, `config/slus_200.15.toml`); adds zero-latency mouse-look
+  lead (`Steering::peek_look()` / atomic `LookState` in `player.rs`) with
+  auto-calibrated yaw/pitch sign, turn-rate angular culling guard in
+  `frustum.rs`, single-flip-per-vblank `DISPFB`/`DISPLAY` gating in
+  `registers.rs` (ignoring Eternal Ring's secondary `db2` swap), stale-frame
+  rejection, `ER_INTERP_DEBUG=1` diagnostics, and resilient Windows cursor
+  confinement across resize/move/fullscreen/focus transitions (`controls.rs`,
+  `window.rs`)

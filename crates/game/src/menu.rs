@@ -11,8 +11,8 @@
 //! sprites; until then, and in tests, the built-in drawing stands in.
 
 use crate::config::{
-    Action, Anisotropy, AntiAliasing, AspectPreset, Config, HudAspectPreset, InputCode, MouseBtn, PromptStyle,
-    SharedConfig, input_label,
+    Action, Anisotropy, AntiAliasing, AspectPreset, Config, FpsLimit, HudAspectPreset, InputCode, MouseBtn,
+    PromptStyle, SharedConfig, input_label,
 };
 use crate::game_art::{self, GameArt, Image, Sprite};
 use crate::menu_font::{GLYPH_H, GLYPH_W, glyph};
@@ -99,6 +99,7 @@ enum RowKind {
     AnisotropicFiltering,
     SharpFilter,
     Vsync,
+    FpsLimit,
     ShowFps,
     ResetDisplay,
     ControlScheme,
@@ -129,6 +130,7 @@ const DISPLAY_ROWS: &[RowKind] = &[
     RowKind::AnisotropicFiltering,
     RowKind::SharpFilter,
     RowKind::Vsync,
+    RowKind::FpsLimit,
     RowKind::ShowFps,
     RowKind::ResetDisplay,
 ];
@@ -574,6 +576,13 @@ impl OptionsMenu {
                     cfg.display.vsync = !cfg.display.vsync;
                 });
             }
+            RowKind::FpsLimit => {
+                self.config.update(|cfg| {
+                    let cur = FpsLimit::ALL.iter().position(|&f| f == cfg.display.fps_limit).unwrap_or(0);
+                    let next = cycle_index(cur, FpsLimit::ALL.len(), dir);
+                    cfg.display.fps_limit = FpsLimit::ALL[next];
+                });
+            }
             RowKind::ShowFps => {
                 self.config.update(|cfg| {
                     cfg.display.show_fps = !cfg.display.show_fps;
@@ -756,6 +765,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::AnisotropicFiltering => "Anisotropic Filtering",
         RowKind::SharpFilter => "Scaling Filter",
         RowKind::Vsync => "VSync",
+        RowKind::FpsLimit => "Frame Rate",
         RowKind::ShowFps => "FPS Counter",
         RowKind::ResetDisplay => "Reset Display Defaults",
         RowKind::ControlScheme => "Control Scheme",
@@ -805,6 +815,7 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::AnisotropicFiltering => ValueWidget::Stepper(cfg.display.anisotropy.label().into()),
         RowKind::SharpFilter => ValueWidget::Pair("Smooth", "Sharp", cfg.display.sharp_filter),
         RowKind::Vsync => ValueWidget::OnOff(cfg.display.vsync),
+        RowKind::FpsLimit => ValueWidget::Stepper(cfg.display.fps_limit.label().into()),
         RowKind::ShowFps => ValueWidget::OnOff(cfg.display.show_fps),
         RowKind::ResetDisplay => ValueWidget::Action("Confirm"),
         RowKind::ControlScheme => ValueWidget::Pair("Classic", "Modern", cfg.controls.modern),
@@ -883,6 +894,14 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         RowKind::Vsync => (
             if cfg.display.vsync { "[ON]".into() } else { "[OFF]".into() },
             "Syncs window frames with your monitor refresh.",
+        ),
+        RowKind::FpsLimit => (
+            format!("[{}]", cfg.display.fps_limit.label()),
+            match cfg.display.fps_limit {
+                FpsLimit::Fps60 => "Locks rendering to the native 60 Hz simulation.",
+                FpsLimit::Uncapped => "Interpolates to your monitor refresh or uncapped FPS.",
+                _ => "Interpolates rendering up to this frame rate cap.",
+            },
         ),
         RowKind::ShowFps => (
             if cfg.display.show_fps { "[ON]".into() } else { "[OFF]".into() },
@@ -1994,6 +2013,15 @@ mod tests {
         assert!(cfg.snapshot().display.vsync);
         menu.handle_key(KeyCode::Enter);
         assert!(!cfg.snapshot().display.vsync);
+
+        goto(&mut menu, RowKind::FpsLimit);
+        assert_eq!(cfg.snapshot().display.fps_limit, FpsLimit::Uncapped);
+        menu.handle_key(KeyCode::ArrowRight);
+        assert_eq!(cfg.snapshot().display.fps_limit, FpsLimit::Fps60);
+        menu.handle_key(KeyCode::ArrowRight);
+        assert_eq!(cfg.snapshot().display.fps_limit, FpsLimit::Fps120);
+        menu.handle_key(KeyCode::ArrowLeft);
+        assert_eq!(cfg.snapshot().display.fps_limit, FpsLimit::Fps60);
     }
 
     #[test]
@@ -2161,6 +2189,11 @@ mod tests {
         for style in PromptStyle::ALL {
             let mut c = Config::default();
             c.controls.button_prompts = style;
+            configs.push(c);
+        }
+        for limit in FpsLimit::ALL {
+            let mut c = Config::default();
+            c.display.fps_limit = limit;
             configs.push(c);
         }
         for fullscreen in [false, true] {

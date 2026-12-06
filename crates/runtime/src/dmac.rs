@@ -143,6 +143,16 @@ impl Dmac {
 
     /// With CHCR's TTE set, VIF1's tags send their upper half along.
     pub fn transfer(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(&[u32])) {
+        self.transfer_vif1(ch, mem, &mut |event| {
+            if let TransferEvent::Words(words) = event {
+                sink(words);
+            }
+        });
+    }
+
+    /// Like [`Dmac::transfer`], also emitting [`TransferEvent::Ref`] on each
+    /// `REF`/`REFE`/`REFS` DMA tag after its TTE payload and before its data.
+    pub fn transfer_vif1(&mut self, ch: usize, mem: &Memory, sink: &mut dyn FnMut(TransferEvent<'_>)) {
         let c = &mut self.channels[ch];
         let scratch = &mut self.scratch;
         let problem = if c.chcr & CHCR_DIR == 0 {
@@ -150,7 +160,7 @@ impl Dmac {
         } else if c.chcr & CHCR_MODE == MODE_CHAIN {
             chain(c, mem, scratch, sink, ch == VIF1).err().map(|e| format!("chain: {e}"))
         } else {
-            feed_words(mem, c.madr, c.qwc, scratch, sink);
+            feed_words(mem, c.madr, c.qwc, scratch, &mut |w| sink(TransferEvent::Words(w)));
             c.madr = c.madr.wrapping_add(c.qwc * 16);
             (c.chcr & CHCR_MODE != 0).then(|| "interleaved transfer: done as a normal one".to_string())
         };
@@ -217,11 +227,16 @@ impl Dmac {
     }
 }
 
+pub enum TransferEvent<'a> {
+    Ref(u32),
+    Words(&'a [u32]),
+}
+
 fn chain(
     c: &mut Channel,
     mem: &Memory,
     scratch: &mut Vec<u32>,
-    sink: &mut dyn FnMut(&[u32]),
+    sink: &mut dyn FnMut(TransferEvent<'_>),
     vif: bool,
 ) -> Result<(), String> {
     let tie = c.chcr & CHCR_TIE != 0;
@@ -229,7 +244,7 @@ fn chain(
     // tag's upper half: written as 0 (refe) when the game starts a chain
     // with QWC set, which this game does to send one packet.
     if c.qwc > 0 {
-        feed_words(mem, c.madr, c.qwc, scratch, sink);
+        feed_words(mem, c.madr, c.qwc, scratch, &mut |w| sink(TransferEvent::Words(w)));
         c.madr = c.madr.wrapping_add(c.qwc * 16);
         let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
         if id == 0 || id == 7 || (irq && tie) {
@@ -241,7 +256,7 @@ fn chain(
         let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
         c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
         if vif && c.chcr & CHCR_TTE != 0 {
-            sink(&tag[2..]);
+            sink(TransferEvent::Words(&tag[2..]));
         }
         let data = c.tadr.wrapping_add(16);
         let after = data.wrapping_add(qwc * 16);
@@ -265,8 +280,11 @@ fn chain(
             }
             _ => (data, after, true),
         };
+        if vif && matches!(id, 0 | 3 | 4) {
+            sink(TransferEvent::Ref(addr));
+        }
         if qwc > 0 {
-            feed_words(mem, madr, qwc, scratch, sink);
+            feed_words(mem, madr, qwc, scratch, &mut |w| sink(TransferEvent::Words(w)));
         }
         c.madr = madr.wrapping_add(qwc * 16);
         c.tadr = next;
@@ -398,12 +416,24 @@ fn feed_bytes(mem: &Memory, addr: u32, qwc: u32, sink: &mut dyn FnMut(&[u8])) {
 impl Runtime {
     pub(crate) fn run_dma(&mut self, ch: usize) {
         let timed = crate::gs::stats_enabled().then(std::time::Instant::now);
-        let Runtime { dmac, mem, gif, vif, vu1, gs, .. } = self;
+        let Runtime { dmac, mem, gif, vif, vu1, gs, interp_capture, .. } = self;
         match ch {
             // FDR has turned VIF1's FIFO around: a download from the GS.
             VIF1 if dmac.channels[VIF1].chcr & CHCR_DIR == 0 => dmac.receive(ch, mem, &mut || gs.read_fifo()),
             GIF => dmac.transfer_bytes(ch, mem, &mut |bytes| gif.write_bytes(Path::Three, gs, bytes)),
-            VIF1 => dmac.transfer(ch, mem, &mut |words| vif.vif1(gif, gs, vu1, words)),
+            VIF1 => {
+                vif.set_vu1_provenance(interp_capture.current_provenance());
+                dmac.transfer_vif1(ch, mem, &mut |event| match event {
+                    TransferEvent::Ref(addr) => {
+                        if let Some(prov) = interp_capture.lookup_part_matrix_addr(addr) {
+                            vif.set_vu1_provenance(prov);
+                        }
+                    }
+                    TransferEvent::Words(words) => vif.vif1(gif, gs, vu1, words),
+                });
+                interp_capture.set_current_provenance(crate::interp::PROV_CAMERA);
+                vif.set_vu1_provenance(crate::interp::PROV_CAMERA);
+            }
             _ => dmac.skip(ch),
         }
         if let Some(t0) = timed {

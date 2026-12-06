@@ -15,6 +15,7 @@ use config::SharedConfig;
 use game_art::ArtLoader;
 use runtime::audio::buffer::AudioBuffer;
 use runtime::gs::Gs;
+use runtime::interp::SharedInterpolator;
 use runtime::mem::Memory;
 use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
@@ -104,6 +105,9 @@ fn main() -> Result<()> {
     let rt_active_input = active_input.clone();
     let level = audio::Level::new(config.clone());
     let rt_level = level.clone();
+    let interp = SharedInterpolator::default();
+    let rt_interp = interp.clone();
+    let steering_sources = vec![mouse.clone(), sticks.clone()];
     let outcome = window::run(
         controls,
         config.clone(),
@@ -111,6 +115,8 @@ fn main() -> Result<()> {
         pause_menu,
         art,
         level,
+        interp,
+        steering_sources,
         move |on_vblank, frames, gpu| {
             let frontend = Frontend {
                 on_vblank,
@@ -122,6 +128,7 @@ fn main() -> Result<()> {
                 active_input: rt_active_input,
                 in_gameplay,
                 level: rt_level,
+                interp: rt_interp,
             };
             run(Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], rumble, config)
         },
@@ -140,6 +147,7 @@ struct Frontend {
     active_input: Arc<ActiveInput>,
     in_gameplay: Arc<AtomicBool>,
     level: Arc<audio::Level>,
+    interp: SharedInterpolator,
 }
 
 /// Applies resolution scale, MSAA, and anisotropy changes at vblank, captures
@@ -167,19 +175,24 @@ fn live_display(
             let display = snap.display;
             controls = snap.controls;
             prompt_bindings = controls.bindings.prompt_bindings(controls.modern);
-            if gs.has_gpu()
-                && (gs.gpu_scale(), gs.gpu_msaa(), gs.gpu_anisotropy())
+            if gs.has_gpu() {
+                if (gs.gpu_scale(), gs.gpu_msaa(), gs.gpu_anisotropy())
                     != (display.res_scale, display.anti_aliasing.msaa_samples(), display.anisotropy.level())
-            {
-                gs.set_gpu_scale(display.res_scale);
-                gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
-                gs.set_gpu_anisotropy(display.anisotropy.level());
-                eprintln!(
-                    "[gs] {}x, {}, AF {}",
-                    gs.gpu_scale(),
-                    display.anti_aliasing.label(),
-                    display.anisotropy.label()
-                );
+                {
+                    gs.set_gpu_scale(display.res_scale);
+                    gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
+                    gs.set_gpu_anisotropy(display.anisotropy.level());
+                    eprintln!(
+                        "[gs] {}x, {}, AF {}",
+                        gs.gpu_scale(),
+                        display.anti_aliasing.label(),
+                        display.anisotropy.label()
+                    );
+                }
+                let want_record = display.fps_limit.allows_high_fps();
+                if gs.is_gpu_recording() != want_record {
+                    gs.set_gpu_record_replay(want_record);
+                }
             }
         }
         // Only swap in-game button sprites after `GameArt` has captured the pristine PS2 sheet.
@@ -202,7 +215,7 @@ fn run(
     rumble: Arc<Rumble>,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
-    let (on_vblank, frames, gpu, pause_menu, art, art_slot, active_input, in_gameplay, level) = match frontend {
+    let (on_vblank, frames, gpu, pause_menu, art, art_slot, active_input, in_gameplay, level, interp) = match frontend {
         Some(f) => (
             Some(f.on_vblank),
             Some(f.frames),
@@ -213,8 +226,9 @@ fn run(
             Some(f.active_input),
             Some(f.in_gameplay),
             Some(f.level),
+            Some(f.interp),
         ),
-        None => (None, None, None, None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None, None, None, None),
     };
     let game_dir = std::env::var_os("ER_GAME_DIR")
         .map(PathBuf::from)
@@ -240,6 +254,9 @@ fn run(
     if let Some(in_gameplay) = in_gameplay {
         rt.player.set_in_gameplay(in_gameplay);
     }
+    if let Some(interp) = interp {
+        rt.interp = interp;
+    }
     #[cfg(has_vu1_code)]
     if std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(vu1::PROGRAMS);
@@ -251,6 +268,7 @@ fn run(
         rt.gs.attach_gpu(gpu.device, gpu.queue, display.res_scale);
         rt.gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
         rt.gs.set_gpu_anisotropy(display.anisotropy.level());
+        rt.gs.set_gpu_record_replay(display.fps_limit.allows_high_fps());
         eprintln!(
             "[gs] hardware renderer (wgpu, {}x, {}, AF {})",
             display.res_scale,

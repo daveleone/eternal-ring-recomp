@@ -195,3 +195,16 @@ before = true
 address = 0x00104478
 runtime = "ui_send_packet"
 before = true
+
+# VU1 object kicks, lit (object in $t2) and basic (object in $a3): record the
+# object's and each part's world matrix so high-frame-rate presentation can
+# interpolate them. The game's own code then builds and sends the packet.
+[[hook]]
+address = 0x00107F50
+runtime = "vu1_kick_lit"
+before = true
+
+[[hook]]
+address = 0x001082A0
+runtime = "vu1_kick_basic"
+before = true

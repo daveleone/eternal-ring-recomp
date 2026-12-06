@@ -12,8 +12,8 @@ pub use display::{
     FOV_SCALE_MAX, FOV_SCALE_MIN, Frame, apply_live_aspect, apply_live_projection, aspect_x_scale, set_fov,
     set_half_offset, view_screen_matrix,
 };
-pub use gpu::DisplayTexture;
 pub(crate) use gpu::gs_stats_enabled as stats_enabled;
+pub use gpu::{DisplayTexture, RecordedFrame, SceneReplayer};
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
@@ -199,6 +199,30 @@ impl Gs {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_anisotropy(level);
         }
+    }
+
+    /// Enables or disables recording each 60 Hz frame as a [`RecordedFrame`]
+    /// for high-refresh interpolated replay via [`SceneReplayer`].
+    pub fn set_gpu_record_replay(&mut self, enabled: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_record_replay(enabled);
+        }
+    }
+
+    pub fn is_gpu_recording(&self) -> bool {
+        self.gpu.as_ref().is_some_and(gpu::GpuGs::is_recording)
+    }
+
+    /// Sets the current provenance tag written to `GpuVertex.pos.w` (`0` = 2D,
+    /// `1` = camera-only 3D, `2+` = per-object/part provenance).
+    pub fn set_gpu_provenance(&mut self, provenance: u32) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_provenance(provenance);
+        }
+    }
+
+    pub fn last_recorded_frame(&self) -> Option<Arc<RecordedFrame>> {
+        self.gpu.as_ref()?.last_recorded_frame()
     }
 
     fn flush_gpu_upload(&mut self) {

@@ -16,6 +16,7 @@ pub mod gif;
 pub mod gs;
 pub mod hooks;
 pub mod intc;
+pub mod interp;
 pub mod iop;
 pub mod kernel;
 pub mod mem;
@@ -75,6 +76,84 @@ pub type VblankHook = Box<dyn FnMut(&mut gs::Gs)>;
 type RuntimeVblankHook = Box<dyn FnMut(&mut gs::Gs, &mut Memory)>;
 pub type FmvHook = Box<dyn FnMut(&str)>;
 
+/// Per-second flip & recording diagnostics for `ER_INTERP_DEBUG=1`.
+#[derive(Default)]
+pub(crate) struct FlipDiag {
+    pub(crate) window_start: Option<Instant>,
+    pub(crate) ticks: u32,
+    pub(crate) fresh_rec: u32,
+    pub(crate) stale_rec: u32,
+    pub(crate) missing_rec: u32,
+    pub(crate) cur_db1_fbp: Option<u32>,
+    pub(crate) cur_db2_fbp: Option<u32>,
+    pub(crate) db_same: u32,
+    pub(crate) db_diff: u32,
+    pub(crate) last_db1_fbp: Option<u32>,
+    pub(crate) last_db2_fbp: Option<u32>,
+    pub(crate) last_shown_fbp: Option<u32>,
+    pub(crate) rt_samples: usize,
+    pub(crate) rt_samples_undrawn: usize,
+    pub(crate) prov2d_ztested: usize,
+}
+
+impl FlipDiag {
+    pub(crate) fn note_dispfb(&mut self, first_in_vblank: bool, fbp: u32) {
+        if !interp::debug_enabled() {
+            return;
+        }
+        if first_in_vblank {
+            self.cur_db1_fbp = Some(fbp);
+            self.cur_db2_fbp = None;
+            self.last_db1_fbp = Some(fbp);
+        } else {
+            self.cur_db2_fbp = Some(fbp);
+            self.last_db2_fbp = Some(fbp);
+            if let Some(d1) = self.cur_db1_fbp {
+                if d1 == fbp {
+                    self.db_same += 1;
+                } else {
+                    self.db_diff += 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn maybe_report(&mut self, now: Instant) {
+        if !interp::debug_enabled() {
+            return;
+        }
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) < Duration::from_secs(1) {
+            return;
+        }
+        eprintln!(
+            "[interp] flip: ticks={} fresh={} stale={} none={} db_eq={} db_ne={} fbp=({:?},{:?},shown={:?}) rt_samp=({},{}) prov2d_z={}",
+            self.ticks,
+            self.fresh_rec,
+            self.stale_rec,
+            self.missing_rec,
+            self.db_same,
+            self.db_diff,
+            self.last_db1_fbp,
+            self.last_db2_fbp,
+            self.last_shown_fbp,
+            self.rt_samples,
+            self.rt_samples_undrawn,
+            self.prov2d_ztested,
+        );
+        self.window_start = Some(now);
+        self.ticks = 0;
+        self.fresh_rec = 0;
+        self.stale_rec = 0;
+        self.missing_rec = 0;
+        self.db_same = 0;
+        self.db_diff = 0;
+        self.rt_samples = 0;
+        self.rt_samples_undrawn = 0;
+        self.prov2d_ztested = 0;
+    }
+}
+
 pub struct Runtime {
     pub mem: Memory,
     funcs: Vec<FuncEntry>,
@@ -92,6 +171,10 @@ pub struct Runtime {
     pub tty: tty::Tty,
     pub player: player::Player,
     pub widescreen_ui: widescreen_ui::WidescreenUi,
+    /// Ticks and their camera, for presenting between them.
+    pub interp: interp::SharedInterpolator,
+    /// Object matrices seen at VU1 kicks during the current tick.
+    pub interp_capture: interp::DrawCapture,
     pub(crate) pause_menu: Option<Arc<pause_menu::PauseMenuBridge>>,
     on_vblank: Option<RuntimeVblankHook>,
     on_fmv: Option<FmvHook>,
@@ -112,6 +195,16 @@ pub struct Runtime {
     started: Instant,
     last_iop_sync: Option<Duration>,
     iop_cycle_rem: u128,
+    /// Set when `DISPFB1`/`DISPFB2` is written after a vblank; fires
+    /// [`Runtime::on_frame_flip`] on the paired `DISPLAY1`/`DISPLAY2` write.
+    pub(crate) disp_flip_armed: bool,
+    /// Vblanks elapsed since the last `DISPFB` flip (`> 0` allows the next flip
+    /// to fire; `>= 3` falls back to presenting on vblank for static screens/tests).
+    pub(crate) vblanks_since_flip: u8,
+    /// `RecordedFrame::id` of the most recent tick published to `self.interp`,
+    /// preventing a stale frame from ever being paired with a newer camera.
+    pub(crate) last_recorded_id: Option<u64>,
+    pub(crate) flip_diag: FlipDiag,
 }
 
 impl Runtime {
@@ -144,6 +237,8 @@ impl Runtime {
             tty: tty::Tty::default(),
             player: player::Player::default(),
             widescreen_ui: widescreen_ui::WidescreenUi::default(),
+            interp: interp::SharedInterpolator::default(),
+            interp_capture: interp::DrawCapture::default(),
             pause_menu: None,
             on_vblank: None,
             on_fmv: None,
@@ -157,6 +252,10 @@ impl Runtime {
             started: Instant::now(),
             last_iop_sync: None,
             iop_cycle_rem: 0,
+            disp_flip_armed: false,
+            vblanks_since_flip: 3,
+            last_recorded_id: None,
+            flip_diag: FlipDiag::default(),
         })
     }
 
@@ -228,13 +327,107 @@ impl Runtime {
         self.hud_aspect_source = Some(source);
     }
 
+    /// The interpolator, for the presenter to sample.
+    pub fn interpolator(&self) -> interp::SharedInterpolator {
+        self.interp.clone()
+    }
+
+    /// What the runtime knows about the current tick; callers add what they
+    /// know besides (FMV, loading, cuts).
+    pub fn interp_signals(&self) -> interp::TickSignals {
+        let pc_menu = self.pause_menu.as_ref().is_some_and(|p| p.is_menu_open());
+        interp::TickSignals {
+            gameplay: self.player.in_gameplay(),
+            menu: pc_menu || player::menu_open(&self.mem),
+            ..interp::TickSignals::default()
+        }
+    }
+
+    /// The tick's display list is complete: publishes its camera and object
+    /// matrices to the interpolator and starts capturing the next tick.
+    pub fn interp_end_tick(&mut self, now: Instant, signals: interp::TickSignals) {
+        let cam = interp::CameraSnap::read(&self.mem);
+        let objects = self.interp_capture.take_objects();
+        let applied = self.player.last_applied_look();
+        self.interp.on_tick_with_frame(now, cam, signals, applied, objects, None, || {
+            self.player.ack_tick();
+            self.player.peek_look()
+        });
+    }
+
     pub(crate) fn play_fmv(&mut self, name: &str) {
+        self.interp.reset();
         if let Some(hook) = &mut self.on_fmv {
             hook(name);
             self.last_iop_sync = None;
             self.iop_cycle_rem = 0;
         } else {
             eprintln!("[fmv] {name}: skipped");
+        }
+    }
+
+    pub(crate) fn on_frame_flip(&mut self) {
+        self.vblanks_since_flip = 0;
+        let recording = self.gs.is_gpu_recording();
+        self.interp_capture.set_enabled(recording);
+        let snap = recording.then(|| {
+            (
+                interp::CameraSnap::read(&self.mem),
+                self.interp_signals(),
+                self.player.last_applied_look(),
+                self.interp_capture.take_objects(),
+                self.aspect_ratio,
+            )
+        });
+        // Flush & finalize the just-finished framebuffer first so `last_recorded_frame()`
+        // holds tick N's RecordedFrame, then publish `(tick N, frame N)` and clear
+        // in-flight look atomically under one lock.
+        self.run_vblank_hook();
+        self.interp_capture.set_enabled(self.gs.is_gpu_recording());
+        if let Some((cam, signals, applied_look, objects, aspect)) = snap {
+            let now = Instant::now();
+            self.flip_diag.ticks += 1;
+            let raw_rec = self.gs.last_recorded_frame();
+            let rec = match raw_rec {
+                Some(r) if Some(r.id()) != self.last_recorded_id => {
+                    self.last_recorded_id = Some(r.id());
+                    self.flip_diag.fresh_rec += 1;
+                    self.flip_diag.last_shown_fbp = Some(r.shown_fbp());
+                    if interp::debug_enabled() {
+                        let (rts, undrawn, p2d) = r.debug_counts();
+                        self.flip_diag.rt_samples += rts;
+                        self.flip_diag.rt_samples_undrawn += undrawn;
+                        self.flip_diag.prov2d_ztested += p2d;
+                    }
+                    Some((r, aspect))
+                }
+                Some(_) => {
+                    self.flip_diag.stale_rec += 1;
+                    None
+                }
+                None => {
+                    self.flip_diag.missing_rec += 1;
+                    None
+                }
+            };
+            self.interp.on_tick_with_frame(now, cam, signals, applied_look, objects, rec, || {
+                self.player.ack_tick();
+                self.player.peek_look()
+            });
+            self.flip_diag.maybe_report(now);
+        } else {
+            self.last_recorded_id = None;
+            self.interp.reset();
+        }
+    }
+
+    fn run_vblank_hook(&mut self) {
+        if let Some(hook) = &mut self.on_vblank {
+            let t_hook = gs::stats_enabled().then(Instant::now);
+            hook(&mut self.gs, &mut self.mem);
+            if let Some(t0) = t_hook {
+                fibers::add_vblank_hook_ns(t0.elapsed().as_nanos() as u64);
+            }
         }
     }
 
@@ -260,12 +453,9 @@ impl Runtime {
         if let Some(t0) = t_iop {
             fibers::add_iop_ns(t0.elapsed().as_nanos() as u64);
         }
-        if let Some(hook) = &mut self.on_vblank {
-            let t_hook = timed.then(Instant::now);
-            hook(&mut self.gs, &mut self.mem);
-            if let Some(t0) = t_hook {
-                fibers::add_vblank_hook_ns(t0.elapsed().as_nanos() as u64);
-            }
+        self.vblanks_since_flip = self.vblanks_since_flip.saturating_add(1);
+        if self.vblanks_since_flip >= 3 {
+            self.run_vblank_hook();
         }
     }
 
