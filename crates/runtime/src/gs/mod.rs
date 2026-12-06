@@ -214,7 +214,7 @@ impl Gs {
     }
 
     /// Sets the current provenance tag written to `GpuVertex.pos.w` (`0` = 2D,
-    /// `1` = camera-only 3D, `2+` = per-object/part provenance).
+    /// `1` = camera-only 3D, `2` = viewmodel, `3+` = per-object/part provenance).
     pub fn set_gpu_provenance(&mut self, provenance: u32) {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_provenance(provenance);

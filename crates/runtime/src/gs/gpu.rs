@@ -528,7 +528,7 @@ pub struct GpuGs {
     /// active render target while the game thread clears or redraws it.
     present_ring: [Option<PresentSlot>; 3],
     present_idx: usize,
-    /// Provenance ID written to `GpuVertex.pos.w` (`0` = 2D/unreprojected, `1` = camera, `2+` = object/part).
+    /// Provenance ID written to `GpuVertex.pos.w` (`0` = 2D/unreprojected, `1` = camera, `2` = viewmodel, `3+` = object/part).
     provenance: u32,
     /// Whether to record each 60 Hz frame as a [`RecordedFrame`] for high-refresh replay.
     record_replay: bool,
@@ -3067,8 +3067,8 @@ impl SceneReplayer {
         }
     }
 
-    /// Replays `frame` with the given correction matrices (`corrections[0]` = identity,
-    /// `corrections[1]` = camera-only, `corrections[2..]` = per-object/part) into a
+    /// Replays `frame` with the given correction matrices (`corrections[0]` = identity 2D,
+    /// `corrections[1]` = camera-only, `corrections[2]` = identity viewmodel, `corrections[3..]` = per-object/part) into a
     /// presentation-only texture and returns it for immediate swapchain display.
     pub fn replay(
         &mut self,
@@ -4203,7 +4203,7 @@ fn vs_main(in: VsIn) -> VsOut {
     // fs_main moves the attributes instead.
     let half_px = select(0.5 / f32(params.tex_dim.z), 0.0, params.tex_dim.w != 0);
     let prov = u32(max(in.pos.w, 0.0) + 0.5);
-    if reproj.proj.z != 0.0 && prov > 0u {
+    if reproj.proj.z != 0.0 && prov > 0u && prov != 2u {
         let count = u32(max(reproj.proj.w, 1.0));
         let idx = select(1u, prov, prov < count);
         let c = corr[idx];

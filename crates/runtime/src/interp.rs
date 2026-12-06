@@ -8,6 +8,8 @@
 //!
 //! - [`PROV_2D`]: identity (HUD, menus).
 //! - [`PROV_CAMERA`]: `WS_render * WS_N^-1` (static world, sky, other 3D).
+//! - [`PROV_VIEW`]: identity (camera-attached depth-tested 3D viewmodels such
+//!   as the player's first-person arm and sword).
 //! - `PROV_OBJECT_BASE + i`: `WS_render * M_alpha * M_N^-1 * WS_N^-1` for the
 //!   `i`-th object or part matrix captured during tick N.
 //!
@@ -32,8 +34,16 @@ use std::time::{Duration, Instant};
 pub const PROV_2D: u32 = 0;
 /// Camera-only correction: static world, sky, unclassified depth-tested 3D.
 pub const PROV_CAMERA: u32 = 1;
+/// Identity for depth-tested camera-locked 3D viewmodels (first-person arm & sword).
+/// Distinct from [`PROV_2D`] so GPU fallback provenance for depth-tested draws
+/// never reclassifies it as [`PROV_CAMERA`].
+pub const PROV_VIEW: u32 = 2;
 /// First per-object / per-part provenance.
-pub const PROV_OBJECT_BASE: u32 = 2;
+pub const PROV_OBJECT_BASE: u32 = 3;
+
+/// Player's first-person arm & sword object (glued to the camera each tick and
+/// kicked via `0x00107BF8` with a depth-biased copy of `WORLD_SCREEN`).
+const VIEW_ARM_OBJ: u32 = 0x0020_4360;
 
 /// `ViewScreen` (`0x00200000 - 3840`).
 const VIEW_SCREEN: u32 = 0x001F_F100;
@@ -97,7 +107,7 @@ pub struct FrameCorrection {
     pub az: f32,
     /// `VIEW_SCREEN[2][2]`.
     pub cz: f32,
-    /// By provenance: [`PROV_2D`], [`PROV_CAMERA`], then one per captured slot.
+    /// By provenance: [`PROV_2D`], [`PROV_CAMERA`], [`PROV_VIEW`], then one per captured slot.
     pub matrices: Vec<Mat4>,
 }
 
@@ -264,6 +274,22 @@ impl DrawCapture {
         }
     }
 
+    /// A camera-attached viewmodel about to be drawn: tag both the kick and
+    /// all of its part matrix `REF`s as [`PROV_VIEW`] so replay leaves them
+    /// locked to the camera.
+    pub fn record_view_kick(&mut self, mem: &Memory, obj: u32) {
+        if !self.enabled {
+            return;
+        }
+        self.current = PROV_VIEW;
+        let parts = mem.read32(obj.wrapping_add(OBJ_PARTS));
+        let count = mem.read16(obj.wrapping_add(OBJ_PART_COUNT)).min(MAX_PARTS);
+        for i in 0..count {
+            let addr = parts.wrapping_add(PART_STRIDE * u32::from(i));
+            self.part_addrs.insert(addr & 0x1FFF_FFFF, PROV_VIEW);
+        }
+    }
+
     fn slot(&mut self, key: ObjectKey, generation: u64, matrix: [f32; 16]) -> u32 {
         if let Some(&prov) = self.by_key.get(&key) {
             let entry = &mut self.objects[(prov - PROV_OBJECT_BASE) as usize];
@@ -291,6 +317,19 @@ pub fn vu1_kick_lit(ctx: &mut Ctx, rt: &mut Runtime) {
 pub fn vu1_kick_basic(ctx: &mut Ctx, rt: &mut Runtime) {
     let obj = ctx.arg(3);
     rt.interp_capture.record_kick(&rt.mem, obj);
+}
+
+/// The `vu1_kick_view` hook (`0x00107BF8`, packet in `$a0`), run before the kick.
+///
+/// Only tags the player's first-person arm/sword packet (`VIEW_ARM_OBJ + OBJ_PACKET`)
+/// as [`PROV_VIEW`]; other callers of `0x00107BF8` draw world-anchored geometry and
+/// stay on [`PROV_CAMERA`].
+pub fn vu1_kick_view(ctx: &mut Ctx, rt: &mut Runtime) {
+    let packet = ctx.arg(0) & 0x1FFF_FFFF;
+    let arm_packet = rt.mem.read32(VIEW_ARM_OBJ + OBJ_PACKET) & 0x1FFF_FFFF;
+    if packet != 0 && packet == arm_packet {
+        rt.interp_capture.record_view_kick(&rt.mem, VIEW_ARM_OBJ);
+    }
 }
 
 /// The interpolator, shared between the game thread (ticks) and the presenter (samples).
@@ -688,6 +727,7 @@ impl Interpolator {
         let mut matrices = Vec::with_capacity(PROV_OBJECT_BASE as usize + tick.slots.len());
         matrices.push(IDENTITY);
         matrices.push(camera);
+        matrices.push(IDENTITY);
         for slot in &tick.slots {
             let (Some(prev), Some(inv)) = (slot.prev, slot.inv) else {
                 matrices.push(camera);
@@ -1066,7 +1106,7 @@ mod tests {
         interp.on_tick(t0 + Duration::from_millis(16), cam, gameplay(), (0.0, 0.0), vec![]);
         let fc = interp.sample(t0 + Duration::from_millis(24), (0.0, 0.0));
         assert!(fc.active);
-        assert_eq!(fc.matrices, vec![IDENTITY, IDENTITY]);
+        assert_eq!(fc.matrices, vec![IDENTITY, IDENTITY, IDENTITY]);
         assert_eq!((fc.az, fc.cz), (cam.az(), cam.cz()));
         assert!((fc.cz - cam.view_screen[10]).abs() < 1e-3 && cam.view_screen[11] == 1.0);
     }
@@ -1102,7 +1142,7 @@ mod tests {
         let fc = interp.sample(t0 + dt + dt / 4, (0.0, 0.0));
         let alpha = f64::from(fc.alpha);
         assert!((alpha - 0.25).abs() < 0.01);
-        assert_eq!(fc.matrices.len(), 3);
+        assert_eq!(fc.matrices.len(), PROV_OBJECT_BASE as usize + 1);
         assert_eq!(fc.matrices[PROV_CAMERA as usize], IDENTITY);
         let local = [10.0, 3.0, 4.0];
         let world =
@@ -1187,7 +1227,7 @@ mod tests {
         interp.on_tick(t0 + dt, camera(0.0, 0.0, [5000.0, 0.0, 0.0]), gameplay(), (0.0, 0.0), obj.clone());
         let fc = interp.sample(t0 + dt + dt / 2, (0.0, 0.0));
         assert!(!fc.active, "teleport");
-        assert_eq!(fc.matrices, vec![IDENTITY; 3]);
+        assert_eq!(fc.matrices, vec![IDENTITY; PROV_OBJECT_BASE as usize + 1]);
 
         let menu = TickSignals { menu: true, ..gameplay() };
         interp.on_tick(t0 + dt * 2, camera(0.0, 0.0, [5000.0, 0.0, 0.0]), menu, (0.0, 0.0), obj.clone());
@@ -1197,7 +1237,7 @@ mod tests {
         interp.on_tick(t0 + dt * 3, camera(0.0, 0.0, [5010.0, 0.0, 0.0]), gameplay(), (0.0, 0.0), obj);
         let fc = interp.sample(t0 + dt * 3 + dt / 2, (0.0, 0.0));
         assert!(fc.active);
-        assert_eq!(fc.matrices, vec![IDENTITY; 3]);
+        assert_eq!(fc.matrices, vec![IDENTITY; PROV_OBJECT_BASE as usize + 1]);
 
         interp.reset();
         let fc = interp.sample(t0 + dt * 4, (0.0, 0.0));
@@ -1303,11 +1343,41 @@ mod tests {
     }
 
     #[test]
+    fn view_kick_tags_viewmodel_and_stays_identity_while_camera_moves() {
+        let mut mem = Memory::new();
+        let parts = 0x0032_0000u32;
+        mem.write16(VIEW_ARM_OBJ + OBJ_PART_COUNT, 3);
+        mem.write32(VIEW_ARM_OBJ + OBJ_PARTS, parts);
+        mem.write32(VIEW_ARM_OBJ + OBJ_PACKET, 0x0045_0000);
+
+        let mut cap = DrawCapture::default();
+        cap.record_view_kick(&mem, VIEW_ARM_OBJ);
+        assert_eq!(cap.current_provenance(), PROV_VIEW);
+        assert_eq!(cap.lookup_part_matrix_addr(parts), Some(PROV_VIEW));
+        assert_eq!(cap.lookup_part_matrix_addr(parts + PART_STRIDE * 2), Some(PROV_VIEW));
+        assert!(cap.take_objects().is_empty(), "viewmodels do not consume object slots");
+
+        // Even while strafing and turning, PROV_VIEW stays IDENTITY while PROV_CAMERA moves.
+        let t0 = Instant::now();
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        let a = camera(0.0, 0.0, [0.0, 0.0, 0.0]);
+        let b = camera(0.1, 0.0, [20.0, 0.0, 0.0]);
+        let interp = SharedInterpolator::default();
+        interp.on_tick(t0, a, gameplay(), (0.0, 0.0), vec![]);
+        interp.on_tick(t0 + dt, b, gameplay(), (0.1, 0.0), vec![]);
+        let fc = interp.sample(t0 + dt + dt / 2, (0.05, 0.0));
+        assert!(fc.active);
+        assert_ne!(fc.matrix(PROV_CAMERA), &IDENTITY);
+        assert_eq!(fc.matrix(PROV_VIEW), &IDENTITY);
+    }
+
+    #[test]
     fn frame_correction_lookup_falls_back_to_the_camera() {
         let mut fc = FrameCorrection::identity(1, 1.0, -1.0);
         fc.matrices[PROV_CAMERA as usize][3][3] = 2.0;
         assert_eq!(fc.matrix(PROV_2D), &IDENTITY);
+        assert_eq!(fc.matrix(PROV_VIEW), &IDENTITY);
         assert_eq!(fc.matrix(99)[3][3], 2.0);
-        assert_eq!(fc.matrices.len(), 3);
+        assert_eq!(fc.matrices.len(), PROV_OBJECT_BASE as usize + 1);
     }
 }

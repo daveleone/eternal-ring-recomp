@@ -28,6 +28,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("ui_send_packet", widescreen_ui::send_packet),
     ("vu1_kick_lit", interp::vu1_kick_lit),
     ("vu1_kick_basic", interp::vu1_kick_basic),
+    ("vu1_kick_view", interp::vu1_kick_view),
 ];
 
 pub fn find(name: &str) -> Option<Hook> {

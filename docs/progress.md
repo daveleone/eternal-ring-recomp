@@ -414,8 +414,9 @@
   `RecordedFrame` and `SceneReplayer` (`crates/runtime/src/gs/gpu.rs`),
   reprojecting 3D draws in homogeneous clip space with per-camera (`PROV_CAMERA`)
   and per-object/part (`PROV_OBJECT_BASE + i`) correction matrices while keeping
-  2D HUD/menus (`PROV_2D`) fixed (`crates/runtime/src/interp.rs`, `dmac.rs`,
-  `vif.rs`, `hooks.rs`, `config/slus_200.15.toml`); adds zero-latency mouse-look
+  2D HUD/menus (`PROV_2D`) and camera-locked first-person viewmodels (`PROV_VIEW`,
+  via `vu1_kick_view` at `0x00107BF8`) fixed (`crates/runtime/src/interp.rs`,
+  `dmac.rs`, `vif.rs`, `hooks.rs`, `config/slus_200.15.toml`); adds zero-latency mouse-look
   lead (`Steering::peek_look()` / atomic `LookState` in `player.rs`) with
   auto-calibrated yaw/pitch sign, turn-rate angular culling guard in
   `frustum.rs`, single-flip-per-vblank `DISPFB`/`DISPLAY` gating in
