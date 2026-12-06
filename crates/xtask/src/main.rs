@@ -60,7 +60,7 @@ fn dist(root: &Path) -> Result<()> {
     let game_bin = root
         .join("target")
         .join("release")
-        .join(if cfg!(windows) { "game.exe" } else { "game" });
+        .join(if cfg!(windows) { "eternal-ring.exe" } else { "eternal-ring" });
     ensure!(game_bin.exists(), "expected built game binary at {}", game_bin.display());
 
     eprintln!("dist: building eternal-ring-setup with embedded runtime...");
