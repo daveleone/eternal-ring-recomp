@@ -85,11 +85,7 @@ pub fn cache_root() -> PathBuf {
 
 fn classify_compiler(path: &Path) -> CompilerKind {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    if name == "zig" || name.starts_with("zig-") {
-        CompilerKind::Zig
-    } else {
-        CompilerKind::Clang
-    }
+    if name == "zig" || name.starts_with("zig-") { CompilerKind::Zig } else { CompilerKind::Clang }
 }
 
 fn zig_exe_name() -> &'static str {
@@ -123,13 +119,13 @@ pub fn ensure_compiler(
     }
 
     // 3. Offline bundle next to the setup executable: tools/zig/zig(.exe)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("tools").join("zig").join(zig_exe_name());
-            if bundled.exists() {
-                on_log(format!("Using bundled Zig compiler: {}", bundled.display()));
-                return Ok(Compiler { path: bundled, kind: CompilerKind::Zig, cache_dir });
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("tools").join("zig").join(zig_exe_name());
+        if bundled.exists() {
+            on_log(format!("Using bundled Zig compiler: {}", bundled.display()));
+            return Ok(Compiler { path: bundled, kind: CompilerKind::Zig, cache_dir });
         }
     }
 
@@ -156,8 +152,9 @@ pub fn ensure_compiler(
 
     // 7. Download pinned Zig archive (verified by SHA-256).
     download_and_extract_zig(&cache_dir, &zig_dir, cancel, &mut on_log, &mut on_download_progress)?;
-    let found = find_zig_in_dir(&zig_dir)
-        .with_context(|| format!("extracted Zig archive in {} did not contain {}", zig_dir.display(), zig_exe_name()))?;
+    let found = find_zig_in_dir(&zig_dir).with_context(|| {
+        format!("extracted Zig archive in {} did not contain {}", zig_dir.display(), zig_exe_name())
+    })?;
     Ok(Compiler { path: found, kind: CompilerKind::Zig, cache_dir })
 }
 
@@ -171,12 +168,7 @@ fn find_working_clang(cache_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    for candidate in candidates {
-        if probe_clang_shared_link(&candidate, cache_dir) {
-            return Some(candidate);
-        }
-    }
-    None
+    candidates.into_iter().find(|candidate| probe_clang_shared_link(candidate, cache_dir))
 }
 
 fn probe_clang_shared_link(clang: &Path, cache_dir: &Path) -> bool {
@@ -209,11 +201,7 @@ fn probe_command(program: &str, args: &[&str]) -> Option<PathBuf> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
     hide_console(&mut cmd);
-    if cmd.status().is_ok_and(|s| s.success()) {
-        Some(PathBuf::from(program))
-    } else {
-        None
-    }
+    if cmd.status().is_ok_and(|s| s.success()) { Some(PathBuf::from(program)) } else { None }
 }
 
 fn find_zig_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -231,10 +219,7 @@ fn find_zig_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(
-    all(target_os = "windows", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))]
 fn download_and_extract_zig(
     cache_dir: &Path,
     zig_dir: &Path,
@@ -284,9 +269,7 @@ fn download_and_extract_zig(
     let actual_sha = format!("{:x}", hasher.finalize());
     if actual_sha != ZIG_ARCHIVE_SHA256 {
         let _ = fs::remove_file(&part);
-        bail!(
-            "SHA-256 mismatch for downloaded Zig {ZIG_VERSION}: expected {ZIG_ARCHIVE_SHA256}, got {actual_sha}"
-        );
+        bail!("SHA-256 mismatch for downloaded Zig {ZIG_VERSION}: expected {ZIG_ARCHIVE_SHA256}, got {actual_sha}");
     }
     on_log(format!("Verified Zig {ZIG_VERSION} SHA-256; extracting..."));
 
@@ -301,16 +284,12 @@ fn download_and_extract_zig(
 
     let _ = fs::remove_file(&part);
     let _ = fs::remove_dir_all(zig_dir);
-    fs::rename(&staging, zig_dir)
-        .with_context(|| format!("moving extracted Zig into {}", zig_dir.display()))?;
+    fs::rename(&staging, zig_dir).with_context(|| format!("moving extracted Zig into {}", zig_dir.display()))?;
     on_log(format!("Zig {ZIG_VERSION} ready."));
     Ok(())
 }
 
-#[cfg(not(any(
-    all(target_os = "windows", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
+#[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64"))))]
 fn download_and_extract_zig(
     _cache_dir: &Path,
     _zig_dir: &Path,
@@ -318,7 +297,9 @@ fn download_and_extract_zig(
     _on_log: &mut impl FnMut(String),
     _on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    bail!("Automatic Zig download is only configured for x86_64 Windows and Linux. Use 'Locate compiler...' to select zig or clang.");
+    bail!(
+        "Automatic Zig download is only configured for x86_64 Windows and Linux. Use 'Locate compiler...' to select zig or clang."
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -363,6 +344,7 @@ fn extract_tar_xz(archive_path: &Path, dest: &Path, cancel: &AtomicBool) -> Resu
 }
 
 /// Compile `c_files` in parallel into `obj_dir` and link into `output_lib`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_and_link(
     compiler: &Compiler,
     c_files: &[PathBuf],
@@ -375,10 +357,7 @@ pub fn compile_and_link(
 ) -> Result<()> {
     fs::create_dir_all(obj_dir)?;
     let total = c_files.len();
-    let jobs = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 12);
+    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
 
     let next_idx = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(0);
@@ -393,29 +372,31 @@ pub fn compile_and_link(
             let first_err = &first_err;
             let obj_files = &obj_files;
             let on_compile_progress = Arc::clone(&on_compile_progress);
-            s.spawn(move || loop {
-                if cancel.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
-                    break;
-                }
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                let src = &c_files[idx];
-                let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
-                let obj = obj_dir.join(format!("{stem}.o"));
-                match compile_one(compiler, src, include_dir, &obj, cancel) {
-                    Ok(()) => {
-                        obj_files.lock().unwrap().push((idx, obj));
-                        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        on_compile_progress(done, total);
-                    }
-                    Err(e) => {
-                        let mut guard = first_err.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(e);
-                        }
+            s.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
                         break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let src = &c_files[idx];
+                    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
+                    let obj = obj_dir.join(format!("{stem}.o"));
+                    match compile_one(compiler, src, include_dir, &obj, cancel) {
+                        Ok(()) => {
+                            obj_files.lock().unwrap().push((idx, obj));
+                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            on_compile_progress(done, total);
+                        }
+                        Err(e) => {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -444,13 +425,7 @@ pub fn compile_and_link(
     Ok(())
 }
 
-fn compile_one(
-    compiler: &Compiler,
-    src: &Path,
-    include_dir: &Path,
-    obj: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
+fn compile_one(compiler: &Compiler, src: &Path, include_dir: &Path, obj: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = compiler.base_cmd();
     if matches!(compiler.kind, CompilerKind::Zig) {
         #[cfg(target_os = "windows")]
@@ -458,15 +433,7 @@ fn compile_one(
         #[cfg(target_os = "linux")]
         cmd.args(["-target", "x86_64-linux-gnu"]);
     }
-    cmd.args([
-        "-c",
-        "-O2",
-        "-std=c11",
-        "-fno-strict-aliasing",
-        "-fno-math-errno",
-        "-DPS2RECOMP_DYNAMIC",
-        "-w",
-    ]);
+    cmd.args(["-c", "-O2", "-std=c11", "-fno-strict-aliasing", "-fno-math-errno", "-DPS2RECOMP_DYNAMIC", "-w"]);
     #[cfg(not(windows))]
     cmd.args(["-fPIC", "-fvisibility=hidden"]);
     cmd.arg("-I").arg(include_dir);
@@ -475,12 +442,7 @@ fn compile_one(
     run_cancellable(cmd, cancel).with_context(|| format!("compiling {}", src.display()))
 }
 
-fn link_shared(
-    compiler: &Compiler,
-    objs: &[PathBuf],
-    output_lib: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
+fn link_shared(compiler: &Compiler, objs: &[PathBuf], output_lib: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = compiler.base_cmd();
     if matches!(compiler.kind, CompilerKind::Zig) {
         #[cfg(target_os = "windows")]

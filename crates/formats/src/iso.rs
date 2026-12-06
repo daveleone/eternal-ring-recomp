@@ -38,17 +38,15 @@ impl Iso {
     pub fn open(path: &Path) -> Result<Self> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext == "chd" {
-            bail!("CHD images are not supported yet; convert to ISO first with `chdman extractdvd -i input.chd -o output.iso`.");
+            bail!(
+                "CHD images are not supported yet; convert to ISO first with `chdman extractdvd -i input.chd -o output.iso`."
+            );
         }
         if matches!(ext.as_str(), "zip" | "7z" | "rar" | "gz" | "xz" | "zst") {
             bail!("This file is a compressed archive (.{ext}); extract the disc image first.");
         }
 
-        let image_path = if ext == "cue" {
-            resolve_cue_bin(path)?
-        } else {
-            path.to_path_buf()
-        };
+        let image_path = if ext == "cue" { resolve_cue_bin(path)? } else { path.to_path_buf() };
 
         let mut file = File::open(&image_path).with_context(|| format!("opening {}", image_path.display()))?;
 
@@ -56,7 +54,9 @@ impl Iso {
         let mut head = [0u8; 8];
         if file.read_exact(&mut head).is_ok() {
             if &head == b"MComprHD" {
-                bail!("CHD images are not supported yet; convert to ISO first with `chdman extractdvd -i input.chd -o output.iso`.");
+                bail!(
+                    "CHD images are not supported yet; convert to ISO first with `chdman extractdvd -i input.chd -o output.iso`."
+                );
             }
             if &head[..2] == b"PK" || &head[..6] == b"7z\xBC\xAF\x27\x1C" || &head[..4] == b"Rar!" {
                 bail!("This file is a compressed archive; extract the disc image first.");
@@ -135,9 +135,7 @@ impl Iso {
             let want = remaining.min(SECTOR) as usize;
             let pos = sector * self.sector_stride + self.data_offset;
             self.file.seek(SeekFrom::Start(pos))?;
-            self.file
-                .read_exact(&mut sector_buf[..want])
-                .with_context(|| format!("{}: image truncated", e.path))?;
+            self.file.read_exact(&mut sector_buf[..want]).with_context(|| format!("{}: image truncated", e.path))?;
             out.write_all(&sector_buf[..want])?;
             remaining -= want as u64;
             sector += 1;

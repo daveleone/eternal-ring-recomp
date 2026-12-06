@@ -30,15 +30,9 @@ const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 
 enum IsoState {
     Empty,
-    Verifying {
-        path: PathBuf,
-        rx: Receiver<anyhow::Result<VerifiedIso>>,
-    },
+    Verifying { path: PathBuf, rx: Receiver<anyhow::Result<VerifiedIso>> },
     Valid(VerifiedIso),
-    Invalid {
-        path: PathBuf,
-        error: String,
-    },
+    Invalid { path: PathBuf, error: String },
 }
 
 enum RunState {
@@ -193,18 +187,12 @@ impl SetupApp {
                         break;
                     }
                     ProgressEvent::Failed { step, message, compiler_error } => {
-                        next_state = Some(RunState::Failed {
-                            step,
-                            message,
-                            compiler_error,
-                            logs: std::mem::take(logs),
-                        });
+                        next_state =
+                            Some(RunState::Failed { step, message, compiler_error, logs: std::mem::take(logs) });
                         break;
                     }
                     ProgressEvent::Cancelled => {
-                        next_state = Some(RunState::Cancelled {
-                            logs: std::mem::take(logs),
-                        });
+                        next_state = Some(RunState::Cancelled { logs: std::mem::take(logs) });
                         break;
                     }
                 }
@@ -222,13 +210,7 @@ impl SetupApp {
         if !matches!(self.run, RunState::Idle) {
             return;
         }
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if let Some(first) = dropped.into_iter().next() {
             if first.is_dir() {
                 self.out_dir = first;
@@ -250,13 +232,11 @@ impl eframe::App for SetupApp {
         }
         ui_title_bar(ctx, is_maximized);
 
-        let footer_frame = egui::Frame::NONE
-            .fill(BG)
-            .inner_margin(egui::Margin { left: 32, right: 32, top: 0, bottom: 28 });
+        let footer_frame =
+            egui::Frame::NONE.fill(BG).inner_margin(egui::Margin { left: 32, right: 32, top: 0, bottom: 28 });
 
-        let center_frame = egui::Frame::NONE
-            .fill(BG)
-            .inner_margin(egui::Margin { left: 32, right: 32, top: 14, bottom: 18 });
+        let center_frame =
+            egui::Frame::NONE.fill(BG).inner_margin(egui::Margin { left: 32, right: 32, top: 14, bottom: 18 });
 
         match &self.run {
             RunState::Idle => {
@@ -276,9 +256,13 @@ impl eframe::App for SetupApp {
                                 open_folder_dlg = true;
                             }
                             ui.add_space(18.0);
-                            footer_bar(ui, |_| {}, |ui| {
-                                let _ = cta_button(ui, "Install", false, Vec2::new(104.0, 40.0));
-                            });
+                            footer_bar(
+                                ui,
+                                |_| {},
+                                |ui| {
+                                    let _ = cta_button(ui, "Install", false, Vec2::new(104.0, 40.0));
+                                },
+                            );
                         });
                     if open_folder_dlg {
                         self.pick_folder_dialog();
@@ -308,9 +292,13 @@ impl eframe::App for SetupApp {
                                     IsoState::Empty => {
                                         paint_upload_icon(ui);
                                         ui.add_space(10.0);
-                                        ui.label(RichText::new("Drop your disc image here").color(TXT).size(16.0).strong());
+                                        ui.label(
+                                            RichText::new("Drop your disc image here").color(TXT).size(16.0).strong(),
+                                        );
                                         ui.add_space(3.0);
-                                        ui.label(RichText::new(".iso, .bin or .cue, USA release").color(MUTED).size(13.0));
+                                        ui.label(
+                                            RichText::new(".iso, .bin or .cue, USA release").color(MUTED).size(13.0),
+                                        );
                                         ui.add_space(14.0);
                                         if secondary_button(ui, "Browse…", Vec2::new(96.0, 34.0)) {
                                             open_iso_dlg = true;
@@ -354,11 +342,15 @@ impl eframe::App for SetupApp {
                         .frame(footer_frame)
                         .show_separator_line(false)
                         .show(ctx, |ui| {
-                            footer_bar(ui, |_| {}, |ui| {
-                                if cta_button(ui, cta_label, can_start, Vec2::new(104.0, 40.0)) {
-                                    start_clicked = true;
-                                }
-                            });
+                            footer_bar(
+                                ui,
+                                |_| {},
+                                |ui| {
+                                    if cta_button(ui, cta_label, can_start, Vec2::new(104.0, 40.0)) {
+                                        start_clicked = true;
+                                    }
+                                },
+                            );
                         });
 
                     let mut open_iso_dlg = false;
@@ -419,10 +411,9 @@ impl eframe::App for SetupApp {
 
                 let mut toggle_details = false;
                 let show_details = self.show_details;
-                egui::TopBottomPanel::bottom("running_footer")
-                    .frame(footer_frame)
-                    .show_separator_line(false)
-                    .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("running_footer").frame(footer_frame).show_separator_line(false).show(
+                    ctx,
+                    |ui| {
                         footer_bar(
                             ui,
                             |ui| {
@@ -437,7 +428,8 @@ impl eframe::App for SetupApp {
                                 }
                             },
                         );
-                    });
+                    },
+                );
 
                 egui::CentralPanel::default().frame(center_frame).show(ctx, |ui| {
                     if !show_details {
@@ -460,9 +452,7 @@ impl eframe::App for SetupApp {
                     paint_progress_bar(ui, progress);
                     ui.add_space(10.0);
 
-                    let sub = detail
-                        .as_deref()
-                        .unwrap_or("This takes a few minutes. You can keep using your PC.");
+                    let sub = detail.as_deref().unwrap_or("This takes a few minutes. You can keep using your PC.");
                     ui.label(RichText::new(sub).color(MUTED).size(13.0));
 
                     if show_details {
@@ -480,9 +470,7 @@ impl eframe::App for SetupApp {
                 // State 4: Done
                 let game_exe = game_exe.clone();
                 let out_dir = out_dir.clone();
-                let full_frame = egui::Frame::NONE
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(32, 28));
+                let full_frame = egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::symmetric(32, 28));
                 egui::CentralPanel::default().frame(full_frame).show(ctx, |ui| {
                     let avail = ui.available_height();
                     ui.add_space(((avail - 132.0) * 0.5).max(20.0));
@@ -513,10 +501,9 @@ impl eframe::App for SetupApp {
                 let mut back_clicked = false;
                 let show_details = self.show_details;
 
-                egui::TopBottomPanel::bottom("failed_footer")
-                    .frame(footer_frame)
-                    .show_separator_line(false)
-                    .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("failed_footer").frame(footer_frame).show_separator_line(false).show(
+                    ctx,
+                    |ui| {
                         footer_bar(
                             ui,
                             |ui| {
@@ -541,7 +528,8 @@ impl eframe::App for SetupApp {
                                 }
                             },
                         );
-                    });
+                    },
+                );
 
                 egui::CentralPanel::default().frame(center_frame).show(ctx, |ui| {
                     ui.label(RichText::new(format!("Failed: {}", step.label())).color(ERR).size(16.0).strong());
@@ -572,13 +560,10 @@ impl eframe::App for SetupApp {
                 if toggle_details {
                     self.show_details = !self.show_details;
                 }
-                if pick_compiler {
-                    if let Some(picked) = rfd::FileDialog::new()
-                        .set_title("Locate zig or clang executable")
-                        .pick_file()
-                    {
-                        self.custom_compiler = Some(picked);
-                    }
+                if pick_compiler
+                    && let Some(picked) = rfd::FileDialog::new().set_title("Locate zig or clang executable").pick_file()
+                {
+                    self.custom_compiler = Some(picked);
                 }
                 if retry_clicked {
                     self.start_install();
@@ -593,10 +578,9 @@ impl eframe::App for SetupApp {
                 let mut back_clicked = false;
                 let show_details = self.show_details;
 
-                egui::TopBottomPanel::bottom("cancelled_footer")
-                    .frame(footer_frame)
-                    .show_separator_line(false)
-                    .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("cancelled_footer").frame(footer_frame).show_separator_line(false).show(
+                    ctx,
+                    |ui| {
                         footer_bar(
                             ui,
                             |ui| {
@@ -611,7 +595,8 @@ impl eframe::App for SetupApp {
                                 }
                             },
                         );
-                    });
+                    },
+                );
 
                 egui::CentralPanel::default().frame(center_frame).show(ctx, |ui| {
                     if !show_details {
@@ -642,16 +627,18 @@ impl eframe::App for SetupApp {
         #[cfg(not(windows))]
         if !is_maximized {
             let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win_border")))
-                .rect_stroke(screen, CornerRadius::ZERO, Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win_border"))).rect_stroke(
+                screen,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, LINE),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
 
 fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
-    let title_frame = egui::Frame::NONE
-        .fill(BG)
-        .inner_margin(egui::Margin::ZERO);
+    let title_frame = egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::ZERO);
 
     egui::TopBottomPanel::top("custom_title_bar")
         .exact_height(36.0)
@@ -721,7 +708,12 @@ fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
             let xc = max_rect.center();
             if is_maximized {
                 let front = Rect::from_center_size(Pos2::new(xc.x - 1.0, xc.y + 1.0), Vec2::splat(8.0));
-                ui.painter().rect_stroke(front, CornerRadius::ZERO, Stroke::new(1.2_f32, max_col), egui::StrokeKind::Middle);
+                ui.painter().rect_stroke(
+                    front,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.2_f32, max_col),
+                    egui::StrokeKind::Middle,
+                );
                 let back_top = Pos2::new(xc.x - 3.0, xc.y - 5.0);
                 let back_tr = Pos2::new(xc.x + 5.0, xc.y - 5.0);
                 let back_br = Pos2::new(xc.x + 5.0, xc.y + 3.0);
@@ -729,7 +721,12 @@ fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
                 ui.painter().line_segment([back_tr, back_br], Stroke::new(1.2_f32, max_col));
             } else {
                 let sq = Rect::from_center_size(xc, Vec2::splat(9.0));
-                ui.painter().rect_stroke(sq, CornerRadius::ZERO, Stroke::new(1.2_f32, max_col), egui::StrokeKind::Middle);
+                ui.painter().rect_stroke(
+                    sq,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.2_f32, max_col),
+                    egui::StrokeKind::Middle,
+                );
             }
             if max_resp.clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
@@ -793,11 +790,7 @@ fn step_number(step: Step) -> usize {
 
 /// Fixed-height horizontal footer bar keeping left links and right buttons
 /// vertically centered on the exact same baseline.
-fn footer_bar(
-    ui: &mut egui::Ui,
-    left: impl FnOnce(&mut egui::Ui),
-    right: impl FnOnce(&mut egui::Ui),
-) {
+fn footer_bar(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 40.0),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -808,14 +801,7 @@ fn footer_bar(
     );
 }
 
-fn info_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    label_color: Color32,
-    checkmark: bool,
-    value: &str,
-    action: &str,
-) -> bool {
+fn info_row(ui: &mut egui::Ui, label: &str, label_color: Color32, checkmark: bool, value: &str, action: &str) -> bool {
     let mut clicked = false;
     egui::Frame::NONE
         .fill(Color32::TRANSPARENT)
@@ -840,10 +826,7 @@ fn info_row(
                                 }
                                 ui.label(RichText::new(label).color(label_color).size(12.0));
                             });
-                            ui.add(
-                                egui::Label::new(RichText::new(value).color(TXT).size(14.0))
-                                    .truncate(),
-                            );
+                            ui.add(egui::Label::new(RichText::new(value).color(TXT).size(14.0)).truncate());
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -858,17 +841,15 @@ fn info_row(
 }
 
 fn text_link(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
-    let resp = ui.add(
-        egui::Label::new(RichText::new(label).color(color).size(13.0))
-            .selectable(false)
-            .sense(Sense::click()),
-    );
+    let resp =
+        ui.add(egui::Label::new(RichText::new(label).color(color).size(13.0)).selectable(false).sense(Sense::click()));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn custom_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -888,16 +869,9 @@ fn custom_button(
         ui.painter().rect_filled(rect, CornerRadius::same(radius), bg);
     }
     if stroke.width > 0.0 {
-        ui.painter()
-            .rect_stroke(rect, CornerRadius::same(radius), stroke, egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), stroke, egui::StrokeKind::Inside);
     }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(font_size),
-        text_color,
-    );
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(font_size), text_color);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -905,42 +879,16 @@ fn custom_button(
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> bool {
-    custom_button(
-        ui,
-        label,
-        true,
-        size,
-        BTN_BG,
-        BTN_HOVER_BG,
-        Stroke::new(1.0_f32, LINE),
-        TXT,
-        13.0,
-        7,
-    )
+    custom_button(ui, label, true, size, BTN_BG, BTN_HOVER_BG, Stroke::new(1.0_f32, LINE), TXT, 13.0, 7)
 }
 
 fn cta_button(ui: &mut egui::Ui, label: &str, enabled: bool, size: Vec2) -> bool {
-    let (bg, hover, fg) = if enabled {
-        (GOLD, GOLD_HOVER, GOLD_INK)
-    } else {
-        (CTA_OFF_BG, CTA_OFF_BG, CTA_OFF_TXT)
-    };
+    let (bg, hover, fg) = if enabled { (GOLD, GOLD_HOVER, GOLD_INK) } else { (CTA_OFF_BG, CTA_OFF_BG, CTA_OFF_TXT) };
     custom_button(ui, label, enabled, size, bg, hover, Stroke::NONE, fg, 14.0, 8)
 }
 
 fn ghost_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> bool {
-    custom_button(
-        ui,
-        label,
-        true,
-        size,
-        Color32::TRANSPARENT,
-        BTN_BG,
-        Stroke::new(1.0_f32, LINE),
-        TXT,
-        14.0,
-        8,
-    )
+    custom_button(ui, label, true, size, Color32::TRANSPARENT, BTN_BG, Stroke::new(1.0_f32, LINE), TXT, 14.0, 8)
 }
 
 fn paint_progress_bar(ui: &mut egui::Ui, fraction: f32) {
@@ -1082,23 +1030,23 @@ fn apply_windows_round_corners(cc: &eframe::CreationContext<'_>) {
     // COLORREF is 0x00BBGGRR -> matches #2A2A30
     const BORDER_COLORREF: u32 = 0x0030_2A2A;
 
-    if let Ok(handle) = cc.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let hwnd = win32.hwnd.get() as *mut c_void;
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&DWMWCP_ROUND as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    (&BORDER_COLORREF as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
+    if let Ok(handle) = cc.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as *mut c_void;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_ROUND as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&BORDER_COLORREF as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }

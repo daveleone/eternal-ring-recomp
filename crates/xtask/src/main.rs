@@ -56,11 +56,9 @@ fn main() -> Result<()> {
 
 fn dist(root: &Path) -> Result<()> {
     eprintln!("dist: building generic game runtime (--features dist)...");
-    cargo(&root, &["build", "--release", "--package", "game", "--features", "dist"])?;
-    let game_bin = root
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) { "eternal-ring.exe" } else { "eternal-ring" });
+    cargo(root, &["build", "--release", "--package", "game", "--features", "dist"])?;
+    let game_bin =
+        root.join("target").join("release").join(if cfg!(windows) { "eternal-ring.exe" } else { "eternal-ring" });
     ensure!(game_bin.exists(), "expected built game binary at {}", game_bin.display());
 
     eprintln!("dist: building eternal-ring-setup with embedded runtime...");
@@ -71,10 +69,11 @@ fn dist(root: &Path) -> Result<()> {
         .status()?;
     ensure!(status.success(), "cargo build --release --package setup failed");
 
-    let setup_bin = root
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) { "eternal-ring-setup.exe" } else { "eternal-ring-setup" });
+    let setup_bin = root.join("target").join("release").join(if cfg!(windows) {
+        "eternal-ring-setup.exe"
+    } else {
+        "eternal-ring-setup"
+    });
     eprintln!("dist: ready -> {}", setup_bin.display());
     Ok(())
 }

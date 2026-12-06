@@ -33,7 +33,8 @@ fn main() -> Result<()> {
             "--keep-build" => keep_build_files = true,
             "--compiler" => {
                 i += 1;
-                custom_compiler = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow::anyhow!("--compiler requires a path"))?));
+                custom_compiler =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow::anyhow!("--compiler requires a path"))?));
             }
             "--help" | "-h" => {
                 eprintln!(
@@ -58,12 +59,7 @@ fn main() -> Result<()> {
     if cli_mode {
         let iso = iso_path.ok_or_else(|| anyhow::anyhow!("--iso <path> is required in CLI mode"))?;
         let out = out_dir.unwrap_or_else(pipeline::default_install_dir);
-        return run_cli(InstallOptions {
-            iso_path: iso,
-            out_dir: out,
-            keep_build_files,
-            custom_compiler,
-        });
+        return run_cli(InstallOptions { iso_path: iso, out_dir: out, keep_build_files, custom_compiler });
     }
 
     setup::gui::run_gui(iso_path, out_dir)

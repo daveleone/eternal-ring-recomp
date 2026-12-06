@@ -98,22 +98,11 @@ impl Step {
 #[derive(Debug, Clone)]
 pub enum ProgressEvent {
     StepStarted(Step),
-    StepProgress {
-        step: Step,
-        fraction: f32,
-        detail: String,
-    },
+    StepProgress { step: Step, fraction: f32, detail: String },
     StepDone(Step),
     Log(String),
-    Finished {
-        game_exe: PathBuf,
-        out_dir: PathBuf,
-    },
-    Failed {
-        step: Step,
-        message: String,
-        compiler_error: bool,
-    },
+    Finished { game_exe: PathBuf, out_dir: PathBuf },
+    Failed { step: Step, message: String, compiler_error: bool },
     Cancelled,
 }
 
@@ -182,29 +171,21 @@ pub fn verify_iso(path: &Path) -> Result<VerifiedIso> {
     let elf_entry = match iso.find(&cfg.game.serial) {
         Ok(e) => e,
         Err(_) => {
-            if let Ok(cnf_entry) = iso.find("SYSTEM.CNF") {
-                if let Ok(cnf_bytes) = iso.read(&cnf_entry) {
-                    let cnf_text = String::from_utf8_lossy(&cnf_bytes);
-                    if let Some(boot) = formats::system_cnf::boot_path(&cnf_text) {
-                        let serial = boot
-                            .trim_start_matches("cdrom0:\\")
-                            .trim_start_matches("cdrom0:/")
-                            .split(';')
-                            .next()
-                            .unwrap_or(boot);
-                        bail!(
-                            "This disc is {serial}; only {} ({}) is supported.",
-                            cfg.game.name,
-                            cfg.game.serial
-                        );
-                    }
+            if let Ok(cnf_entry) = iso.find("SYSTEM.CNF")
+                && let Ok(cnf_bytes) = iso.read(&cnf_entry)
+            {
+                let cnf_text = String::from_utf8_lossy(&cnf_bytes);
+                if let Some(boot) = formats::system_cnf::boot_path(&cnf_text) {
+                    let serial = boot
+                        .trim_start_matches("cdrom0:\\")
+                        .trim_start_matches("cdrom0:/")
+                        .split(';')
+                        .next()
+                        .unwrap_or(boot);
+                    bail!("This disc is {serial}; only {} ({}) is supported.", cfg.game.name, cfg.game.serial);
                 }
             }
-            bail!(
-                "{} was not found in this disc image. Only {} (USA) is supported.",
-                cfg.game.serial,
-                cfg.game.name
-            );
+            bail!("{} was not found in this disc image. Only {} (USA) is supported.", cfg.game.serial, cfg.game.name);
         }
     };
 
@@ -245,11 +226,8 @@ pub fn run_install(opts: InstallOptions, cancel: Arc<AtomicBool>, tx: Sender<Pro
                 let _ = tx.send(ProgressEvent::Cancelled);
             } else {
                 let compiler_error = matches!(current_step, Step::GetCompiler | Step::Compile | Step::Link);
-                let _ = tx.send(ProgressEvent::Failed {
-                    step: current_step,
-                    message: format!("{e:#}"),
-                    compiler_error,
-                });
+                let _ =
+                    tx.send(ProgressEvent::Failed { step: current_step, message: format!("{e:#}"), compiler_error });
             }
         }
     }
@@ -274,8 +252,7 @@ fn run_install_inner(
     fs::create_dir_all(&opts.out_dir)
         .with_context(|| format!("cannot create output folder {}", opts.out_dir.display()))?;
     let probe = opts.out_dir.join(".er-write-test");
-    File::create(&probe)
-        .with_context(|| format!("output folder is not writable: {}", opts.out_dir.display()))?;
+    File::create(&probe).with_context(|| format!("output folder is not writable: {}", opts.out_dir.display()))?;
     let _ = fs::remove_file(&probe);
 
     // 1. Verify ISO
@@ -494,14 +471,10 @@ fn install_runtime_exe(dest: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {
     {
         let exe = std::env::current_exe().context("locating setup executable")?;
         let dir = exe.parent().context("setup executable has no parent directory")?;
-        let candidates = [
-            dir.join(game_exe_name()),
-            dir.join(if cfg!(windows) { "game.exe" } else { "game" }),
-        ];
+        let candidates = [dir.join(game_exe_name()), dir.join(if cfg!(windows) { "game.exe" } else { "game" })];
         for src in candidates {
             if src.exists() {
-                fs::copy(&src, dest)
-                    .with_context(|| format!("copying {} to {}", src.display(), dest.display()))?;
+                fs::copy(&src, dest).with_context(|| format!("copying {} to {}", src.display(), dest.display()))?;
                 let _ = tx.send(ProgressEvent::Log(format!("Copied runtime from {}", src.display())));
                 return Ok(());
             }
@@ -515,27 +488,17 @@ fn install_runtime_exe(dest: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {
 
 fn run_smoke_test(game_exe: &Path, out_dir: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {
     let mut cmd = Command::new(game_exe);
-    cmd.arg("--check")
-        .current_dir(out_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("--check").current_dir(out_dir).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd
-        .output()
-        .with_context(|| format!("running {} --check", game_exe.display()))?;
+    let output = cmd.output().with_context(|| format!("running {} --check", game_exe.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
-            "installation verification failed ({}):\n{}{}",
-            output.status,
-            stdout.trim(),
-            stderr.trim()
-        );
+        bail!("installation verification failed ({}):\n{}{}", output.status, stdout.trim(), stderr.trim());
     }
     let _ = tx.send(ProgressEvent::Log("Smoke test passed (--check OK).".into()));
     Ok(())
