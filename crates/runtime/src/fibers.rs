@@ -25,6 +25,7 @@ static VU1_RUN_NS: AtomicU64 = AtomicU64::new(0);
 static XGKICK_NS: AtomicU64 = AtomicU64::new(0);
 static VU1_CALLS: AtomicU64 = AtomicU64::new(0);
 static VU1_INTERP_INSNS: AtomicU64 = AtomicU64::new(0);
+static VU1_GPU_BATCHES: AtomicU64 = AtomicU64::new(0);
 static GIF_DMA_NS: AtomicU64 = AtomicU64::new(0);
 static IOP_RUN_NS: AtomicU64 = AtomicU64::new(0);
 static VBLANK_HOOK_NS: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +58,10 @@ pub(crate) fn add_vu1_counts(calls: u64, interp_insns: u64) {
     }
 }
 
+pub(crate) fn add_vu1_gpu_batch() {
+    VU1_GPU_BATCHES.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn add_gif_ns(ns: u64) {
     GIF_DMA_NS.fetch_add(ns, Ordering::Relaxed);
 }
@@ -78,13 +83,14 @@ pub(crate) fn take_subsystem_ns() -> (u64, u64, u64, u64) {
     )
 }
 
-pub(crate) fn take_vif_detail_ns() -> (u64, u64, u64, u64, u64) {
+pub(crate) fn take_vif_detail_ns() -> (u64, u64, u64, u64, u64, u64) {
     (
         VIF_UNPACK_NS.swap(0, Ordering::Relaxed),
         VU1_RUN_NS.swap(0, Ordering::Relaxed),
         XGKICK_NS.swap(0, Ordering::Relaxed),
         VU1_CALLS.swap(0, Ordering::Relaxed),
         VU1_INTERP_INSNS.swap(0, Ordering::Relaxed),
+        VU1_GPU_BATCHES.swap(0, Ordering::Relaxed),
     )
 }
 
