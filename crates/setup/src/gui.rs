@@ -705,6 +705,7 @@ fn info_row(
 fn text_link(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
     let resp = ui.add(
         egui::Label::new(RichText::new(label).color(color).size(13.0))
+            .selectable(false)
             .sense(Sense::click()),
     );
     if resp.hovered() {

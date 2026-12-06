@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), feature = "dist"), windows_subsystem = "windows")]
+
 mod audio;
 mod config;
 mod controls;
