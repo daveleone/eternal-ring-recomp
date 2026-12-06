@@ -62,6 +62,23 @@ pub(crate) fn add_vu1_gpu_batch() {
     VU1_GPU_BATCHES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Why VU1 batches did not go to the GPU, for `ER_GS_STATS`: by reason, then
+/// a sample of what failed the check.
+pub(crate) const VU1_FALLBACK_REASONS: [&str; 5] = ["entry", "tag", "bounds", "preamble", "draw"];
+static VU1_FALLBACKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static VU1_FALLBACK_SAMPLE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn add_vu1_gpu_fallback(reason: usize, sample: u64) {
+    VU1_FALLBACKS[reason].fetch_add(1, Ordering::Relaxed);
+    VU1_FALLBACK_SAMPLE[reason].store(sample, Ordering::Relaxed);
+}
+
+pub(crate) fn take_vu1_gpu_fallbacks() -> [(u64, u64); 5] {
+    std::array::from_fn(|k| {
+        (VU1_FALLBACKS[k].swap(0, Ordering::Relaxed), VU1_FALLBACK_SAMPLE[k].load(Ordering::Relaxed))
+    })
+}
+
 pub(crate) fn add_gif_ns(ns: u64) {
     GIF_DMA_NS.fetch_add(ns, Ordering::Relaxed);
 }

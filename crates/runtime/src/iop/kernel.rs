@@ -351,12 +351,14 @@ impl Iop {
             // sceCdRead(lsn, sectors, buffer, mode): done when it returns.
             ("cdvdman", 6) => {
                 let mut data = vec![0; a1 as usize * SECTOR_SIZE];
+                self.debug.cd_reads += 1;
                 match self.disc.read(a0, &mut data) {
                     Ok(_) => {
                         self.mem.write_bytes(a2, &data);
                         1
                     }
                     Err(e) => {
+                        self.debug.cd_errors += 1;
                         eprintln!("[iop] sceCdRead: {e:#}");
                         0
                     }

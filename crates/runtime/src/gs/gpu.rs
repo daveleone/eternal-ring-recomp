@@ -113,6 +113,15 @@ impl GsStats {
                 self.tex_decodes as f64 / f,
                 (self.dec_ns as f64 / 1_000_000.0) / f,
             );
+            let fallbacks: Vec<String> = crate::fibers::take_vu1_gpu_fallbacks()
+                .iter()
+                .zip(crate::fibers::VU1_FALLBACK_REASONS)
+                .filter(|((n, _), _)| *n > 0)
+                .map(|((n, sample), why)| format!("{why}={:.0}(0x{sample:X})", *n as f64 / f))
+                .collect();
+            if !fallbacks.is_empty() {
+                eprintln!("[gs-stats] vu1 gpu fallbacks /frame: {}", fallbacks.join(" "));
+            }
             let last_bp = self.last_shown_bp;
             *self = GsStats { window_start: Some(now), last_shown_bp: last_bp, ..Default::default() };
         }
