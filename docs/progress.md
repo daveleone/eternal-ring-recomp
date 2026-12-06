@@ -424,3 +424,13 @@
   rejection, `ER_INTERP_DEBUG=1` diagnostics, and resilient Windows cursor
   confinement across resize/move/fullscreen/focus transitions (`controls.rs`,
   `window.rs`)
+- [x] Native GPU VU1 vertex shader (`vs_vu1` in `crates/runtime/src/gs/gpu.rs`):
+  `CODE_000` (unlit), `CODE_200` (3 directional lights + ambient) and `CODE_400`
+  (+ point light) batches skip CPU VU1 and GIF Path 1 entirely. The MSCAL set-up
+  block still runs on the CPU, the validated A+D preamble is kicked through Path 1,
+  and the raw input quadwords go straight to the GPU, which does projection,
+  lighting, fog, `ADC` strip/list/fan rejection and triangle expansion
+  (`crates/runtime/src/vu/mod.rs`). High-FPS replay reprojects these draws from
+  raw clip space. `CODE_600`, unvalidated packets, `ER_SW_GS=1`,
+  `ER_VU1_INTERPRET=1` and `ER_GPU_VU1=0` fall back to the CPU path; offloaded
+  batches show as `g` in `ER_GS_STATS=1`

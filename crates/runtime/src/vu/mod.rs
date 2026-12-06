@@ -22,8 +22,14 @@ mod lower;
 mod upper;
 
 use crate::gif::{Gif, Path};
-use crate::gs::Gs;
+use crate::gs::{self, Gs};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+fn gpu_vu1_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ER_GPU_VU1").is_none_or(|v| v != "0"))
+}
 
 /// In 64-bit instructions.
 pub const CODE_SIZE: usize = 2048;
@@ -85,6 +91,7 @@ pub struct Vu1 {
     stale: bool,
     logged: BTreeSet<u32>,
     kick_buf: Vec<u128>,
+    gpu_raw_buf: Vec<[f32; 4]>,
 }
 
 /// A VU1 program the recompiler compiled.
@@ -103,6 +110,11 @@ pub enum Exit {
     End(usize),
     /// The interpreter goes on from there, with no branch pending.
     Interpret(usize),
+}
+
+enum GpuVu1Outcome {
+    Handled,
+    Fallback(usize),
 }
 
 impl Default for Vu1 {
@@ -131,6 +143,7 @@ impl Default for Vu1 {
             stale: false,
             logged: BTreeSet::new(),
             kick_buf: Vec::new(),
+            gpu_raw_buf: Vec::new(),
         }
     }
 }
@@ -191,10 +204,16 @@ impl Vu1 {
             self.find_programs();
         }
         let mut pc = start.map_or(self.tpc, |s| s as usize % CODE_SIZE);
+        let stats = crate::gs::stats_enabled();
+        if gs.has_gpu() && gpu_vu1_enabled() && !self.programs.is_empty() {
+            match self.try_gpu_vu1(pc, gif, gs, stats) {
+                GpuVu1Outcome::Handled => return,
+                GpuVu1Outcome::Fallback(resume_pc) => pc = resume_pc,
+            }
+        }
         let mut branch = None;
         let mut ending = false;
         let mut left = LIMIT;
-        let stats = crate::gs::stats_enabled();
         let mut interp_insns = 0u64;
         // False for one instruction after compiled code gives up, so that the
         // interpreter gets past what stopped it.
@@ -239,6 +258,219 @@ impl Vu1 {
             crate::fibers::add_vu1_counts(1, interp_insns);
         }
         self.log_once(u32::MAX, "a program ran for 16M instructions without ending: stopped");
+    }
+
+    /// Attempts to offload Eternal Ring's `CODE_000`, `CODE_200`, or `CODE_400`
+    /// vertex batch directly to the GPU `vs_vu1` vertex shader.
+    fn try_gpu_vu1(&mut self, pc: usize, gif: &mut Gif, gs: &mut Gs, stats: bool) -> GpuVu1Outcome {
+        let program = self.entries[pc];
+        if program == 0 {
+            return GpuVu1Outcome::Fallback(pc);
+        }
+        let p_addr = self.programs[usize::from(program - 1)].addr;
+        let (variant, stride, setup_end, preamble_limit, cont_pc) = match (p_addr, pc) {
+            (0x000, 0x000) => (gs::Vu1Variant::Unlit000, 3usize, Some(0x022usize), 265usize, 0x092usize),
+            (0x000, 0x022 | 0x092) => (gs::Vu1Variant::Unlit000, 3, None, 265, 0x092),
+            (0x200, 0x200) => (gs::Vu1Variant::Lit200, 4, Some(0x228), 263, 0x2A5),
+            (0x200, 0x228 | 0x2A5) => (gs::Vu1Variant::Lit200, 4, None, 263, 0x2A5),
+            (0x400, 0x400) => (gs::Vu1Variant::PointLit400, 4, Some(0x444), 263, 0x4DA),
+            (0x400, 0x444 | 0x4DA) => (gs::Vu1Variant::PointLit400, 4, None, 263, 0x4DA),
+            _ => return GpuVu1Outcome::Fallback(pc),
+        };
+
+        // Run the tiny straight-line MSCAL set-up block on CPU so `vf` and `data[8..=11]`
+        // are bit-exact with the PS2 hardware before batch dispatch (or fallback).
+        let resume_pc = if let Some(batch_entry) = setup_end {
+            for i in pc..batch_entry {
+                self.exec(self.pairs[i], gif, gs);
+            }
+            batch_entry
+        } else {
+            pc
+        };
+
+        let top = usize::from(self.top) % DATA_SIZE;
+        let tag = self.data[top];
+        let n_verts = tag[0] & 0x7FFF;
+        let eop = (tag[0] >> 15) & 1 != 0;
+        let pre = (tag[1] >> 14) & 1 != 0;
+        let prim = u64::from((tag[1] >> 15) & 0x7FF);
+        let kind = prim & 7;
+        let uv_mode = prim & (1 << 8) != 0;
+        let flg = (tag[1] >> 26) & 3;
+        let nreg = (tag[1] >> 28) & 0xF;
+        let regs = u64::from(tag[2]) | (u64::from(tag[3]) << 32);
+        if n_verts < 3
+            || !eop
+            || !pre
+            || !matches!(kind, 3..=5)
+            || uv_mode
+            || flg != 0
+            || nreg != 3
+            || (regs & 0xFFF) != 0x412
+        {
+            return GpuVu1Outcome::Fallback(resume_pc);
+        }
+        let fan_flag = (tag[3] & 1) != 0;
+
+        let in_start = top + 1;
+        let in_qwords = n_verts as usize * stride;
+        let in_end = in_start + in_qwords;
+        let pre_start = top + 256;
+        let pre_cap = top + preamble_limit;
+        if in_end > DATA_SIZE || in_end > pre_start || pre_cap > DATA_SIZE {
+            return GpuVu1Outcome::Fallback(resume_pc);
+        }
+
+        // Validate that the preamble at TOP+256 is a bounded, idempotent A+D GIF packet
+        // ending with EOP before the junk/tag area.
+        let mut cursor = pre_start;
+        loop {
+            if cursor >= pre_cap {
+                return GpuVu1Outcome::Fallback(resume_pc);
+            }
+            let ptag = self.data[cursor];
+            let p_nloop = (ptag[0] & 0x7FFF) as usize;
+            let p_eop = (ptag[0] >> 15) & 1 != 0;
+            let p_pre = (ptag[1] >> 14) & 1 != 0;
+            let p_flg = (ptag[1] >> 26) & 3;
+            let p_nreg = match (ptag[1] >> 28) & 0xF {
+                0 => 16usize,
+                n => n as usize,
+            };
+            let p_reg0 = ptag[2] & 0xF;
+            if p_pre || p_flg != 0 || (p_nloop > 0 && (p_nreg != 1 || p_reg0 != 0xE)) {
+                return GpuVu1Outcome::Fallback(resume_pc);
+            }
+            let next = cursor + 1 + p_nloop;
+            if next > pre_cap {
+                return GpuVu1Outcome::Fallback(resume_pc);
+            }
+            for q in &self.data[(cursor + 1)..next] {
+                let reg_id = (q[2] & 0xFF) as u8;
+                if matches!(
+                    reg_id,
+                    gs::reg::XYZ2
+                        | gs::reg::XYZF2
+                        | gs::reg::XYZ3
+                        | gs::reg::XYZF3
+                        | gs::reg::TRXDIR
+                        | gs::reg::HWREG
+                        | gs::reg::SIGNAL
+                        | gs::reg::FINISH
+                ) {
+                    return GpuVu1Outcome::Fallback(resume_pc);
+                }
+            }
+            cursor = next;
+            if p_eop {
+                break;
+            }
+        }
+        let pre_end = cursor;
+
+        // Convert raw input quadwords with exact PS2 float clamping (denormal flush + max finite).
+        self.gpu_raw_buf.clear();
+        self.gpu_raw_buf.reserve(in_qwords);
+        for q in &self.data[in_start..in_end] {
+            self.gpu_raw_buf.push([float(q[0]), float(q[1]), float(q[2]), float(q[3])]);
+        }
+
+        let vf_f4 = |r: [u32; 4]| [float(r[0]), float(r[1]), float(r[2]), float(r[3])];
+        let c_mat = [vf_f4(self.vf[1]), vf_f4(self.vf[2]), vf_f4(self.vf[3]), vf_f4(self.vf[4])];
+        let n_mat = [vf_f4(self.vf[5]), vf_f4(self.vf[6]), vf_f4(self.vf[7])];
+        let light_col = [vf_f4(self.vf[8]), vf_f4(self.vf[9]), vf_f4(self.vf[10])];
+        let ambient = vf_f4(self.vf[11]);
+        let point_pos = vf_f4(self.vf[12]);
+        let point_col = vf_f4(self.vf[13]);
+        // CODE_000 and CODE_200 reload fog from mem[20].zw every batch; CODE_400 keeps vf16.zw from MSCAL.
+        let fog_src = match variant {
+            gs::Vu1Variant::PointLit400 => self.vf[16],
+            _ => self.data[20],
+        };
+        let fog_zw = [float(fog_src[2]), float(fog_src[3])];
+
+        // Kick the validated A+D preamble through GIF Path 1 so GS state (TEX0, ALPHA, etc.) is up to date.
+        self.kick_buf.clear();
+        for q in &self.data[pre_start..pre_end] {
+            let qw = u128::from(q[0]) | u128::from(q[1]) << 32 | u128::from(q[2]) << 64 | u128::from(q[3]) << 96;
+            self.kick_buf.push(qw);
+        }
+        gif.write(Path::One, gs, &self.kick_buf);
+
+        // Compute last vertex state for Q-dependent LOD, GS register parity, and CODE_600's carried `vf21`.
+        let last_base = (n_verts as usize - 1) * stride;
+        let p = self.gpu_raw_buf[last_base];
+        let clip = [
+            c_mat[0][0] * p[0] + c_mat[1][0] * p[1] + c_mat[2][0] * p[2] + c_mat[3][0] * p[3],
+            c_mat[0][1] * p[0] + c_mat[1][1] * p[1] + c_mat[2][1] * p[2] + c_mat[3][1] * p[3],
+            c_mat[0][2] * p[0] + c_mat[1][2] * p[1] + c_mat[2][2] * p[2] + c_mat[3][2] * p[3],
+            c_mat[0][3] * p[0] + c_mat[1][3] * p[1] + c_mat[2][3] * p[2] + c_mat[3][3] * p[3],
+        ];
+        let q_last = if clip[3].abs() > 1e-20 { 1.0 / clip[3] } else { 0.0 };
+        let scr = [clip[0] * q_last, clip[1] * q_last, clip[2] * q_last];
+        let fog_last = (fog_zw[0] + fog_zw[1] * q_last).clamp(0.0, 255.0);
+        let ftoi4 = |v: f32| ((v * 16.0).clamp(-2_147_483_648.0, 2_147_483_520.0) as i32) as u32;
+        let last_vf21 = [ftoi4(scr[0]), ftoi4(scr[1]), ftoi4(scr[2]), ftoi4(fog_last) & 0xFFFF];
+        let a = self.gpu_raw_buf[last_base + if variant == gs::Vu1Variant::Unlit000 { 1 } else { 2 }];
+        let last_stq = (a[0] * q_last, a[1] * q_last, a[2] * q_last);
+        let ftoi0_byte = |v: f32| ((v.clamp(-65536.0, 65535.0) as i32) as u32) & 0xFF;
+        let last_rgba = match variant {
+            gs::Vu1Variant::Unlit000 => {
+                let col = self.gpu_raw_buf[last_base + 2];
+                ftoi0_byte(col[0]) | (ftoi0_byte(col[1]) << 8) | (ftoi0_byte(col[2]) << 16) | (ftoi0_byte(col[3]) << 24)
+            }
+            _ => {
+                let n = self.gpu_raw_buf[last_base + 1];
+                let vc = self.gpu_raw_buf[last_base + 3];
+                let d0 = (n_mat[0][0] * n[0] + n_mat[1][0] * n[1] + n_mat[2][0] * n[2]).max(0.0);
+                let d1 = (n_mat[0][1] * n[0] + n_mat[1][1] * n[1] + n_mat[2][1] * n[2]).max(0.0);
+                let d2 = (n_mat[0][2] * n[0] + n_mat[1][2] * n[1] + n_mat[2][2] * n[2]).max(0.0);
+                let mut rgb = [
+                    (light_col[0][0] * d0 + light_col[1][0] * d1 + light_col[2][0] * d2 + ambient[0]) * vc[0],
+                    (light_col[0][1] * d0 + light_col[1][1] * d1 + light_col[2][1] * d2 + ambient[1]) * vc[1],
+                    (light_col[0][2] * d0 + light_col[1][2] * d1 + light_col[2][2] * d2 + ambient[2]) * vc[2],
+                ];
+                if variant == gs::Vu1Variant::PointLit400 {
+                    let dx = p[0] - point_pos[0];
+                    let dy = p[1] - point_pos[1];
+                    let dz = p[2] - point_pos[2];
+                    let att = 1.0 - (dx * dx + dy * dy + dz * dz).sqrt() * point_pos[3];
+                    rgb[0] += (point_col[0] * att).max(0.0);
+                    rgb[1] += (point_col[1] * att).max(0.0);
+                    rgb[2] += (point_col[2] * att).max(0.0);
+                }
+                ftoi0_byte(rgb[0].min(255.0))
+                    | (ftoi0_byte(rgb[1].min(255.0)) << 8)
+                    | (ftoi0_byte(rgb[2].min(255.0)) << 16)
+                    | (128u32 << 24)
+            }
+        };
+
+        let desc = gs::Vu1BatchDesc {
+            variant,
+            c_mat,
+            n_mat,
+            light_col,
+            ambient,
+            point_pos,
+            point_col,
+            fog_zw,
+            n_verts,
+            fan_flag,
+            q_last,
+            raw_verts: &self.gpu_raw_buf,
+        };
+        if gs.draw_vu1_batch(prim, desc, last_stq, last_rgba) {
+            self.vf[21] = last_vf21;
+            self.tpc = cont_pc;
+            if stats {
+                crate::fibers::add_vu1_gpu_batch();
+            }
+            GpuVu1Outcome::Handled
+        } else {
+            GpuVu1Outcome::Fallback(resume_pc)
+        }
     }
 
     /// Runs one pair, and returns where its branch goes, after the delay slot.
