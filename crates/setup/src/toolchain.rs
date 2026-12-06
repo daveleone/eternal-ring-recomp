@@ -133,24 +133,25 @@ pub fn ensure_compiler(
         }
     }
 
-    // 4. Cached Zig in %LOCALAPPDATA%/eternal-ring-setup/zig-<ver>/
-    let zig_dir = cache_dir.join(format!("zig-{ZIG_VERSION}"));
-    if let Some(found) = find_zig_in_dir(&zig_dir) {
-        on_log(format!("Using cached Zig {ZIG_VERSION}: {}", found.display()));
-        return Ok(Compiler { path: found, kind: CompilerKind::Zig, cache_dir });
-    }
-
-    // 5. System zig on PATH (fast & self-contained on both Windows and Linux).
+    // 4. System zig on PATH (self-contained on both Windows and Linux).
     if let Some(sys_zig) = probe_command(zig_exe_name(), &["version"]) {
         on_log(format!("Using system Zig: {}", sys_zig.display()));
         return Ok(Compiler { path: sys_zig, kind: CompilerKind::Zig, cache_dir });
     }
 
-    // 6. On Linux, system clang on PATH is usually ready to link .so directly.
-    #[cfg(target_os = "linux")]
-    if let Some(sys_clang) = probe_command("clang", &["--version"]) {
+    // 5. System clang (PATH, or LLVM's default Windows install path), verified with
+    //    a quick shared-library link probe so a clang without a Windows SDK/linker
+    //    falls through cleanly to portable Zig.
+    if let Some(sys_clang) = find_working_clang(&cache_dir) {
         on_log(format!("Using system clang: {}", sys_clang.display()));
         return Ok(Compiler { path: sys_clang, kind: CompilerKind::Clang, cache_dir });
+    }
+
+    // 6. Cached Zig in %LOCALAPPDATA%/eternal-ring-setup/zig-<ver>/
+    let zig_dir = cache_dir.join(format!("zig-{ZIG_VERSION}"));
+    if let Some(found) = find_zig_in_dir(&zig_dir) {
+        on_log(format!("Using cached Zig {ZIG_VERSION}: {}", found.display()));
+        return Ok(Compiler { path: found, kind: CompilerKind::Zig, cache_dir });
     }
 
     // 7. Download pinned Zig archive (verified by SHA-256).
@@ -158,6 +159,50 @@ pub fn ensure_compiler(
     let found = find_zig_in_dir(&zig_dir)
         .with_context(|| format!("extracted Zig archive in {} did not contain {}", zig_dir.display(), zig_exe_name()))?;
     Ok(Compiler { path: found, kind: CompilerKind::Zig, cache_dir })
+}
+
+fn find_working_clang(cache_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("clang")];
+    #[cfg(windows)]
+    {
+        let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
+        if llvm.exists() {
+            candidates.push(llvm);
+        }
+    }
+
+    for candidate in candidates {
+        if probe_clang_shared_link(&candidate, cache_dir) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_clang_shared_link(clang: &Path, cache_dir: &Path) -> bool {
+    let probe_dir = cache_dir.join(format!("clang-probe-{}", std::process::id()));
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src = probe_dir.join("probe.c");
+    let out = probe_dir.join(if cfg!(windows) { "probe.dll" } else { "libprobe.so" });
+    let code = if cfg!(windows) {
+        "__declspec(dllexport) int er_probe(void) { return 1; }\n"
+    } else {
+        "int er_probe(void) { return 1; }\n"
+    };
+    let ok = fs::write(&src, code).is_ok() && {
+        let mut cmd = Command::new(clang);
+        cmd.args(["-O2", "-std=c11", "-shared"]);
+        #[cfg(not(windows))]
+        cmd.arg("-fPIC");
+        cmd.arg(&src).arg("-o").arg(&out);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        hide_console(&mut cmd);
+        cmd.status().is_ok_and(|s| s.success()) && out.exists()
+    };
+    let _ = fs::remove_dir_all(&probe_dir);
+    ok
 }
 
 fn probe_command(program: &str, args: &[&str]) -> Option<PathBuf> {
