@@ -8,6 +8,7 @@ members = [
     "crates/game",
     "crates/xtask",
     "crates/vu1-check",
+    "crates/setup",
 ]
 default-members = ["crates/game"]
 

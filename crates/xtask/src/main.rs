@@ -1,6 +1,7 @@
 //! cargo xtask extract <iso>   copy the game files out of your disc image into game/
 //! cargo xtask recomp          translate game/SLUS_200.15 into generated/*.c
 //! cargo xtask run [args]      build (release) and run the game
+//! cargo xtask dist            build a distributable eternal-ring-setup executable (embeds dist game runtime)
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -48,8 +49,34 @@ fn main() -> Result<()> {
             a.extend(args[1..].iter().map(String::as_str));
             cargo(&root, &a)
         }
-        _ => bail!("usage: cargo xtask <extract <iso> | recomp | run>"),
+        Some("dist") => dist(&root),
+        _ => bail!("usage: cargo xtask <extract <iso> | recomp | run | dist>"),
     }
+}
+
+fn dist(root: &Path) -> Result<()> {
+    eprintln!("dist: building generic game runtime (--features dist)...");
+    cargo(&root, &["build", "--release", "--package", "game", "--features", "dist"])?;
+    let game_bin = root
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) { "game.exe" } else { "game" });
+    ensure!(game_bin.exists(), "expected built game binary at {}", game_bin.display());
+
+    eprintln!("dist: building eternal-ring-setup with embedded runtime...");
+    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["build", "--release", "--package", "setup"])
+        .env("ER_DIST_GAME_EXE", &game_bin)
+        .current_dir(root)
+        .status()?;
+    ensure!(status.success(), "cargo build --release --package setup failed");
+
+    let setup_bin = root
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) { "eternal-ring-setup.exe" } else { "eternal-ring-setup" });
+    eprintln!("dist: ready -> {}", setup_bin.display());
+    Ok(())
 }
 
 fn cargo(root: &Path, args: &[&str]) -> Result<()> {
