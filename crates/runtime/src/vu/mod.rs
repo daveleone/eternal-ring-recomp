@@ -338,14 +338,14 @@ impl Vu1 {
             let ptag = self.data[cursor];
             let p_nloop = (ptag[0] & 0x7FFF) as usize;
             let p_eop = (ptag[0] >> 15) & 1 != 0;
-            let p_pre = (ptag[1] >> 14) & 1 != 0;
             let p_flg = (ptag[1] >> 26) & 3;
             let p_nreg = match (ptag[1] >> 28) & 0xF {
                 0 => 16usize,
                 n => n as usize,
             };
             let p_reg0 = ptag[2] & 0xF;
-            if p_pre || p_flg != 0 || (p_nloop > 0 && (p_nreg != 1 || p_reg0 != 0xE)) {
+            // PRE only writes the tag's PRIM field, which the batch's own tag overwrites.
+            if p_flg != 0 || (p_nloop > 0 && (p_nreg != 1 || p_reg0 != 0xE)) {
                 return fallback(3, u64::from(ptag[1]) << 32 | u64::from(ptag[0]), resume_pc);
             }
             let next = cursor + 1 + p_nloop;
