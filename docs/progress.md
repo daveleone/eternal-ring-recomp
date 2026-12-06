@@ -9,7 +9,7 @@
   (1,718 functions, 38.6% of instructions translated; stops at
   `sq zero, 0(v0)` at 0x00100020, the first instruction of the startup code)
 - [x] Confirm `ERDATA.BIN` table units: sectors, after a 16-sector header (see findings)
-- [ ] `ERDATA.BIN` unpacker (`formats::erdata` needs fixing first)
+- [x] `ERDATA.BIN` unpacker: `cargo xtask unpack [dir]` (469 entries, `NNNN.bin` by slot)
 
 ## Step 1: recompiler
 - [x] Branches and delay slots (incl. branch-likely), calls, tail calls, syscalls
@@ -436,6 +436,14 @@
   batches show as `g` in `ER_GS_STATS=1`. Accepts `PRE`-flagged A+D preambles so
   real VU1 batches reach `vs_vu1`, reports fallback reasons in `ER_GS_STATS=1`,
   and adds `ER_AUDIO_DEBUG=1` IOP/SPU2 telemetry
+- [x] HD texture packs (`crates/runtime/src/gs/texpack.rs`): stable 64-bit
+  content hashes of decoded textures, `ER_DUMP_TEXTURES` dumps
+  (`<hash>_<w>x<h>.png`, background writer), and PNG replacements found
+  recursively under `textures/` (`ER_TEXTURE_DIR`) uploaded at their native
+  size. The shader scales texel coordinates per axis (`tex_hd`), so point,
+  bilinear, `REPEAT`/`CLAMP`/`REGION_CLAMP`/`REGION_REPEAT` and
+  `textureSampleGrad` all sample the HD image. PC Options → Display →
+  Custom Textures (`ER_CUSTOM_TEXTURES`)
 - [x] High-FPS replay & texture-churn fixes (`crates/runtime/src/interp.rs`,
   `crates/runtime/src/gs/gpu.rs`, `crates/runtime/src/hooks.rs`,
   `config/slus_200.15.toml`): rebuilds stale `ViewScreen`/`WorldView` matrices

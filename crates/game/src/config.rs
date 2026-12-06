@@ -249,6 +249,8 @@ pub struct DisplayConfig {
     pub res_scale: u32,
     pub anti_aliasing: AntiAliasing,
     pub anisotropy: Anisotropy,
+    /// HD texture packs from `textures/` (or `ER_TEXTURE_DIR`).
+    pub custom_textures: bool,
     pub sharp_filter: bool,
     pub vsync: bool,
     pub fps_limit: FpsLimit,
@@ -267,6 +269,7 @@ impl Default for DisplayConfig {
             res_scale: 2,
             anti_aliasing: AntiAliasing::Off,
             anisotropy: Anisotropy::Off,
+            custom_textures: true,
             sharp_filter: false,
             vsync: true,
             fps_limit: FpsLimit::Uncapped,
@@ -511,6 +514,14 @@ fn key_entry(code: KeyCode) -> Option<&'static (KeyCode, &'static str, &'static 
 }
 
 /// The key's name in the config file, such as `"KeyW"` or `"Space"`.
+fn parse_on_off(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
 pub fn key_name(code: KeyCode) -> Option<&'static str> {
     key_entry(code).map(|&(_, name, _)| name)
 }
@@ -836,12 +847,11 @@ impl Config {
         if let Some(af) = var("ER_ANISOTROPY").as_deref().and_then(Anisotropy::parse) {
             self.display.anisotropy = af;
         }
-        if let Some(vsync) = var("ER_VSYNC") {
-            match vsync.trim().to_ascii_lowercase().as_str() {
-                "0" | "false" | "off" | "no" => self.display.vsync = false,
-                "1" | "true" | "on" | "yes" => self.display.vsync = true,
-                _ => {}
-            }
+        if let Some(on) = var("ER_VSYNC").as_deref().and_then(parse_on_off) {
+            self.display.vsync = on;
+        }
+        if let Some(on) = var("ER_CUSTOM_TEXTURES").as_deref().and_then(parse_on_off) {
+            self.display.custom_textures = on;
         }
         if let Some(limit) = var("ER_FPS_LIMIT").as_deref().and_then(FpsLimit::parse) {
             self.display.fps_limit = limit;
@@ -1038,6 +1048,7 @@ mod tests {
         config.display.anti_aliasing = AntiAliasing::Msaa4xFxaa;
         config.display.anisotropy = Anisotropy::X8;
         config.display.vsync = false;
+        config.display.custom_textures = false;
         config.display.fps_limit = FpsLimit::Fps144;
         config.display.res_scale = 3;
         config.controls.mouse_sensitivity = 0.2;
@@ -1062,6 +1073,7 @@ mute_in_background = true"
         assert!(text.contains("anti_aliasing = \"msaa4x+fxaa\""), "{text}");
         assert!(text.contains("anisotropy = \"8x\""), "{text}");
         assert!(text.contains("vsync = false\n"), "{text}");
+        assert!(text.contains("custom_textures = false\n"), "{text}");
         assert!(text.contains("fps_limit = \"144\"\n"), "{text}");
         assert!(text.contains("mouse_sensitivity = 0.2\n"), "{text}");
         assert!(text.contains("rumble = false\n"), "{text}");
@@ -1120,6 +1132,7 @@ mute_in_background = true"
             ("ER_FOV", "1.25"),
             ("ER_ANISOTROPY", "16x"),
             ("ER_VSYNC", "off"),
+            ("ER_CUSTOM_TEXTURES", "0"),
             ("ER_FPS_LIMIT", "120"),
             ("ER_RES_SCALE", "3"),
             ("ER_CLASSIC_CONTROLS", "1"),
@@ -1131,6 +1144,7 @@ mute_in_background = true"
         assert_eq!(config.display.fov_scale, 1.25);
         assert_eq!(config.display.anisotropy, Anisotropy::X16);
         assert!(!config.display.vsync);
+        assert!(!config.display.custom_textures);
         assert_eq!(config.display.fps_limit, FpsLimit::Fps120);
         assert_eq!(config.display.res_scale, 3);
         assert!(!config.controls.modern);

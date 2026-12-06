@@ -83,6 +83,6 @@ block transfer feeds to SPU2 core 1 in auto-DMA, one half after the other.
   end of the header: the game reads entry `i` with
   `sceCdRead(lsn + 16 + offset, size, ...)` (0x001C16C0), and the last entry
   ends exactly at the end of the file. Entry 0 is data (1,312 sectors), not
-  the table, as first assumed (`formats::erdata` still assumes it).
+  the table, as first assumed.
 - `VOICE/VOICEALL.ADX` (446 MB): CRI ADX audio, streamed.
 - Six `.PSS` videos (Sony MPEG-2).

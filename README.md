@@ -59,6 +59,9 @@ cargo xtask run
 
 # Or build the standalone distributable setup executable (no game code embedded)
 cargo xtask dist
+
+# Optional: unpack game/ERDATA.BIN into unpacked/ (or a folder you name), one NNNN.bin per slot
+cargo xtask unpack
 ```
 
 `cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, `ER_GPU_VU1=0` disables the GPU VU1 vertex shader, `ER_FPS_LIMIT=60|120|144|165|240|uncapped` sets the presentation frame-rate cap, `ER_ANISOTROPY=off|2x|4x|8x|16x` sets anisotropic filtering, `ER_FOV=0.75..1.35` scales the field of view, `ER_HUD_ASPECT=anchored|centered|stretched` picks how 2D UI fits a wide screen, `ER_VSYNC=0` turns VSync off, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
@@ -108,6 +111,28 @@ points, and are saved whenever they change. The environment variables above over
 it for one run.
 
 F8 switches the window between the picture and all of GS memory.
+
+### HD texture packs
+
+The hardware renderer can dump the game's textures and replace them with
+higher-resolution PNGs. Each texture is named by a 64-bit hash of its decoded
+pixels and size, so a name stays the same wherever the game puts it in GS memory.
+
+- **Dump:** run with `ER_DUMP_TEXTURES=1` and every new texture is written once as
+  `textures/dump/<hash>_<w>x<h>.png` (or set `ER_DUMP_TEXTURES=<folder>`).
+  Writing happens on a background thread.
+- **Replace:** put `<hash>.png` or `<hash>_<anything>.png` anywhere under
+  `textures/` (next to `game/`, or in `ER_TEXTURE_DIR`). Subfolders are searched,
+  so each pack can keep its own folder; `dump/` folders are skipped, and when two
+  files share a hash the first in name order wins. A replacement must be a whole
+  multiple of the original size (for example 2×, 4× or 8×, up to 16× and
+  8192 px per side). It is drawn at its full resolution with every PS2 filter
+  and wrap mode, mipmaps and anisotropic filtering.
+- PNG alpha 255 is the PS2's fully opaque (`0x80`); dumps are written that way.
+- PC Options → Display → **Custom Textures** (default On, `custom_textures` in
+  `settings.toml`, `ER_CUSTOM_TEXTURES=0|1`) turns replacements off and on; turning
+  it on again rescans `textures/`, so you can add packs while playing. The
+  software renderer (`ER_SW_GS=1`) does not use packs.
 
 The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
 elsewhere): each save is a directory in it, as on a real card.

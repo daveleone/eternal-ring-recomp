@@ -1,4 +1,5 @@
 //! cargo xtask extract <iso>   copy the game files out of your disc image into game/
+//! cargo xtask unpack [dir]  unpack game/ERDATA.BIN into dir (default unpacked/)
 //! cargo xtask recomp          translate game/SLUS_200.15 into generated/*.c
 //! cargo xtask run [args]      build (release) and run the game
 //! cargo xtask dist            build a distributable eternal-ring-setup executable (embeds dist game runtime)
@@ -41,6 +42,7 @@ fn main() -> Result<()> {
     let root = root();
     match args.first().map(String::as_str) {
         Some("extract") => extract(&root, args.get(1).context("usage: cargo xtask extract <iso>")?),
+        Some("unpack") => unpack(&root, args.get(1).map_or_else(|| root.join("unpacked"), PathBuf::from)),
         Some("recomp") => {
             cargo(&root, &["run", "--release", "--package", "recomp", "--", CONFIG, "game/SLUS_200.15", "generated"])
         }
@@ -50,7 +52,7 @@ fn main() -> Result<()> {
             cargo(&root, &a)
         }
         Some("dist") => dist(&root),
-        _ => bail!("usage: cargo xtask <extract <iso> | recomp | run | dist>"),
+        _ => bail!("usage: cargo xtask <extract <iso> | unpack [dir] | recomp | run | dist>"),
     }
 }
 
@@ -84,6 +86,17 @@ fn cargo(root: &Path, args: &[&str]) -> Result<()> {
         .current_dir(root)
         .status()?;
     ensure!(status.success(), "cargo {} failed", args.join(" "));
+    Ok(())
+}
+
+fn unpack(root: &Path, out: PathBuf) -> Result<()> {
+    let path = root.join("game/ERDATA.BIN");
+    let mut archive = std::io::BufReader::new(
+        std::fs::File::open(&path)
+            .with_context(|| format!("opening {} (run cargo xtask extract first)", path.display()))?,
+    );
+    let stats = formats::erdata::unpack(&mut archive, &out)?;
+    eprintln!("unpack: {} entries, {:.1} MB -> {}", stats.entries, stats.bytes as f64 / 1048576.0, out.display());
     Ok(())
 }
 

@@ -31,8 +31,41 @@ pub fn save_dir() -> PathBuf {
     std::env::var_os("ER_SAVE_DIR").map(PathBuf::from).unwrap_or_else(|| base_dir().join("saves"))
 }
 
+/// `ER_TEXTURE_DIR`, else `textures/` in [`base_dir`]: HD replacement packs.
+pub fn texture_dir() -> PathBuf {
+    std::env::var_os("ER_TEXTURE_DIR").map(PathBuf::from).unwrap_or_else(|| base_dir().join("textures"))
+}
+
+/// Where `ER_DUMP_TEXTURES` sends dumps: `1`/`on` means `textures/dump/` in
+/// [`base_dir`], any other non-off value is a folder.
+pub fn texture_dump_dir() -> Option<PathBuf> {
+    dump_dir_from(std::env::var_os("ER_DUMP_TEXTURES")?.to_str()?, &base_dir())
+}
+
+fn dump_dir_from(value: &str, base: &Path) -> Option<PathBuf> {
+    match value.trim() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(base.join("textures").join("dump")),
+        dir => Some(PathBuf::from(dir)),
+    }
+}
+
 /// An ffmpeg shipped in [`base_dir`], else `ffmpeg` from PATH.
 pub fn ffmpeg() -> PathBuf {
     let bundled = base_dir().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
     if bundled.is_file() { bundled } else { "ffmpeg".into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dump_dir_values() {
+        let base = Path::new("base");
+        assert_eq!(dump_dir_from("0", base), None);
+        assert_eq!(dump_dir_from("", base), None);
+        assert_eq!(dump_dir_from("1", base), Some(base.join("textures").join("dump")));
+        assert_eq!(dump_dir_from("my/dumps", base), Some(PathBuf::from("my/dumps")));
+    }
 }

@@ -11,10 +11,11 @@ use super::display::Shown;
 use super::draw::Vertex;
 use super::memory::{self, LocalMemory, Swizzle, psm};
 use super::reg;
+use super::texpack::{HdImage, TexturePacks};
 use super::texture::{Clut, Texa};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const UNIFORM_STRIDE: usize = 256;
@@ -188,9 +189,11 @@ struct DrawParams {
     tex_dim: [i32; 4],
     /// `[x_off, y_off, 0, 0]` in physical texels (for sampling a sub-region of an RT).
     tex_off: [i32; 4],
+    /// `[sx, sy, 0, 0]`: texels per PS2 texel of an HD replacement, else 1.
+    tex_hd: [i32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<DrawParams>() == 96);
+const _: () = assert!(std::mem::size_of::<DrawParams>() == 112);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RtKey {
@@ -341,6 +344,8 @@ struct CachedTexture {
     mips_valid: bool,
     /// `frame_clock` when its pages last changed under it and it was decoded again.
     last_rebuild: Option<u64>,
+    /// Texels per PS2 texel `[sx, sy]`: above 1 for an HD replacement.
+    hd: [i32; 2],
 }
 
 impl CachedTexture {
@@ -627,7 +632,9 @@ pub struct GpuGs {
     uniform_bg: wgpu::BindGroup,
     decode_buf: Vec<u8>,
     last_rt: Option<(RtKey, u32, u64)>,
-    last_tex: Option<(TexCacheKey, u64, bool, u64, wgpu::BindGroup)>,
+    last_tex: Option<(TexCacheKey, u64, bool, u64, wgpu::BindGroup, [i32; 2])>,
+    /// Texture dumping and HD replacements, if set up.
+    packs: Option<TexturePacks>,
     fast_draw: Option<FastDrawCache>,
     /// True while at least one RT holds a valid reusable feedback snapshot.
     has_valid_feedback_snap: bool,
@@ -849,6 +856,7 @@ impl GpuGs {
             decode_buf: Vec::new(),
             last_rt: None,
             last_tex: None,
+            packs: None,
             fast_draw: None,
             has_valid_feedback_snap: false,
             present_ring: [None, None, None],
@@ -1614,25 +1622,15 @@ impl GpuGs {
                     flags_bits |= FLAG_HW_SAMPLE;
                 }
 
-                let (tex_id, tex_bg) = if let Some((lk, lg, lm, lid, lbg)) = &self.last_tex
-                    && *lk == cache_key
-                    && *lg == self.gen_clock
-                    && (!want_hw_sample || *lm)
-                {
-                    (*lid, lbg.clone())
-                } else {
-                    let (id, bg) =
-                        self.ensure_texture(mem, clut, cache_key, csa_blocks * 16, tex_pages, want_hw_sample);
-                    self.last_tex = Some((cache_key, self.gen_clock, want_hw_sample, id, bg.clone()));
-                    (id, bg)
-                };
+                let (tex_id, tex_bg, hd) =
+                    self.bind_texture(mem, clut, cache_key, csa_blocks, tex_pages, want_hw_sample);
                 (
                     TexSource::Bound(tex_id, tex_bg),
                     tw_f,
                     th_f,
                     wu,
                     wv,
-                    [decode_w as i32, decode_h as i32, 0, 0],
+                    [decode_w as i32 * hd[0], decode_h as i32 * hd[1], hd[0], hd[1]],
                     [0, 0, 0, 0],
                     1.0,
                 )
@@ -1683,6 +1681,7 @@ impl GpuGs {
             wrap_v,
             tex_dim: [tex_dim[0], tex_dim[1], self.scale as i32, i32::from(self.msaa > 1)],
             tex_off: [tex_off[0], tex_off[1], ox, oy],
+            tex_hd: [tex_dim[2].max(1), tex_dim[3].max(1), 0, 0],
         };
         let blend_const = (f64::from(fix_val) / 128.0).clamp(0.0, 1.0);
 
@@ -2059,19 +2058,10 @@ impl GpuGs {
                 if want_hw_sample {
                     flags_bits |= FLAG_HW_SAMPLE;
                 }
-                let (tex_id, tex_bg) = if let Some((lk, lg, lm, lid, lbg)) = &self.last_tex
-                    && *lk == cache_key
-                    && *lg == self.gen_clock
-                    && (!want_hw_sample || *lm)
-                {
-                    (*lid, lbg.clone())
-                } else {
-                    let (id, bg) =
-                        self.ensure_texture(mem, clut, cache_key, csa_blocks * 16, tex_pages, want_hw_sample);
-                    self.last_tex = Some((cache_key, self.gen_clock, want_hw_sample, id, bg.clone()));
-                    (id, bg)
-                };
-                (TexSource::Bound(tex_id, tex_bg), wu, wv, [decode_w as i32, decode_h as i32, 0, 0], [0, 0, 0, 0], 1.0)
+                let (tex_id, tex_bg, hd) =
+                    self.bind_texture(mem, clut, cache_key, csa_blocks, tex_pages, want_hw_sample);
+                let dim = [decode_w as i32 * hd[0], decode_h as i32 * hd[1], hd[0], hd[1]];
+                (TexSource::Bound(tex_id, tex_bg), wu, wv, dim, [0, 0, 0, 0], 1.0)
             }
         } else {
             (TexSource::Dummy, [0; 4], [0; 4], [1, 1, 0, 0], [0, 0, 0, 0], 1.0)
@@ -2118,6 +2108,7 @@ impl GpuGs {
             wrap_v,
             tex_dim: [tex_dim[0], tex_dim[1], self.scale as i32, i32::from(self.msaa > 1)],
             tex_off: [tex_off[0], tex_off[1], ox, oy],
+            tex_hd: [tex_dim[2].max(1), tex_dim[3].max(1), 0, 0],
         };
         let blend_const = (f64::from(fix_val) / 128.0).clamp(0.0, 1.0);
 
@@ -3279,6 +3270,77 @@ impl GpuGs {
         }
     }
 
+    /// Sets up texture dumping and HD replacements; `None` turns both off.
+    pub fn set_texture_packs(&mut self, packs: Option<TexturePacks>) {
+        self.packs = packs;
+        self.drop_texture_cache();
+    }
+
+    pub fn custom_textures(&self) -> bool {
+        self.packs.as_ref().is_some_and(TexturePacks::replacing)
+    }
+
+    /// Turns HD replacements on (rescanning the folder) or off; cached
+    /// textures are decoded again on their next use.
+    pub fn set_custom_textures(&mut self, on: bool) {
+        if let Some(packs) = &mut self.packs
+            && packs.replacing() != on
+        {
+            packs.set_replace(on);
+            self.drop_texture_cache();
+        }
+    }
+
+    fn drop_texture_cache(&mut self) {
+        self.flush();
+        self.tex_cache.clear();
+        self.last_tex = None;
+        self.fast_draw = None;
+    }
+
+    /// The bind group for a VRAM texture and its HD scale `[sx, sy]`.
+    fn bind_texture(
+        &mut self,
+        mem: &LocalMemory,
+        clut: &Clut,
+        key: TexCacheKey,
+        csa_blocks: u32,
+        pages: (u32, u32),
+        need_mips: bool,
+    ) -> (u64, wgpu::BindGroup, [i32; 2]) {
+        if let Some((lk, lg, lm, lid, lbg, lhd)) = &self.last_tex
+            && *lk == key
+            && *lg == self.gen_clock
+            && (!need_mips || *lm)
+        {
+            return (*lid, lbg.clone(), *lhd);
+        }
+        let (id, bg, hd) = self.ensure_texture(mem, clut, key, csa_blocks * 16, pages, need_mips);
+        self.last_tex = Some((key, self.gen_clock, need_mips, id, bg.clone(), hd));
+        (id, bg, hd)
+    }
+
+    /// Decodes `key` into `decode_buf`, dumps it, and returns its HD
+    /// replacement if a texture pack has one.
+    fn prepare_texels(&mut self, mem: &LocalMemory, clut: &Clut, key: &TexCacheKey, csa: u32) -> Option<Arc<HdImage>> {
+        self.decode_into_buf(mem, clut, key, csa);
+        self.packs.as_mut()?.process(key.decode_w, key.decode_h, &self.decode_buf)
+    }
+
+    /// Uploads what [`Self::prepare_texels`] produced to mip 0 of `texture`.
+    fn write_texels(&self, texture: &wgpu::Texture, key: &TexCacheKey, hd: Option<&HdImage>) {
+        let (data, w, h) = match hd {
+            Some(img) => (&img.rgba[..], img.width, img.height),
+            None => (&self.decode_buf[..], key.decode_w, key.decode_h),
+        };
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+
     fn ensure_texture(
         &mut self,
         mem: &LocalMemory,
@@ -3287,10 +3349,7 @@ impl GpuGs {
         csa: u32,
         pages: (u32, u32),
         need_mips: bool,
-    ) -> (u64, wgpu::BindGroup) {
-        let size = wgpu::Extent3d { width: key.decode_w, height: key.decode_h, depth_or_array_layers: 1 };
-        let full_mips = size.max_mips(wgpu::TextureDimension::D2);
-
+    ) -> (u64, wgpu::BindGroup, [i32; 2]) {
         if let Some(entry) = self.tex_cache.get_mut(&key) {
             let valid = if entry.validated_clock == self.gen_clock {
                 true
@@ -3305,18 +3364,19 @@ impl GpuGs {
                 }
             };
             if valid {
+                let full_mips = entry.res.texture.size().max_mips(wgpu::TextureDimension::D2);
                 let settling = entry.res.texture.mip_level_count() == 1 && entry.volatile(self.frame_clock);
                 if !need_mips || entry.mips_valid || full_mips <= 1 || settling {
                     entry.last_used = self.frame_clock;
                     entry.in_flight_flush = self.flush_serial;
-                    return (entry.res.id, entry.res.bind_group.clone());
+                    return (entry.res.id, entry.res.bind_group.clone(), entry.hd);
                 }
                 if entry.res.texture.mip_level_count() > 1 {
                     Self::queue_mip_gen(&mut self.pending_mips, &entry.res);
                     entry.mips_valid = true;
                     entry.last_used = self.frame_clock;
                     entry.in_flight_flush = self.flush_serial;
-                    return (entry.res.id, entry.res.bind_group.clone());
+                    return (entry.res.id, entry.res.bind_group.clone(), entry.hd);
                 }
             }
         }
@@ -3328,18 +3388,10 @@ impl GpuGs {
                 // Upgrade from 1-mip to mipmapped texture lazily when first drawn with AF.
                 let old_in_flight = entry.in_flight_flush == self.flush_serial
                     || (self.record_replay && entry.last_used + 2 > self.frame_clock);
-                let new_res = self.acquire_texture(key.decode_w, key.decode_h, full_mips);
-                self.decode_into_buf(mem, clut, &key, csa);
-                self.queue.write_texture(
-                    new_res.texture.as_image_copy(),
-                    &self.decode_buf,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(key.decode_w * 4),
-                        rows_per_image: None,
-                    },
-                    size,
-                );
+                let hd = self.prepare_texels(mem, clut, &key, csa);
+                let (w, h) = texel_size(&key, hd.as_deref());
+                let new_res = self.acquire_texture(w, h, full_mip_count(w, h));
+                self.write_texels(&new_res.texture, &key, hd.as_deref());
                 Self::queue_mip_gen(&mut self.pending_mips, &new_res);
                 let old_res = std::mem::replace(&mut entry.res, new_res);
                 if old_in_flight {
@@ -3347,10 +3399,11 @@ impl GpuGs {
                 } else {
                     self.recycle_texture(old_res);
                 }
+                entry.hd = hd_scale(&key, hd.as_deref());
                 entry.mips_valid = true;
                 entry.validated_clock = self.gen_clock;
                 entry.in_flight_flush = self.flush_serial;
-                let out = (entry.res.id, entry.res.bind_group.clone());
+                let out = (entry.res.id, entry.res.bind_group.clone(), entry.hd);
                 self.tex_cache.insert(key, entry);
                 return out;
             }
@@ -3359,13 +3412,17 @@ impl GpuGs {
             // still binds `entry.res`, swap in a pooled texture instead of overwriting in place.
             let volatile = entry.volatile(self.frame_clock);
             entry.last_rebuild = Some(self.frame_clock);
+            let hd = self.prepare_texels(mem, clut, &key, csa);
+            let (w, h) = texel_size(&key, hd.as_deref());
             let wants_mips = need_mips || (self.anisotropy > 1 && entry.res.texture.mip_level_count() > 1);
-            let want_mips = if wants_mips && !volatile { full_mips } else { 1 };
+            let want_mips = if wants_mips && !volatile { full_mip_count(w, h) } else { 1 };
             let in_use = entry.in_flight_flush == self.flush_serial
                 || (self.record_replay && entry.last_used + 2 > self.frame_clock);
-            let need_swap = in_use || entry.res.texture.mip_level_count() != want_mips;
+            let size = entry.res.texture.size();
+            let need_swap =
+                in_use || entry.res.texture.mip_level_count() != want_mips || (size.width, size.height) != (w, h);
             if need_swap {
-                let new_res = self.acquire_texture(key.decode_w, key.decode_h, want_mips);
+                let new_res = self.acquire_texture(w, h, want_mips);
                 let old_res = std::mem::replace(&mut entry.res, new_res);
                 if in_use {
                     self.retired_textures.push((self.frame_clock, old_res));
@@ -3374,13 +3431,8 @@ impl GpuGs {
                 }
             }
 
-            self.decode_into_buf(mem, clut, &key, csa);
-            self.queue.write_texture(
-                entry.res.texture.as_image_copy(),
-                &self.decode_buf,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
-                size,
-            );
+            self.write_texels(&entry.res.texture, &key, hd.as_deref());
+            entry.hd = hd_scale(&key, hd.as_deref());
             entry.built_gen = cur_gen;
             entry.validated_clock = self.gen_clock;
             entry.in_flight_flush = self.flush_serial;
@@ -3390,7 +3442,7 @@ impl GpuGs {
             } else {
                 entry.mips_valid = false;
             }
-            let out = (entry.res.id, entry.res.bind_group.clone());
+            let out = (entry.res.id, entry.res.bind_group.clone(), entry.hd);
             self.tex_cache.insert(key, entry);
             return out;
         }
@@ -3429,22 +3481,20 @@ impl GpuGs {
             self.last_tex = None;
         }
 
+        let hd = self.prepare_texels(mem, clut, &key, csa);
+        let (w, h) = texel_size(&key, hd.as_deref());
+        let full_mips = full_mip_count(w, h);
         let mip_level_count = if need_mips { full_mips } else { 1 };
-        let res = self.acquire_texture(key.decode_w, key.decode_h, mip_level_count);
-        self.decode_into_buf(mem, clut, &key, csa);
-        self.queue.write_texture(
-            res.texture.as_image_copy(),
-            &self.decode_buf,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.decode_w * 4), rows_per_image: None },
-            size,
-        );
+        let res = self.acquire_texture(w, h, mip_level_count);
+        self.write_texels(&res.texture, &key, hd.as_deref());
         let mips_valid = if need_mips && mip_level_count > 1 {
             Self::queue_mip_gen(&mut self.pending_mips, &res);
             true
         } else {
             false
         };
-        let out = (res.id, res.bind_group.clone());
+        let hd = hd_scale(&key, hd.as_deref());
+        let out = (res.id, res.bind_group.clone(), hd);
         self.tex_cache.insert(
             key,
             CachedTexture {
@@ -3455,6 +3505,7 @@ impl GpuGs {
                 in_flight_flush: self.flush_serial,
                 mips_valid,
                 last_rebuild: None,
+                hd,
             },
         );
         out
@@ -4521,6 +4572,19 @@ fn pages_overlap((a0, an): (u32, u32), (b0, bn): (u32, u32)) -> bool {
     d_ab < an || d_ba < bn
 }
 
+/// Size of the texture uploaded for `key`: the replacement's, else the decoded one.
+fn texel_size(key: &TexCacheKey, hd: Option<&HdImage>) -> (u32, u32) {
+    hd.map_or((key.decode_w, key.decode_h), |img| (img.width, img.height))
+}
+
+fn hd_scale(key: &TexCacheKey, hd: Option<&HdImage>) -> [i32; 2] {
+    hd.and_then(|img| img.scale_for(key.decode_w, key.decode_h)).map_or([1, 1], |(sx, sy)| [sx as i32, sy as i32])
+}
+
+fn full_mip_count(w: u32, h: u32) -> u32 {
+    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }.max_mips(wgpu::TextureDimension::D2)
+}
+
 fn decode_texture(mem: &LocalMemory, clut: &Clut, key: &TexCacheKey, csa: u32, out: &mut Vec<u8>) {
     let sw = Swizzle::new(key.psm, key.tbp, key.tbw);
     let texa = Texa::new(key.texa);
@@ -4895,6 +4959,7 @@ struct DrawParams {
     wrap_v: vec4<i32>,
     tex_dim: vec4<i32>,
     tex_off: vec4<i32>,
+    tex_hd: vec4<i32>,
 }
 
 struct ReprojParams {
@@ -5147,14 +5212,29 @@ fn wrap_coord(i: i32, w: vec4<i32>) -> i32 {
     }
 }
 
+// `i` in HD texels, `s` of them per PS2 texel: the wrap mode applies to the
+// PS2 texel, and clamps stop at the edge of its last HD texel.
+fn wrap_coord_hd(i: i32, w: vec4<i32>, s: i32) -> i32 {
+    if s == 1 {
+        return wrap_coord(i, w);
+    }
+    if w.x == 1 {
+        return clamp(i, 0, w.y * s - 1);
+    } else if w.x == 2 {
+        return clamp(i, w.z * s, w.w * s + s - 1);
+    }
+    let t = select(i / s, (i - s + 1) / s, i < 0);
+    return wrap_coord(t, w) * s + (i - t * s);
+}
+
 fn load_texel(u: i32, v: i32) -> vec4<f32> {
-    let x = clamp(wrap_coord(u, params.wrap_u) + params.tex_off.x, 0, params.tex_dim.x - 1);
-    let y = clamp(wrap_coord(v, params.wrap_v) + params.tex_off.y, 0, params.tex_dim.y - 1);
+    let x = clamp(wrap_coord_hd(u, params.wrap_u, params.tex_hd.x) + params.tex_off.x, 0, params.tex_dim.x - 1);
+    let y = clamp(wrap_coord_hd(v, params.wrap_v, params.tex_hd.y) + params.tex_off.y, 0, params.tex_dim.y - 1);
     return textureLoad(src_tex, vec2<i32>(x, y), 0) * 255.0;
 }
 
 fn sample_tex(uv_in: vec2<f32>) -> vec4<f32> {
-    let uv = uv_in * params.viewport.w;
+    let uv = uv_in * params.viewport.w * vec2<f32>(params.tex_hd.xy);
     if (params.flags.x & 2u) != 0u {
         let p = uv - vec2<f32>(0.5, 0.5);
         let p0 = floor(p);
@@ -5199,7 +5279,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = clamp(floor(color + 0.5), vec4<f32>(0.0), vec4<f32>(255.0));
     // Normalised coordinates for the hardware sampler; their derivatives are
     // taken here, in uniform control flow, and passed to textureSampleGrad.
-    let uv_hw = (tex.xy / tex.z) * params.viewport.w / vec2<f32>(max(params.tex_dim.xy, vec2<i32>(1)));
+    let uv_hw = (tex.xy / tex.z) * params.viewport.w * vec2<f32>(params.tex_hd.xy)
+        / vec2<f32>(max(params.tex_dim.xy, vec2<i32>(1)));
     let uv_dx = dpdx(uv_hw);
     let uv_dy = dpdy(uv_hw);
 
@@ -5825,6 +5906,134 @@ mod tests {
             }
         }
         assert!(frames[3] == frames[0], "turning AF back off restores the exact picture");
+    }
+
+    /// A `16x16` texture's 4x replacement whose texels encode their own
+    /// coordinates, `(4x, 4y, 0x40)`, in a fresh pack folder.
+    fn hd_checker_pack(tag: &str) -> std::path::PathBuf {
+        use super::super::texpack::{content_hash, encode_png};
+        let dir = std::env::temp_dir().join(format!("er-hd-pack-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pack")).unwrap();
+        let ps2: Vec<u8> = (0..16 * 16)
+            .flat_map(|i| if (i % 16 + i / 16) % 2 == 0 { [0xFF, 0xFF, 0xFF, 0x80] } else { [0, 0, 0, 0x80] })
+            .collect();
+        let hd: Vec<u8> = (0..64 * 64u32).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, 0x40, 0x80]).collect();
+        let name = format!("{:016x}_64x64.png", content_hash(16, 16, &ps2));
+        std::fs::write(dir.join("pack").join(name), encode_png(64, 64, &hd).unwrap()).unwrap();
+        dir
+    }
+
+    /// A decal sprite of the checkerboard, `size` pixels square at `(x, y)`,
+    /// from texel `(u0, v0)` across `texels` texels.
+    fn draw_hd_sprite(gs: &mut Gs, (x, y): (u64, u64), size: u64, (u0, v0): (u64, u64), texels: u64, clamp: u64) {
+        gs.write(reg::TEX0_1, 128 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35));
+        gs.write(reg::TEX1_1, 0);
+        gs.write(reg::CLAMP_1, clamp);
+        gs.write(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+        gs.write(reg::UV, (u0 * 16) | ((v0 * 16) << 16));
+        gs.write(reg::XYZ2, (x << 4) | ((y << 4) << 16));
+        gs.write(reg::UV, ((u0 + texels) * 16) | (((v0 + texels) * 16) << 16));
+        gs.write(reg::XYZ2, ((x + size) << 4) | (((y + size) << 4) << 16));
+    }
+
+    #[test]
+    fn hd_texture_packs_replace_at_native_resolution_through_every_wrap_mode() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let dir = hd_checker_pack("wrap");
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+        hw.set_gpu_texture_packs(super::super::texpack::TexturePackConfig {
+            replace_dir: dir.clone(),
+            replace: true,
+            dump_dir: None,
+        });
+        let scene = |hw: &mut Gs| {
+            setup_64x64(hw);
+            upload_checkerboard(hw);
+            // 32 pixels across 8 texels: one pixel per HD texel.
+            draw_hd_sprite(hw, (0, 0), 32, (0, 0), 8, 0);
+            draw_hd_sprite(hw, (32, 0), 32, (16, 16), 8, 0);
+            draw_hd_sprite(hw, (0, 32), 32, (12, 12), 8, 1 | (1 << 2));
+            draw_hd_sprite(hw, (32, 32), 32, (0, 0), 8, 2 | (2 << 2) | (2 << 4) | (5 << 14) | (2 << 24) | (5 << 34));
+            hw.display().unwrap().pixels
+        };
+        let frame = scene(&mut hw);
+        let at = |x: usize, y: usize| frame[y * 64 + x] & 0xFF_FFFF;
+        let hd = |x: usize, y: usize| ((x * 4) | ((y * 4) << 8) | (0x40 << 16)) as u32;
+        for y in 0..32 {
+            for x in 0..32 {
+                assert_eq!(at(x, y), hd(x, y), "REPEAT at ({x}, {y})");
+                assert_eq!(at(32 + x, y), hd(x, y), "REPEAT wrapped at ({x}, {y})");
+                assert_eq!(at(x, 32 + y), hd((48 + x).min(63), (48 + y).min(63)), "CLAMP at ({x}, {y})");
+                assert_eq!(at(32 + x, 32 + y), hd(x.clamp(8, 23), y.clamp(8, 23)), "REGION_CLAMP at ({x}, {y})");
+            }
+        }
+
+        hw.set_gpu_custom_textures(false);
+        assert!(!hw.gpu_custom_textures());
+        let frame = scene(&mut hw);
+        assert!(
+            frame.iter().all(|&p| matches!(p & 0xFF_FFFF, 0xFF_FFFF | 0)),
+            "turning custom textures off restores the original checkerboard"
+        );
+        hw.set_gpu_custom_textures(true);
+        assert_eq!(scene(&mut hw)[33 * 64 + 1] & 0xFF_FFFF, hd(49, 49));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hd_texture_packs_scale_hardware_sampled_and_region_repeat_coordinates() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let dir = hd_checker_pack("hw");
+        let mut hw = Gs::default();
+        hw.attach_gpu(device, queue, 1);
+        hw.set_gpu_anisotropy(16);
+        hw.set_gpu_texture_packs(super::super::texpack::TexturePackConfig {
+            replace_dir: dir.clone(),
+            replace: true,
+            dump_dir: None,
+        });
+        setup_64x64(&mut hw);
+        upload_checkerboard(&mut hw);
+        // REGION_REPEAT with mask 3, fix 4: texel t reads (t & 3) | 4.
+        let region_repeat = 3 | (3 << 2) | (3 << 4) | (4 << 14) | (3 << 24) | (4 << 34);
+        draw_hd_sprite(&mut hw, (0, 0), 32, (0, 0), 8, region_repeat);
+        // A bilinear 1:1 triangle pair, sampled through the hardware sampler.
+        hw.write(reg::TEX1_1, (1 << 5) | (1 << 6));
+        hw.write(reg::CLAMP_1, 0);
+        hw.write(reg::PRIM, 4 | (1 << 4) | (1 << 8));
+        for (px, py) in [(32u64, 0u64), (64, 0), (32, 32), (64, 32)] {
+            let (u, v) = ((px - 32) * 4, py * 4); // 8 texels over 32 pixels
+            hw.write(reg::UV, u | (v << 16));
+            hw.write(reg::XYZ2, (px << 4) | ((py << 4) << 16));
+        }
+        let frame = hw.display().unwrap().pixels;
+        let at = |x: usize, y: usize| frame[y * 64 + x] & 0xFF_FFFF;
+        for y in 0..32 {
+            for x in 0..32 {
+                let wrap = |i: usize| (((i / 4) & 3) | 4) * 4 + i % 4;
+                let want = ((wrap(x) * 4) | ((wrap(y) * 4) << 8) | (0x40 << 16)) as u32;
+                assert_eq!(at(x, y), want, "REGION_REPEAT at ({x}, {y})");
+            }
+        }
+        // Bilinear blends neighbours 4 apart; a missing HD scale would show
+        // only the top-left quarter of the image.
+        for y in 1..31 {
+            for x in 33..63 {
+                let p = at(x, y);
+                let (r, g) = ((p & 0xFF) as i32, ((p >> 8) & 0xFF) as i32);
+                assert!(
+                    (r - (x as i32 - 32) * 4).abs() <= 4 && (g - y as i32 * 4).abs() <= 4,
+                    "AF at ({x}, {y}): {p:06X}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Uploads a solid `16x16` PSMCT32 color block at VRAM block 128.

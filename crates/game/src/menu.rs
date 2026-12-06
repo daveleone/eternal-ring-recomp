@@ -97,6 +97,7 @@ enum RowKind {
     InternalScale,
     AntiAliasing,
     AnisotropicFiltering,
+    CustomTextures,
     SharpFilter,
     Vsync,
     FpsLimit,
@@ -128,6 +129,7 @@ const DISPLAY_ROWS: &[RowKind] = &[
     RowKind::InternalScale,
     RowKind::AntiAliasing,
     RowKind::AnisotropicFiltering,
+    RowKind::CustomTextures,
     RowKind::SharpFilter,
     RowKind::Vsync,
     RowKind::FpsLimit,
@@ -416,6 +418,7 @@ impl OptionsMenu {
         let left_side = x < VAL_MID_X;
         match row {
             RowKind::Vsync => self.config.update(|cfg| cfg.display.vsync = left_side),
+            RowKind::CustomTextures => self.config.update(|cfg| cfg.display.custom_textures = left_side),
             RowKind::ShowFps => self.config.update(|cfg| cfg.display.show_fps = left_side),
             RowKind::InvertMouseY => self.config.update(|cfg| cfg.controls.invert_mouse_y = left_side),
             RowKind::InvertStickY => self.config.update(|cfg| cfg.controls.invert_stick_y = left_side),
@@ -574,6 +577,11 @@ impl OptionsMenu {
             RowKind::Vsync => {
                 self.config.update(|cfg| {
                     cfg.display.vsync = !cfg.display.vsync;
+                });
+            }
+            RowKind::CustomTextures => {
+                self.config.update(|cfg| {
+                    cfg.display.custom_textures = !cfg.display.custom_textures;
                 });
             }
             RowKind::FpsLimit => {
@@ -765,6 +773,7 @@ fn row_label(row: RowKind) -> &'static str {
         RowKind::AnisotropicFiltering => "Anisotropic Filtering",
         RowKind::SharpFilter => "Scaling Filter",
         RowKind::Vsync => "VSync",
+        RowKind::CustomTextures => "Custom Textures",
         RowKind::FpsLimit => "Frame Rate",
         RowKind::ShowFps => "FPS Counter",
         RowKind::ResetDisplay => "Reset Display Defaults",
@@ -815,6 +824,7 @@ fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::AnisotropicFiltering => ValueWidget::Stepper(cfg.display.anisotropy.label().into()),
         RowKind::SharpFilter => ValueWidget::Pair("Smooth", "Sharp", cfg.display.sharp_filter),
         RowKind::Vsync => ValueWidget::OnOff(cfg.display.vsync),
+        RowKind::CustomTextures => ValueWidget::OnOff(cfg.display.custom_textures),
         RowKind::FpsLimit => ValueWidget::Stepper(cfg.display.fps_limit.label().into()),
         RowKind::ShowFps => ValueWidget::OnOff(cfg.display.show_fps),
         RowKind::ResetDisplay => ValueWidget::Action("Confirm"),
@@ -894,6 +904,10 @@ fn row_description(row: RowKind, cfg: &Config) -> (String, &'static str) {
         RowKind::Vsync => (
             if cfg.display.vsync { "[ON]".into() } else { "[OFF]".into() },
             "Syncs window frames with your monitor refresh.",
+        ),
+        RowKind::CustomTextures => (
+            if cfg.display.custom_textures { "[ON]".into() } else { "[OFF]".into() },
+            "Uses HD texture packs from the textures folder.",
         ),
         RowKind::FpsLimit => (
             format!("[{}]", cfg.display.fps_limit.label()),
@@ -2013,6 +2027,11 @@ mod tests {
         assert!(cfg.snapshot().display.vsync);
         menu.handle_key(KeyCode::Enter);
         assert!(!cfg.snapshot().display.vsync);
+
+        goto(&mut menu, RowKind::CustomTextures);
+        assert!(cfg.snapshot().display.custom_textures);
+        menu.handle_key(KeyCode::Enter);
+        assert!(!cfg.snapshot().display.custom_textures);
 
         goto(&mut menu, RowKind::FpsLimit);
         assert_eq!(cfg.snapshot().display.fps_limit, FpsLimit::Uncapped);

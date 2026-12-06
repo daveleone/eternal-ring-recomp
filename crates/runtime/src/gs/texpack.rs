@@ -1,0 +1,441 @@
+//! Texture dumping and HD replacement packs for the hardware GS.
+//!
+//! Every decoded texture gets a content hash over its size and RGBA texels
+//! (after CLUT/TEXA expansion), so the same image hashes the same wherever it
+//! sits in VRAM, on every run and machine. Dumps are `<hash>_<w>x<h>.png`;
+//! a replacement is any `<hash>.png` or `<hash>_*.png` under the texture
+//! directory (subfolders included, `dump/` skipped) whose size is a whole
+//! multiple of the original's.
+//!
+//! PNG alpha is the PS2's doubled: 255 in a PNG is the GS's fully opaque 0x80.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+/// Largest replacement scale per axis.
+pub const MAX_HD_SCALE: u32 = 16;
+/// Largest replacement side, wgpu's default 2D texture limit.
+pub const MAX_HD_SIZE: u32 = 8192;
+/// Decoded replacements kept in memory before the cache is dropped.
+const MAX_CACHED_BYTES: usize = 1 << 30;
+
+/// Where to look for replacements and where to dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TexturePackConfig {
+    /// Folder scanned (recursively) for `<hash>*.png` replacements.
+    pub replace_dir: PathBuf,
+    /// Whether replacements are used.
+    pub replace: bool,
+    /// Folder each newly seen texture is written to, if dumping.
+    pub dump_dir: Option<PathBuf>,
+}
+
+/// A decoded replacement in the GS's texel layout (alpha 0..=0x80).
+#[derive(Debug, PartialEq, Eq)]
+pub struct HdImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl HdImage {
+    /// Per-axis scale over a `w`x`h` original, if the size is a whole multiple.
+    pub fn scale_for(&self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || !self.width.is_multiple_of(w) || !self.height.is_multiple_of(h) {
+            return None;
+        }
+        let (sx, sy) = (self.width / w, self.height / h);
+        let ok = (1..=MAX_HD_SCALE).contains(&sx)
+            && (1..=MAX_HD_SCALE).contains(&sy)
+            && self.width <= MAX_HD_SIZE
+            && self.height <= MAX_HD_SIZE;
+        ok.then_some((sx, sy))
+    }
+}
+
+/// A 64-bit hash of a decoded `width`x`height` RGBA texture, stable across
+/// runs, machines and VRAM placement (an xxHash64-style word loop).
+pub fn content_hash(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    let round = |acc: u64, v: u64| acc.wrapping_add(v.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+    let mut h = round(P3, (u64::from(width) << 32) | u64::from(height));
+    let (words, rest) = rgba.as_chunks::<8>();
+    for w in words {
+        h = round(h, u64::from_le_bytes(*w));
+    }
+    if !rest.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rest.len()].copy_from_slice(rest);
+        h = round(h, u64::from_le_bytes(tail));
+    }
+    h ^= rgba.len() as u64;
+    // Final avalanche (MurmurHash3 fmix64).
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^ (h >> 33)
+}
+
+/// `<hash>_<w>x<h>.png`, the dump file name.
+pub fn dump_name(hash: u64, w: u32, h: u32) -> String {
+    format!("{hash:016x}_{w}x{h}.png")
+}
+
+/// The hash a replacement file is for: `<16 hex digits>.png` or
+/// `<16 hex digits>_<anything>.png`.
+pub fn parse_name(file_name: &str) -> Option<u64> {
+    let stem = file_name.strip_suffix(".png").or_else(|| file_name.strip_suffix(".PNG"))?;
+    let (hex, rest) = stem.split_at_checked(16)?;
+    if !(rest.is_empty() || rest.starts_with('_')) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Every replacement under `dir`, by hash. Subfolders are visited in name
+/// order and the first file for a hash wins; `dump/` folders are skipped.
+pub fn scan(dir: &Path) -> HashMap<u64, PathBuf> {
+    let mut found = HashMap::new();
+    scan_into(dir, &mut found);
+    found
+}
+
+fn scan_into(dir: &Path, found: &mut HashMap<u64, PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if !name.eq_ignore_ascii_case("dump") {
+                scan_into(&path, found);
+            }
+        } else if let Some(hash) = parse_name(&name) {
+            found.entry(hash).or_insert(path);
+        }
+    }
+}
+
+/// Decode a PNG to RGBA with PS2 alpha.
+pub fn load_png(path: &Path) -> Result<HdImage, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("image too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (width, height) = (info.width, info.height);
+    let px = (width * height) as usize;
+    let mut rgba = Vec::with_capacity(px * 4);
+    let src = &buf[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(src),
+        png::ColorType::Rgb => {
+            src.as_chunks::<3>().0.iter().for_each(|p| rgba.extend_from_slice(&[p[0], p[1], p[2], 255]))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            src.as_chunks::<2>().0.iter().for_each(|p| rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]]))
+        }
+        png::ColorType::Grayscale => src.iter().for_each(|&g| rgba.extend_from_slice(&[g, g, g, 255])),
+        png::ColorType::Indexed => return Err("unexpanded palette".into()),
+    }
+    if rgba.len() != px * 4 {
+        return Err("unexpected pixel data size".into());
+    }
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[3] = png_to_ps2_alpha(p[3]);
+    }
+    Ok(HdImage { width, height, rgba })
+}
+
+/// Encode RGBA with PS2 alpha as a PNG with full-range alpha.
+pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut px = rgba.to_vec();
+    for p in px.as_chunks_mut::<4>().0 {
+        p[3] = ps2_to_png_alpha(p[3]);
+    }
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&px).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn ps2_to_png_alpha(a: u8) -> u8 {
+    (u16::from(a) * 2).min(255) as u8
+}
+
+fn png_to_ps2_alpha(a: u8) -> u8 {
+    a.div_ceil(2)
+}
+
+struct Dumper {
+    seen: HashSet<u64>,
+    tx: SyncSender<(PathBuf, u32, u32, Vec<u8>)>,
+}
+
+impl Dumper {
+    /// Writes PNGs on a background thread so gameplay never waits on disk.
+    fn new(dir: PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, u32, u32, Vec<u8>)>(256);
+        std::thread::Builder::new()
+            .name("texture-dump".into())
+            .spawn(move || {
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    eprintln!("[textures] cannot create {}: {e}", dir.display());
+                    return;
+                }
+                for (path, w, h, rgba) in rx {
+                    if path.exists() {
+                        continue;
+                    }
+                    let written =
+                        encode_png(w, h, &rgba).and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string()));
+                    if let Err(e) = written {
+                        eprintln!("[textures] dumping {}: {e}", path.display());
+                    }
+                }
+            })
+            .expect("spawning the texture dump thread");
+        Dumper { seen: HashSet::new(), tx }
+    }
+}
+
+/// The hardware GS's view of the texture directories.
+pub struct TexturePacks {
+    config: TexturePackConfig,
+    index: HashMap<u64, PathBuf>,
+    loaded: HashMap<u64, Option<Arc<HdImage>>>,
+    loaded_bytes: usize,
+    dumper: Option<(PathBuf, Dumper)>,
+}
+
+impl TexturePacks {
+    pub fn new(config: TexturePackConfig) -> Self {
+        let dumper = config.dump_dir.clone().map(|dir| (dir.clone(), Dumper::new(dir)));
+        let mut packs = TexturePacks { config, index: HashMap::new(), loaded: HashMap::new(), loaded_bytes: 0, dumper };
+        packs.rescan();
+        if let Some((dir, _)) = &packs.dumper {
+            eprintln!("[textures] dumping new textures to {}", dir.display());
+        }
+        packs
+    }
+
+    /// Re-reads the replacement folder (when replacements are on).
+    pub fn rescan(&mut self) {
+        self.loaded.clear();
+        self.loaded_bytes = 0;
+        self.index = if self.config.replace { scan(&self.config.replace_dir) } else { HashMap::new() };
+        if !self.index.is_empty() {
+            eprintln!("[textures] {} replacements in {}", self.index.len(), self.config.replace_dir.display());
+        }
+    }
+
+    pub fn replacing(&self) -> bool {
+        self.config.replace
+    }
+
+    /// Turns replacements on (rescanning the folder) or off.
+    pub fn set_replace(&mut self, on: bool) {
+        if self.config.replace != on {
+            self.config.replace = on;
+            self.rescan();
+        }
+    }
+
+    /// Whether decoded textures need hashing at all.
+    pub fn active(&self) -> bool {
+        !self.index.is_empty() || self.dumper.is_some()
+    }
+
+    /// Hashes a freshly decoded texture, queues it for dumping, and returns
+    /// its replacement if there is a usable one.
+    pub fn process(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<Arc<HdImage>> {
+        if !self.active() {
+            return None;
+        }
+        let hash = content_hash(w, h, rgba);
+        if let Some((dir, dumper)) = &mut self.dumper
+            && dumper.seen.insert(hash)
+        {
+            let job = (dir.join(dump_name(hash, w, h)), w, h, rgba.to_vec());
+            if let Err(TrySendError::Full(_)) = dumper.tx.try_send(job) {
+                dumper.seen.remove(&hash); // try again next time it is decoded
+            }
+        }
+        self.lookup(hash, w, h)
+    }
+
+    fn lookup(&mut self, hash: u64, w: u32, h: u32) -> Option<Arc<HdImage>> {
+        if let Some(hit) = self.loaded.get(&hash) {
+            return hit.clone();
+        }
+        let path = self.index.get(&hash)?;
+        let image = match load_png(path) {
+            Ok(img) if img.scale_for(w, h).is_some() => Some(Arc::new(img)),
+            Ok(img) => {
+                eprintln!(
+                    "[textures] {}: {}x{} is not a whole multiple (up to {MAX_HD_SCALE}x) of {w}x{h}; ignored",
+                    path.display(),
+                    img.width,
+                    img.height
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!("[textures] {}: {e}", path.display());
+                None
+            }
+        };
+        if let Some(img) = &image {
+            if self.loaded_bytes + img.rgba.len() > MAX_CACHED_BYTES {
+                self.loaded.retain(|_, v| v.is_none());
+                self.loaded_bytes = 0;
+            }
+            self.loaded_bytes += img.rgba.len();
+        }
+        self.loaded.insert(hash, image.clone());
+        image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("er-texpack-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn checker(w: u32, h: u32) -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i * 29) as u8, if i % 3 == 0 { 0x80 } else { 0x40 }])
+            .collect()
+    }
+
+    #[test]
+    fn content_hash_is_stable_and_sensitive_to_pixels_and_size() {
+        let px = checker(8, 4);
+        let h = content_hash(8, 4, &px);
+        // Pinned so dumps and packs keep matching across versions.
+        assert_eq!(h, 0xfce6_5f2e_8d63_0a9a, "hash changed: {h:016x}; this breaks existing texture packs");
+        assert_ne!(h, content_hash(4, 8, &px));
+        let mut other = px.clone();
+        other[17] ^= 1;
+        assert_ne!(h, content_hash(8, 4, &other));
+        assert_ne!(content_hash(1, 1, &[0, 0, 0, 0]), content_hash(1, 1, &[0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn replacement_names_parse_and_dump_names_round_trip() {
+        assert_eq!(parse_name("0123456789abcdef.png"), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(parse_name("0123456789ABCDEF_64x32.png"), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(parse_name("0123456789abcdef_hd_water.PNG"), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(parse_name("0123456789abcdef0.png"), None);
+        assert_eq!(parse_name("0123456789abcdeg.png"), None);
+        assert_eq!(parse_name("0123456789abcdef.jpg"), None);
+        assert_eq!(parse_name("short.png"), None);
+        assert_eq!(parse_name(&dump_name(42, 64, 32)), Some(42));
+        assert_eq!(dump_name(42, 64, 32), "000000000000002a_64x32.png");
+    }
+
+    #[test]
+    fn hd_scale_needs_whole_multiples() {
+        let img = HdImage { width: 256, height: 64, rgba: Vec::new() };
+        assert_eq!(img.scale_for(64, 32), Some((4, 2)));
+        assert_eq!(img.scale_for(256, 64), Some((1, 1)));
+        assert_eq!(img.scale_for(48, 32), None);
+        assert_eq!(img.scale_for(8, 32), None, "32x is past MAX_HD_SCALE");
+        assert_eq!(img.scale_for(0, 32), None);
+    }
+
+    #[test]
+    fn png_round_trip_keeps_ps2_alpha() {
+        let px = checker(4, 4);
+        let dir = temp_dir("png");
+        let path = dir.join("t.png");
+        std::fs::write(&path, encode_png(4, 4, &px).unwrap()).unwrap();
+        let img = load_png(&path).unwrap();
+        assert_eq!((img.width, img.height), (4, 4));
+        assert_eq!(img.rgba, px);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn packs_find_overrides_in_subfolders_skip_dumps_and_reject_bad_sizes() {
+        let dir = temp_dir("scan");
+        let small = checker(4, 2);
+        let hash = content_hash(4, 2, &small);
+        let hd = checker(16, 8);
+        std::fs::create_dir_all(dir.join("pack_a/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("dump")).unwrap();
+        std::fs::write(dir.join("pack_a/sub").join(format!("{hash:016x}_hd.png")), encode_png(16, 8, &hd).unwrap())
+            .unwrap();
+        let other = checker(2, 2);
+        let other_hash = content_hash(2, 2, &other);
+        std::fs::write(dir.join("dump").join(dump_name(other_hash, 2, 2)), encode_png(2, 2, &other).unwrap()).unwrap();
+        let bad = checker(3, 3);
+        let bad_hash = content_hash(3, 3, &bad);
+        std::fs::write(dir.join(format!("{bad_hash:016x}.png")), encode_png(5, 5, &checker(5, 5)).unwrap()).unwrap();
+
+        let found = scan(&dir);
+        assert_eq!(found.len(), 2);
+        assert!(found.contains_key(&hash) && found.contains_key(&bad_hash));
+
+        let mut packs =
+            TexturePacks::new(TexturePackConfig { replace_dir: dir.clone(), replace: true, dump_dir: None });
+        assert!(packs.active());
+        let got = packs.process(4, 2, &small).expect("replacement");
+        assert_eq!((got.width, got.height), (16, 8));
+        assert_eq!(got.scale_for(4, 2), Some((4, 4)));
+        assert_eq!(got.rgba, hd);
+        assert!(packs.process(3, 3, &bad).is_none());
+        assert!(packs.process(2, 2, &other).is_none());
+
+        packs.set_replace(false);
+        assert!(!packs.active());
+        assert!(packs.process(4, 2, &small).is_none());
+        packs.set_replace(true);
+        assert!(packs.process(4, 2, &small).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dumping_writes_each_texture_once() {
+        let dir = temp_dir("dump");
+        let dump = dir.join("out");
+        let mut packs = TexturePacks::new(TexturePackConfig {
+            replace_dir: dir.join("none"),
+            replace: true,
+            dump_dir: Some(dump.clone()),
+        });
+        let px = checker(8, 8);
+        for _ in 0..3 {
+            assert!(packs.process(8, 8, &px).is_none());
+        }
+        let path = dump.join(dump_name(content_hash(8, 8, &px), 8, 8));
+        drop(packs); // closes the channel; wait for the writer to drain
+        for _ in 0..200 {
+            if path.is_file() && load_png(&path).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(load_png(&path).unwrap().rgba, px);
+        assert_eq!(std::fs::read_dir(&dump).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

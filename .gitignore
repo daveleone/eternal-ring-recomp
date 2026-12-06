@@ -19,6 +19,8 @@
 # Saves, logs, dumps produced at runtime
 /saves/
 /settings.toml
+/textures/
+/unpacked/
 *.log
 *.gsdump
 

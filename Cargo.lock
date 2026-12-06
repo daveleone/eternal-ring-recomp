@@ -3162,6 +3162,7 @@ dependencies = [
  "anyhow",
  "corosensei",
  "formats",
+ "png",
  "pollster 1.0.3",
  "r5900",
  "wgpu 30.0.2",
