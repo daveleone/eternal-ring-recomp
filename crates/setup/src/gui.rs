@@ -1,21 +1,28 @@
-//! Native drag-and-drop GUI for Eternal Ring ISO setup & recompilation.
+//! Minimal 4-state drag-and-drop GUI for ISO setup & recompilation.
 
-use crate::pipeline::{
-    self, InstallOptions, ProgressEvent, Step, VerifiedIso,
-};
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
-use std::collections::HashMap;
+use crate::pipeline::{self, InstallOptions, ProgressEvent, Step, VerifiedIso};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
-const ACCENT: Color32 = Color32::from_rgb(212, 168, 86);
-const OK_COLOR: Color32 = Color32::from_rgb(106, 204, 128);
-const ERR_COLOR: Color32 = Color32::from_rgb(232, 98, 92);
-const WARN_COLOR: Color32 = Color32::from_rgb(235, 184, 78);
-const MUTED: Color32 = Color32::from_rgb(155, 160, 170);
+const BG: Color32 = Color32::from_rgb(0x13, 0x13, 0x16);
+const LINE: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30);
+const TXT: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEE);
+const MUTED: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x97);
+const GOLD: Color32 = Color32::from_rgb(0xD4, 0xA8, 0x56);
+const GOLD_INK: Color32 = Color32::from_rgb(0x1A, 0x14, 0x08);
+const CTA_OFF_BG: Color32 = Color32::from_rgb(0x25, 0x25, 0x2A);
+const CTA_OFF_TXT: Color32 = Color32::from_rgb(0x5D, 0x5D, 0x64);
+const BTN_BG: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x22);
+const DROP_BORDER: Color32 = Color32::from_rgb(0x4A, 0x44, 0x36);
+const DROP_HOVER_BG: Color32 = Color32::from_rgb(0x1D, 0x1A, 0x15);
+const BAR_TRACK: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
+const OK: Color32 = Color32::from_rgb(0x74, 0xC9, 0x8A);
+const ERR: Color32 = Color32::from_rgb(0xE8, 0x62, 0x5C);
+const WARN: Color32 = Color32::from_rgb(0xEB, 0xB8, 0x4E);
 
 enum IsoState {
     Empty,
@@ -30,29 +37,20 @@ enum IsoState {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StepStatus {
-    Pending,
-    Running,
-    Done,
-    Failed,
-}
-
 enum RunState {
     Idle,
     Running {
         cancel: Arc<AtomicBool>,
         rx: Receiver<ProgressEvent>,
-        steps: HashMap<Step, StepStatus>,
-        active_step: Option<Step>,
+        step_index: usize,
+        step_label: String,
         progress: f32,
-        detail: String,
+        detail: Option<String>,
         logs: Vec<String>,
     },
     Done {
         game_exe: PathBuf,
         out_dir: PathBuf,
-        logs: Vec<String>,
     },
     Failed {
         step: Step,
@@ -68,10 +66,9 @@ enum RunState {
 pub struct SetupApp {
     iso: IsoState,
     out_dir: PathBuf,
-    keep_build_files: bool,
     custom_compiler: Option<PathBuf>,
     run: RunState,
-    show_logs: bool,
+    show_details: bool,
 }
 
 impl SetupApp {
@@ -79,10 +76,9 @@ impl SetupApp {
         let mut app = Self {
             iso: IsoState::Empty,
             out_dir: initial_out.unwrap_or_else(pipeline::default_install_dir),
-            keep_build_files: false,
             custom_compiler: None,
             run: RunState::Idle,
-            show_logs: false,
+            show_details: false,
         };
         if let Some(p) = initial_iso {
             app.start_verify_iso(p);
@@ -99,6 +95,26 @@ impl SetupApp {
         self.iso = IsoState::Verifying { path, rx };
     }
 
+    fn pick_iso_dialog(&mut self) {
+        if let Some(picked) = rfd::FileDialog::new()
+            .set_title("Select Disc Image")
+            .add_filter("PlayStation 2 Disc Image", &["iso", "ISO", "bin", "BIN", "cue", "CUE"])
+            .pick_file()
+        {
+            self.start_verify_iso(picked);
+        }
+    }
+
+    fn pick_folder_dialog(&mut self) {
+        let mut dlg = rfd::FileDialog::new().set_title("Choose Install Folder");
+        if self.out_dir.exists() {
+            dlg = dlg.set_directory(&self.out_dir);
+        }
+        if let Some(picked) = dlg.pick_folder() {
+            self.out_dir = picked;
+        }
+    }
+
     fn start_install(&mut self) {
         let IsoState::Valid(ref verified) = self.iso else {
             return;
@@ -106,7 +122,7 @@ impl SetupApp {
         let opts = InstallOptions {
             iso_path: verified.path.clone(),
             out_dir: self.out_dir.clone(),
-            keep_build_files: self.keep_build_files,
+            keep_build_files: false,
             custom_compiler: self.custom_compiler.clone(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -116,23 +132,19 @@ impl SetupApp {
             pipeline::run_install(opts, cancel_worker, tx);
         });
 
-        let mut steps = HashMap::new();
-        for &s in Step::ALL {
-            steps.insert(s, StepStatus::Pending);
-        }
+        self.show_details = false;
         self.run = RunState::Running {
             cancel,
             rx,
-            steps,
-            active_step: None,
+            step_index: 1,
+            step_label: Step::Verify.label().to_string(),
             progress: 0.0,
-            detail: "Starting...".into(),
+            detail: None,
             logs: Vec::new(),
         };
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        // Poll ISO verification.
         if let IsoState::Verifying { path, rx } = &self.iso {
             if let Ok(result) = rx.try_recv() {
                 let p = path.clone();
@@ -145,40 +157,38 @@ impl SetupApp {
             }
         }
 
-        // Poll install pipeline.
         let mut next_state: Option<RunState> = None;
-        if let RunState::Running { rx, steps, active_step, progress, detail, logs, .. } = &mut self.run {
+        if let RunState::Running { rx, step_index, step_label, progress, detail, logs, .. } = &mut self.run {
+            let total_steps = Step::ALL.len() as f32;
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ProgressEvent::StepStarted(step) => {
-                        steps.insert(step, StepStatus::Running);
-                        *active_step = Some(step);
-                        *progress = 0.0;
-                        *detail = step.label().to_string();
+                        let idx = step_number(step);
+                        *step_index = idx;
+                        *step_label = step.label().to_string();
+                        *progress = ((idx - 1) as f32 / total_steps).clamp(0.0, 1.0);
+                        *detail = None;
                     }
                     ProgressEvent::StepProgress { step, fraction, detail: d } => {
-                        steps.insert(step, StepStatus::Running);
-                        *active_step = Some(step);
-                        *progress = fraction.clamp(0.0, 1.0);
-                        *detail = d;
+                        let idx = step_number(step);
+                        *step_index = idx;
+                        *step_label = step.label().to_string();
+                        let base = (idx - 1) as f32 / total_steps;
+                        *progress = (base + fraction.clamp(0.0, 1.0) / total_steps).clamp(0.0, 1.0);
+                        *detail = Some(d);
                     }
                     ProgressEvent::StepDone(step) => {
-                        steps.insert(step, StepStatus::Done);
-                        *progress = 1.0;
+                        let idx = step_number(step);
+                        *progress = (idx as f32 / total_steps).clamp(0.0, 1.0);
                     }
                     ProgressEvent::Log(line) => {
                         logs.push(line);
                     }
                     ProgressEvent::Finished { game_exe, out_dir } => {
-                        next_state = Some(RunState::Done {
-                            game_exe,
-                            out_dir,
-                            logs: std::mem::take(logs),
-                        });
+                        next_state = Some(RunState::Done { game_exe, out_dir });
                         break;
                     }
                     ProgressEvent::Failed { step, message, compiler_error } => {
-                        steps.insert(step, StepStatus::Failed);
                         next_state = Some(RunState::Failed {
                             step,
                             message,
@@ -205,7 +215,7 @@ impl SetupApp {
     }
 
     fn handle_file_drops(&mut self, ctx: &egui::Context) {
-        if matches!(self.run, RunState::Running { .. }) {
+        if !matches!(self.run, RunState::Idle) {
             return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -224,138 +234,294 @@ impl SetupApp {
         }
     }
 
-    fn ui_iso_section(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        ui.label(RichText::new("1. Disc Image (Eternal Ring USA)").strong().size(15.0));
-        ui.add_space(4.0);
+    fn ui_idle(&mut self, ui: &mut egui::Ui) {
+        let verified = matches!(self.iso, IsoState::Valid(_));
+        let has_existing = pipeline::read_manifest(&self.out_dir).is_some();
 
-        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) && enabled;
-        let frame_stroke = if hovering {
-            Stroke::new(2.0_f32, ACCENT)
+        if verified {
+            // State 2: Ready (disc verified)
+            let iso_display = match &self.iso {
+                IsoState::Valid(v) => v.path.display().to_string(),
+                _ => String::new(),
+            };
+            if info_row(ui, "✓ Disc verified (USA)", OK, &iso_display, "Change") {
+                self.pick_iso_dialog();
+            }
+            ui.add_space(14.0);
+            let out_display = self.out_dir.display().to_string();
+            if info_row(ui, "Install to", MUTED, &out_display, "Change") {
+                self.pick_folder_dialog();
+            }
+            ui.add_space(14.0);
+
+            if has_existing {
+                ui.label(
+                    RichText::new("An earlier install was found here. It will be updated and your saves kept. About 1.4 GB needed.")
+                        .color(MUTED)
+                        .size(13.0),
+                );
+            } else {
+                ui.label(RichText::new("About 1.4 GB needed.").color(MUTED).size(13.0));
+            }
+            if pipeline::is_program_files_path(&self.out_dir) {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Program Files usually requires administrator permissions. Pick a user folder instead.")
+                        .color(WARN)
+                        .size(12.5),
+                );
+            }
+
+            // Bottom-right primary CTA
+            let cta_label = if has_existing { "Update" } else { "Install" };
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                let can_start = !self.out_dir.as_os_str().is_empty();
+                if cta_button(ui, cta_label, can_start, Vec2::new(112.0, 40.0)) {
+                    self.start_install();
+                }
+            });
         } else {
-            Stroke::new(1.0_f32, Color32::from_gray(70))
-        };
+            // State 1: Pick a disc (first launch / verifying / invalid)
+            let bottom_reserve = 128.0;
+            let drop_height = (ui.available_height() - bottom_reserve).max(180.0);
+            let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), drop_height), Sense::hover());
+            let fill = if hovering { DROP_HOVER_BG } else { Color32::TRANSPARENT };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+            }
+            let stroke_color = if hovering { GOLD } else { DROP_BORDER };
+            paint_dashed_rounded_rect(ui.painter(), rect, 10.0, Stroke::new(1.5_f32, stroke_color));
+
+            let mut clicked_browse = false;
+            let inner = rect.shrink(18.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    let content_h = match &self.iso {
+                        IsoState::Invalid { .. } => 142.0,
+                        _ => 122.0,
+                    };
+                    let top_pad = ((inner.height() - content_h) * 0.5).max(8.0);
+                    ui.add_space(top_pad);
+
+                    match &self.iso {
+                        IsoState::Empty => {
+                            paint_upload_icon(ui);
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Drop your disc image here").color(TXT).size(16.0).strong());
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(".iso, .bin or .cue, USA release").color(MUTED).size(13.0));
+                            ui.add_space(12.0);
+                            if secondary_button(ui, "Browse…") {
+                                clicked_browse = true;
+                            }
+                        }
+                        IsoState::Verifying { path, .. } => {
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("disc image");
+                            ui.label(RichText::new(format!("Verifying {name}…")).color(TXT).size(15.0));
+                        }
+                        IsoState::Invalid { path, error } => {
+                            ui.label(RichText::new("Invalid disc image").color(ERR).size(15.0).strong());
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(path.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(error).color(ERR).size(12.5));
+                            ui.add_space(12.0);
+                            if secondary_button(ui, "Browse…") {
+                                clicked_browse = true;
+                            }
+                        }
+                        IsoState::Valid(_) => {}
+                    }
+                });
+            });
+            if clicked_browse {
+                self.pick_iso_dialog();
+            }
+
+            ui.add_space(18.0);
+            let out_display = self.out_dir.display().to_string();
+            if info_row(ui, "Install to", MUTED, &out_display, "Change") {
+                self.pick_folder_dialog();
+            }
+
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                let _ = cta_button(ui, "Install", false, Vec2::new(112.0, 40.0));
+            });
+        }
+    }
+
+    fn ui_running(
+        &mut self,
+        ui: &mut egui::Ui,
+        cancel: Arc<AtomicBool>,
+        step_index: usize,
+        step_label: &str,
+        progress: f32,
+        detail: Option<&str>,
+        logs: &[String],
+    ) {
+        let footer_h = if self.show_details { 200.0 } else { 52.0 };
+        let center_h = (ui.available_height() - footer_h).max(120.0);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), center_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let block_h = 68.0;
+                ui.add_space(((center_h - block_h) * 0.5).max(8.0));
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(step_label).color(TXT).size(14.5).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Step {step_index} of {}", Step::ALL.len()))
+                                .color(MUTED)
+                                .size(13.0),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                paint_progress_bar(ui, progress);
+                ui.add_space(10.0);
+
+                let sub = detail.unwrap_or("This takes a few minutes. You can keep using your PC.");
+                ui.label(RichText::new(sub).color(MUTED).size(13.0));
+            },
+        );
+
+        if self.show_details {
+            ui_log_box(ui, logs, 132.0);
+            ui.add_space(10.0);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let toggle_text = if self.show_details { "Hide details" } else { "Show details" };
+                if text_link(ui, toggle_text, MUTED) {
+                    self.show_details = !self.show_details;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "Cancel", Vec2::new(98.0, 38.0)) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            });
+        });
+    }
+
+    fn ui_done(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, game_exe: &Path, out_dir: &Path) {
+        let avail = ui.available_height();
+        let block_h = 132.0;
+        ui.add_space(((avail - block_h) * 0.5).max(20.0));
+
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Recompilation complete").color(TXT).size(26.0).strong());
+            ui.add_space(22.0);
+            if cta_button(ui, "Play", true, Vec2::new(112.0, 44.0)) {
+                let _ = Command::new(game_exe).current_dir(out_dir).spawn();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ui.add_space(14.0);
+            if text_link(ui, "Open install folder", GOLD) {
+                open_folder(out_dir);
+            }
+        });
+    }
+
+    fn ui_failed(
+        &mut self,
+        ui: &mut egui::Ui,
+        step: Step,
+        message: &str,
+        compiler_error: bool,
+        logs: &[String],
+    ) {
+        ui.label(RichText::new(format!("Failed: {}", step.label())).color(ERR).size(16.0).strong());
+        ui.add_space(8.0);
 
         egui::Frame::NONE
-            .fill(if hovering { Color32::from_rgb(44, 40, 30) } else { Color32::from_gray(28) })
-            .stroke(frame_stroke)
+            .fill(Color32::from_rgb(0x1B, 0x15, 0x17))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x4D, 0x26, 0x29)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| match &self.iso {
-                        IsoState::Empty => {
-                            ui.label(RichText::new("Drop your Eternal Ring (.iso / .bin / .cue) here").size(14.0));
-                            ui.label(RichText::new("or click Browse to select your dumped disc image.").color(MUTED).size(12.0));
-                        }
-                        IsoState::Verifying { path, .. } => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(format!("Verifying {}...", path.display()));
-                            });
-                        }
-                        IsoState::Valid(v) => {
-                            ui.label(
-                                RichText::new(format!("✔ {} ({}) verified", v.game_name, v.serial))
-                                    .color(OK_COLOR)
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} — {} files ({:.0} MB to extract)",
-                                    v.path.display(),
-                                    v.file_count,
-                                    v.total_extract_bytes as f64 / (1024.0 * 1024.0)
-                                ))
-                                .color(MUTED)
-                                .size(12.0),
-                            );
-                        }
-                        IsoState::Invalid { path, error } => {
-                            ui.label(RichText::new("✖ Invalid disc image").color(ERR_COLOR).strong());
-                            ui.label(RichText::new(path.display().to_string()).color(MUTED).size(11.5));
-                            ui.label(RichText::new(error).color(ERR_COLOR).size(12.0));
-                        }
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(enabled, egui::Button::new("Browse ISO…")).clicked() {
-                            if let Some(picked) = rfd::FileDialog::new()
-                                .set_title("Select Eternal Ring (USA) Disc Image")
-                                .add_filter("PlayStation 2 Disc Image", &["iso", "ISO", "bin", "BIN", "cue", "CUE"])
-                                .pick_file()
-                            {
-                                self.start_verify_iso(picked);
-                            }
-                        }
-                    });
+                egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                    ui.label(RichText::new(message).color(ERR).size(13.0));
                 });
             });
-    }
 
-    fn ui_output_section(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        ui.label(RichText::new("2. Output Folder").strong().size(15.0));
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            let mut text = self.out_dir.to_string_lossy().to_string();
-            let resp = ui.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(ui.available_width() - 115.0),
-            );
-            if resp.changed() {
-                self.out_dir = PathBuf::from(text);
-            }
-            if ui.add_enabled(enabled, egui::Button::new("Browse…").min_size(Vec2::new(100.0, 0.0))).clicked() {
-                let mut dlg = rfd::FileDialog::new().set_title("Choose Output Folder");
-                if self.out_dir.exists() {
-                    dlg = dlg.set_directory(&self.out_dir);
-                }
-                if let Some(picked) = dlg.pick_folder() {
-                    self.out_dir = picked;
-                }
-            }
-        });
-
-        if pipeline::is_program_files_path(&self.out_dir) {
-            ui.label(
-                RichText::new("⚠ Program Files usually requires administrator permissions. Pick a user folder like Documents\\Eternal Ring.")
-                    .color(WARN_COLOR)
-                    .size(12.0),
-            );
+        if self.show_details {
+            ui.add_space(12.0);
+            ui_log_box(ui, logs, 150.0);
         }
-        if let Some(existing) = pipeline::read_manifest(&self.out_dir) {
-            ui.label(
-                RichText::new(format!(
-                    "Existing installation detected (setup v{}, {}). Running again will repair/update it and keep your saves.",
-                    existing.setup_version, existing.game_serial
-                ))
-                .color(MUTED)
-                .size(12.0),
-            );
-        } else {
-            ui.label(
-                RichText::new("Needs ~1.4 GB free for game data (plus ~300 MB in local cache on first run for the portable C compiler).")
-                    .color(MUTED)
-                    .size(12.0),
-            );
-        }
-    }
 
-    fn ui_logs(&mut self, ui: &mut egui::Ui, logs: &[String]) {
-        egui::CollapsingHeader::new(format!("Details / Build Log ({} lines)", logs.len()))
-            .default_open(self.show_logs)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in logs {
-                            ui.label(RichText::new(line).monospace().size(11.5).color(MUTED));
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let toggle_text = if self.show_details { "Hide details" } else { "Show details" };
+                if text_link(ui, toggle_text, MUTED) {
+                    self.show_details = !self.show_details;
+                }
+                if compiler_error {
+                    ui.add_space(12.0);
+                    if text_link(ui, "Locate compiler…", GOLD) {
+                        if let Some(picked) = rfd::FileDialog::new()
+                            .set_title("Locate zig or clang executable")
+                            .pick_file()
+                        {
+                            self.custom_compiler = Some(picked);
                         }
-                    });
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cta_button(ui, "Retry", true, Vec2::new(98.0, 38.0)) {
+                        self.start_install();
+                    }
+                    ui.add_space(8.0);
+                    if ghost_button(ui, "Back", Vec2::new(84.0, 38.0)) {
+                        self.run = RunState::Idle;
+                    }
+                });
             });
+        });
+    }
+
+    fn ui_cancelled(&mut self, ui: &mut egui::Ui, logs: &[String]) {
+        let avail = ui.available_height();
+        if !self.show_details {
+            ui.add_space(((avail - 120.0) * 0.5).max(20.0));
+        }
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Installation cancelled").color(TXT).size(20.0).strong());
+            ui.add_space(6.0);
+            ui.label(RichText::new("No changes were finalized.").color(MUTED).size(13.0));
+        });
+        if self.show_details {
+            ui.add_space(14.0);
+            ui_log_box(ui, logs, 180.0);
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let toggle_text = if self.show_details { "Hide details" } else { "Show details" };
+                if text_link(ui, toggle_text, MUTED) {
+                    self.show_details = !self.show_details;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "Back", Vec2::new(88.0, 38.0)) {
+                        self.run = RunState::Idle;
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -364,178 +530,220 @@ impl eframe::App for SetupApp {
         self.poll_background(ctx);
         self.handle_file_drops(ctx);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("ETERNAL RING").color(ACCENT).strong().size(22.0));
-                ui.label(RichText::new("PC Recompiler Setup").color(MUTED).size(16.0));
-            });
-            ui.label(
-                RichText::new("Recompile your dumped PS2 disc image into a standalone native PC build — only the ISO is required.")
-                    .color(MUTED)
-                    .size(12.5),
-            );
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(10.0);
+        let frame = egui::Frame::NONE
+            .fill(BG)
+            .inner_margin(egui::Margin::symmetric(32, 28));
 
-            let is_running = matches!(self.run, RunState::Running { .. });
-            self.ui_iso_section(ui, !is_running);
-            ui.add_space(12.0);
-            self.ui_output_section(ui, !is_running);
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                ui.add_enabled(!is_running, egui::Checkbox::new(&mut self.keep_build_files, "Keep generated C build files"));
-                if let Some(ref cc) = self.custom_compiler {
-                    ui.label(RichText::new(format!("Compiler: {}", cc.display())).color(MUTED).size(11.5));
-                }
-            });
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            // Bottom state area.
-            match &self.run {
-                RunState::Idle => {
-                    let can_start = matches!(self.iso, IsoState::Valid(_)) && !self.out_dir.as_os_str().is_empty();
-                    let label = if pipeline::read_manifest(&self.out_dir).is_some() {
-                        "Repair / Recompile"
-                    } else {
-                        "Recompile & Install"
-                    };
-                    ui.horizontal(|ui| {
-                        let btn = egui::Button::new(RichText::new(label).strong().size(15.0))
-                            .min_size(Vec2::new(190.0, 36.0));
-                        if ui.add_enabled(can_start, btn).clicked() {
-                            self.start_install();
-                        }
-                        if !can_start {
-                            ui.label(RichText::new("Select a valid Eternal Ring (USA) ISO to begin.").color(MUTED));
-                        }
-                    });
-                }
-
-                RunState::Running { cancel, steps, active_step, progress, detail, logs, .. } => {
-                    let cancel = Arc::clone(cancel);
-                    let steps = steps.clone();
-                    let active_step = *active_step;
-                    let progress = *progress;
-                    let detail = detail.clone();
-                    let logs = logs.clone();
-
-                    for &step in Step::ALL {
-                        let status = steps.get(&step).copied().unwrap_or(StepStatus::Pending);
-                        let (icon, color) = match status {
-                            StepStatus::Pending => ("○", MUTED),
-                            StepStatus::Running => ("◐", ACCENT),
-                            StepStatus::Done => ("✔", OK_COLOR),
-                            StepStatus::Failed => ("✖", ERR_COLOR),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon).color(color).strong());
-                            ui.label(
-                                RichText::new(step.label())
-                                    .color(if status == StepStatus::Pending { MUTED } else { Color32::WHITE }),
-                            );
-                        });
-                    }
-
-                    ui.add_space(8.0);
-                    if active_step.is_some() {
-                        ui.add(
-                            egui::ProgressBar::new(progress)
-                                .text(detail)
-                                .animate(true),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                    ui.add_space(6.0);
-                    self.ui_logs(ui, &logs);
-                }
-
-                RunState::Done { game_exe, out_dir, logs } => {
-                    let game_exe = game_exe.clone();
-                    let out_dir = out_dir.clone();
-                    let logs = logs.clone();
-
-                    ui.label(RichText::new("✔ Eternal Ring is ready to play!").color(OK_COLOR).strong().size(16.0));
-                    ui.label(RichText::new(format!("Installed in {}", out_dir.display())).color(MUTED));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let play_btn = egui::Button::new(RichText::new("▶ Play Eternal Ring").strong().size(15.0))
-                            .min_size(Vec2::new(190.0, 36.0));
-                        if ui.add(play_btn).clicked() {
-                            let _ = Command::new(&game_exe).current_dir(&out_dir).spawn();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui.button("Open Install Folder").clicked() {
-                            open_folder(&out_dir);
-                        }
-                        if ui.button("Recompile Another").clicked() {
-                            self.run = RunState::Idle;
-                        }
-                    });
-                    ui.add_space(8.0);
-                    self.ui_logs(ui, &logs);
-                }
-
-                RunState::Failed { step, message, compiler_error, logs } => {
-                    let step = *step;
-                    let message = message.clone();
-                    let compiler_error = *compiler_error;
-                    let logs = logs.clone();
-
-                    ui.label(
-                        RichText::new(format!("✖ Failed during: {}", step.label()))
-                            .color(ERR_COLOR)
-                            .strong()
-                            .size(15.0),
-                    );
-                    egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
-                        ui.label(RichText::new(&message).color(ERR_COLOR).size(12.5));
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Retry").clicked() {
-                            self.start_install();
-                        }
-                        if compiler_error && ui.button("Locate compiler (zig / clang)…").clicked() {
-                            if let Some(picked) = rfd::FileDialog::new()
-                                .set_title("Locate zig or clang executable")
-                                .pick_file()
-                            {
-                                self.custom_compiler = Some(picked);
-                            }
-                        }
-                        if ui.button("Back").clicked() {
-                            self.run = RunState::Idle;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    self.show_logs = true;
-                    self.ui_logs(ui, &logs);
-                }
-
-                RunState::Cancelled { logs } => {
-                    let logs = logs.clone();
-                    ui.label(RichText::new("Installation cancelled.").color(WARN_COLOR).strong());
-                    ui.add_space(6.0);
-                    if ui.button("Back").clicked() {
-                        self.run = RunState::Idle;
-                    }
-                    ui.add_space(6.0);
-                    self.ui_logs(ui, &logs);
-                }
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match &self.run {
+            RunState::Idle => self.ui_idle(ui),
+            RunState::Running { cancel, step_index, step_label, progress, detail, logs, .. } => {
+                let cancel = Arc::clone(cancel);
+                let step_index = *step_index;
+                let step_label = step_label.clone();
+                let progress = *progress;
+                let detail = detail.clone();
+                let logs = logs.clone();
+                self.ui_running(ui, cancel, step_index, &step_label, progress, detail.as_deref(), &logs);
+            }
+            RunState::Done { game_exe, out_dir } => {
+                let game_exe = game_exe.clone();
+                let out_dir = out_dir.clone();
+                self.ui_done(ui, ctx, &game_exe, &out_dir);
+            }
+            RunState::Failed { step, message, compiler_error, logs } => {
+                let step = *step;
+                let message = message.clone();
+                let compiler_error = *compiler_error;
+                let logs = logs.clone();
+                self.ui_failed(ui, step, &message, compiler_error, &logs);
+            }
+            RunState::Cancelled { logs } => {
+                let logs = logs.clone();
+                self.ui_cancelled(ui, &logs);
             }
         });
     }
+}
+
+fn step_number(step: Step) -> usize {
+    Step::ALL.iter().position(|&s| s == step).map(|i| i + 1).unwrap_or(1)
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, label_color: Color32, value: &str, action: &str) -> bool {
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let left_w = (ui.available_width() - 68.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 36.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(RichText::new(label).color(label_color).size(12.0));
+                        ui.add(
+                            egui::Label::new(RichText::new(value).color(TXT).size(14.0))
+                                .truncate(),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if text_link(ui, action, GOLD) {
+                        clicked = true;
+                    }
+                });
+            });
+        });
+    clicked
+}
+
+fn text_link(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
+    let resp = ui.add(
+        egui::Label::new(RichText::new(label).color(color).size(13.0))
+            .sense(Sense::click()),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let btn = egui::Button::new(RichText::new(label).color(TXT).size(13.0))
+        .fill(BTN_BG)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(96.0, 32.0));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn cta_button(ui: &mut egui::Ui, label: &str, enabled: bool, size: Vec2) -> bool {
+    let (bg, fg) = if enabled { (GOLD, GOLD_INK) } else { (CTA_OFF_BG, CTA_OFF_TXT) };
+    let btn = egui::Button::new(RichText::new(label).color(fg).size(14.0).strong())
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(size);
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn ghost_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> bool {
+    let btn = egui::Button::new(RichText::new(label).color(TXT).size(14.0))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(size);
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn paint_progress_bar(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, radius, BAR_TRACK);
+    let w = (rect.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    if w > 0.5 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
+        ui.painter().rect_filled(fill_rect, radius, GOLD);
+    }
+}
+
+fn paint_upload_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+    let p = ui.painter();
+    let s = Stroke::new(1.8_f32, GOLD);
+    let map = |x: f32, y: f32| Pos2::new(rect.min.x + x * rect.width() / 24.0, rect.min.y + y * rect.height() / 24.0);
+    // Arrow shaft & head
+    p.line_segment([map(12.0, 15.0), map(12.0, 4.0)], s);
+    p.line_segment([map(7.5, 8.5), map(12.0, 4.0)], s);
+    p.line_segment([map(12.0, 4.0), map(16.5, 8.5)], s);
+    // Tray
+    p.line_segment([map(4.0, 15.0), map(4.0, 19.0)], s);
+    p.line_segment([map(4.0, 19.0), map(20.0, 19.0)], s);
+    p.line_segment([map(20.0, 19.0), map(20.0, 15.0)], s);
+}
+
+fn paint_dashed_rounded_rect(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
+    // Draw dashed straight edges + clean corner arcs using short segments.
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let dash = 7.0_f32;
+    let gap = 5.0_f32;
+    let draw_dashed = |a: Pos2, b: Pos2| {
+        let v = b - a;
+        let len = v.length();
+        if len < 0.1 {
+            return;
+        }
+        let dir = v / len;
+        let mut t = 0.0;
+        while t < len {
+            let end = (t + dash).min(len);
+            painter.line_segment([a + dir * t, a + dir * end], stroke);
+            t += dash + gap;
+        }
+    };
+
+    draw_dashed(Pos2::new(rect.left() + r, rect.top()), Pos2::new(rect.right() - r, rect.top()));
+    draw_dashed(Pos2::new(rect.right(), rect.top() + r), Pos2::new(rect.right(), rect.bottom() - r));
+    draw_dashed(Pos2::new(rect.right() - r, rect.bottom()), Pos2::new(rect.left() + r, rect.bottom()));
+    draw_dashed(Pos2::new(rect.left(), rect.bottom() - r), Pos2::new(rect.left(), rect.top() + r));
+
+    // Corner arcs
+    let corners = [
+        (Pos2::new(rect.right() - r, rect.top() + r), -std::f32::consts::FRAC_PI_2, 0.0),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+    ];
+    for (center, start_a, end_a) in corners {
+        let steps = 6;
+        let mut prev = Pos2::new(center.x + r * start_a.cos(), center.y + r * start_a.sin());
+        for i in 1..=steps {
+            let a = start_a + (end_a - start_a) * (i as f32 / steps as f32);
+            let cur = Pos2::new(center.x + r * a.cos(), center.y + r * a.sin());
+            painter.line_segment([prev, cur], stroke);
+            prev = cur;
+        }
+    }
+    let _ = StrokeKind::Middle;
+}
+
+fn ui_log_box(ui: &mut egui::Ui, logs: &[String], max_height: f32) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(0x0E, 0x0E, 0x10))
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if logs.is_empty() {
+                        ui.label(RichText::new("Waiting for output…").monospace().size(11.5).color(MUTED));
+                    } else {
+                        for line in logs {
+                            ui.label(RichText::new(line).monospace().size(11.5).color(MUTED));
+                        }
+                    }
+                });
+        });
 }
 
 fn open_folder(dir: &Path) {
@@ -556,19 +764,22 @@ fn open_folder(dir: &Path) {
 pub fn run_gui(initial_iso: Option<PathBuf>, initial_out: Option<PathBuf>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Eternal Ring — ISO Setup & Recompiler")
+            .with_title("Setup")
             .with_inner_size([660.0, 560.0])
-            .with_min_inner_size([560.0, 460.0])
+            .with_min_inner_size([520.0, 440.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "Eternal Ring Setup",
+        "Setup",
         options,
         Box::new(move |cc| {
             let mut visuals = egui::Visuals::dark();
-            visuals.selection.bg_fill = Color32::from_rgb(138, 105, 48);
-            visuals.hyperlink_color = ACCENT;
+            visuals.panel_fill = BG;
+            visuals.window_fill = BG;
+            visuals.override_text_color = Some(TXT);
+            visuals.selection.bg_fill = Color32::from_rgb(0x6E, 0x56, 0x2A);
+            visuals.hyperlink_color = GOLD;
             cc.egui_ctx.set_visuals(visuals);
             Ok(Box::new(SetupApp::new(initial_iso, initial_out)))
         }),
