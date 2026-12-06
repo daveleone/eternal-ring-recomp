@@ -16,7 +16,7 @@ serde.workspace = true
 sha2.workspace = true
 toml.workspace = true
 
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 rfd = "0.15"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

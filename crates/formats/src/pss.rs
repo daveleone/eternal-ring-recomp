@@ -67,6 +67,28 @@ pub fn probe<R: Read>(reader: R) -> Result<PssInfo> {
     Ok(PssInfo { video, audio })
 }
 
+/// Streaming reader that demuxes MPEG-2 video elementary stream packets
+/// (`0xE0..=0xEF`) from a `.PSS` file.
+pub struct VideoStream<R: Read> {
+    scanner: PesScanner<R>,
+}
+
+impl<R: Read> VideoStream<R> {
+    pub fn open(reader: R) -> Self {
+        Self { scanner: PesScanner::new(reader) }
+    }
+
+    /// Returns the next video PES payload chunk, or `Ok(None)` at EOF.
+    pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        while let Some(pkt) = self.scanner.next_packet()? {
+            if matches!(pkt.stream_id, 0xE0..=0xEF) && !pkt.payload.is_empty() {
+                return Ok(Some(pkt.payload));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Streaming reader that demuxes `SShd`/`SSbd` PCM audio from a `.PSS` file
 /// into stereo `[i16; 2]` frames.
 pub struct AudioStream<R: Read> {

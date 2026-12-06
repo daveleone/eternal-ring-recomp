@@ -1,9 +1,12 @@
-//! Cutscene playback: decodes MPEG-2 video from `.PSS` files via `ffmpeg` and
-//! streams the container's `SShd`/`SSbd` PCM audio through [`AudioBuffer`].
+//! Cutscene playback: decodes MPEG-2 video from `.PSS` files via `ffmpeg` when
+//! available or the built-in pure-Rust `oxideav-mpeg12video` decoder otherwise,
+//! and streams the container's `SShd`/`SSbd` PCM audio through [`AudioBuffer`].
 
 use crate::window::FrameSender;
-use anyhow::{Context, Result};
-use formats::pss::{self, AudioStream};
+use anyhow::{Context, Result, anyhow};
+use formats::pss::{self, AudioStream, VideoStream};
+use oxideav_mpeg12video::frame_assembly::{FrameBuffer, chroma_shift};
+use oxideav_mpeg12video::video_sequence::SequenceDecoder;
 use runtime::audio::buffer::{AudioBuffer, INPUT_RATE};
 use runtime::gs::Frame;
 use runtime::sif::pad::{Input, button};
@@ -12,6 +15,8 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const SKIP_BUTTONS: u16 = button::START | button::CROSS | button::CIRCLE;
@@ -60,91 +65,273 @@ fn play(
         None => None,
     };
 
-    let child = match Command::new(crate::paths::ffmpeg())
-        .args(["-hide_banner", "-v", "error", "-i"])
-        .arg(&path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            eprintln!("[fmv] {name}: ffmpeg not found next to the game or on PATH, skipping");
-            return Ok(());
+    let mut decoder = if std::env::var_os("ER_FMV_BUILTIN").is_some() {
+        VideoDecoder::Builtin(Box::new(BuiltinMpeg2Decoder::open(&path)?))
+    } else {
+        match FfmpegDecoder::open(&path, video.width, video.height)? {
+            Some(ff) => VideoDecoder::Ffmpeg(ff),
+            None => VideoDecoder::Builtin(Box::new(BuiltinMpeg2Decoder::open(&path)?)),
         }
-        Err(e) => return Err(e).context("spawning ffmpeg"),
     };
-    let mut guard = ChildGuard(child);
-    let mut stdout = guard.0.stdout.take().context("ffmpeg stdout missing")?;
 
     if let Some(buf) = audio {
         buf.clear();
     }
     eprintln!(
-        "[fmv] playing {name} ({}x{} @ {:.2} fps{})",
+        "[fmv] playing {name} ({}x{} @ {:.2} fps{}, {})",
         video.width,
         video.height,
         f64::from(video.fps_num) / f64::from(video.fps_den),
         match info.audio {
             Some(a) => format!(", {} Hz {} ch", a.sample_rate, a.channels),
             None => String::new(),
-        }
+        },
+        decoder.kind_name()
     );
 
-    let frame_bytes = video.width as usize * video.height as usize * 4;
-    let mut raw = vec![0u8; frame_bytes];
     let mut audio_feeder = audio_stream.take().map(AudioFeeder::new);
     let mut skip = SkipDetector::new(inputs);
 
-    // Wait for ffmpeg to decode the first frame before starting the A/V clock
-    // so audio and video launch in sync regardless of process startup time.
-    if !read_frame(&mut stdout, &mut raw)? {
-        return Ok(());
-    }
-    if skip.triggered(inputs) {
-        return Ok(());
-    }
+    // Decode frames on a worker thread into a small bounded queue (~267 ms
+    // ahead at 30 fps) so complex MPEG-2 frames never stall audio pumping or
+    // skip polling on the playback thread.
+    let stop_decode = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_decode);
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Frame>>(8);
+    let decode_thread = std::thread::spawn(move || {
+        while !stop_worker.load(Ordering::Relaxed) {
+            match decoder.next_frame() {
+                Ok(Some(frame)) => {
+                    if frame_tx.send(Ok(frame)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = frame_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
 
-    let started = Instant::now();
-    if let (Some(feeder), Some(buf)) = (&mut audio_feeder, audio) {
-        feeder.pump(Duration::ZERO, buf)?;
-    }
-    frames.present(Frame { width: video.width, height: video.height, pixels: rgba_to_u32(&raw) });
-    let mut frame_index = 1u64;
-    let mut skipped = false;
+    let result = (|| -> Result<()> {
+        // Wait for the first frame before starting the A/V clock so audio and
+        // video launch in sync regardless of decoder startup time.
+        let Some(first_frame) = recv_frame_cancellable::<BufReader<File>>(&frame_rx, None, None, &mut skip, inputs)?
+        else {
+            return Ok(());
+        };
 
-    loop {
+        let started = Instant::now();
         if let (Some(feeder), Some(buf)) = (&mut audio_feeder, audio) {
-            feeder.pump(started.elapsed(), buf)?;
+            feeder.pump(Duration::ZERO, buf)?;
+        }
+        frames.present(first_frame);
+        let mut frame_index = 1u64;
+        let mut skipped = false;
+
+        loop {
+            if let (Some(feeder), Some(buf)) = (&mut audio_feeder, audio) {
+                feeder.pump(started.elapsed(), buf)?;
+            }
+            if skip.triggered(inputs) {
+                skipped = true;
+                break;
+            }
+            let Some(frame) =
+                recv_frame_cancellable(&frame_rx, Some((started, &mut audio_feeder)), audio, &mut skip, inputs)?
+            else {
+                // Distinguish skip from EOF.
+                if held_buttons(inputs) & SKIP_BUTTONS != 0 {
+                    skipped = true;
+                }
+                break;
+            };
+
+            let target = frame_deadline(frame_index, video.fps_num, video.fps_den);
+            if !wait_until(started, target, &mut audio_feeder, audio, &mut skip, inputs)? {
+                skipped = true;
+                break;
+            }
+
+            frames.present(frame);
+            frame_index += 1;
+        }
+
+        if !skipped && frame_index > 0 {
+            let end = frame_deadline(frame_index, video.fps_num, video.fps_den);
+            let _ = wait_until(started, end, &mut audio_feeder, audio, &mut skip, inputs);
+        }
+        if skipped && let Some(buf) = audio {
+            buf.clear();
+        }
+        Ok(())
+    })();
+
+    stop_decode.store(true, Ordering::Relaxed);
+    drop(frame_rx);
+    let _ = decode_thread.join();
+    result
+}
+
+fn recv_frame_cancellable<R: Read>(
+    rx: &mpsc::Receiver<Result<Frame>>,
+    mut clock_and_feeder: Option<(Instant, &mut Option<AudioFeeder<R>>)>,
+    audio: Option<&AudioBuffer>,
+    skip: &mut SkipDetector,
+    inputs: &[Arc<Input>],
+) -> Result<Option<Frame>> {
+    loop {
+        if let (Some((started, feeder)), Some(buf)) = (clock_and_feeder.as_mut(), audio)
+            && let Some(f) = feeder.as_mut()
+        {
+            f.pump(started.elapsed(), buf)?;
         }
         if skip.triggered(inputs) {
-            skipped = true;
-            break;
+            return Ok(None);
         }
-        if !read_frame(&mut stdout, &mut raw)? {
-            break;
+        match rx.recv_timeout(POLL_STEP) {
+            Ok(Ok(frame)) => return Ok(Some(frame)),
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
 
-        let target = frame_deadline(frame_index, video.fps_num, video.fps_den);
-        if !wait_until(started, target, &mut audio_feeder, audio, &mut skip, inputs)? {
-            skipped = true;
-            break;
-        }
+enum VideoDecoder {
+    Builtin(Box<BuiltinMpeg2Decoder>),
+    Ffmpeg(FfmpegDecoder),
+}
 
-        frames.present(Frame { width: video.width, height: video.height, pixels: rgba_to_u32(&raw) });
-        frame_index += 1;
+impl VideoDecoder {
+    fn kind_name(&self) -> &'static str {
+        match self {
+            VideoDecoder::Builtin(_) => "built-in mpeg2",
+            VideoDecoder::Ffmpeg(_) => "ffmpeg",
+        }
     }
 
-    if !skipped && frame_index > 0 {
-        let end = frame_deadline(frame_index, video.fps_num, video.fps_den);
-        let _ = wait_until(started, end, &mut audio_feeder, audio, &mut skip, inputs);
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        match self {
+            VideoDecoder::Builtin(d) => d.next_frame(),
+            VideoDecoder::Ffmpeg(d) => d.next_frame(),
+        }
     }
-    if skipped && let Some(buf) = audio {
-        buf.clear();
+}
+
+struct BuiltinMpeg2Decoder {
+    stream: VideoStream<BufReader<File>>,
+    decoder: SequenceDecoder,
+    finished: bool,
+}
+
+impl BuiltinMpeg2Decoder {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Ok(Self {
+            stream: VideoStream::open(BufReader::with_capacity(64 * 1024, file)),
+            decoder: SequenceDecoder::with_concealment(),
+            finished: false,
+        })
     }
-    Ok(())
+
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        loop {
+            if let Some(decoded) = self.decoder.next_frame().map_err(|e| anyhow!("mpeg2 decode: {e:?}"))? {
+                return Ok(Some(frame_buffer_to_frame(&decoded.frame)));
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            match self.stream.next_chunk()? {
+                Some(chunk) => self.decoder.push(&chunk),
+                None => {
+                    self.decoder.finish();
+                    self.finished = true;
+                }
+            }
+        }
+    }
+}
+
+/// Converts a planar BT.601 limited-range YCbCr [`FrameBuffer`] into a packed
+/// `0xFF_BB_GG_RR` [`Frame`] matching `rgba_to_u32`.
+fn frame_buffer_to_frame(fb: &FrameBuffer) -> Frame {
+    let w = fb.width;
+    let h = fb.height;
+    let y_stride = fb.y.width();
+    let cb_stride = fb.cb.width();
+    let cr_stride = fb.cr.width();
+    let y_samples = fb.y.samples();
+    let cb_samples = fb.cb.samples();
+    let cr_samples = fb.cr.samples();
+    let (sx, sy) = chroma_shift(fb.chroma_format);
+
+    let mut pixels = vec![0u32; w * h];
+    for row in 0..h {
+        let y_row = &y_samples[row * y_stride..row * y_stride + w];
+        let c_row = row >> sy;
+        let cb_row = &cb_samples[c_row * cb_stride..];
+        let cr_row = &cr_samples[c_row * cr_stride..];
+        let dst = &mut pixels[row * w..(row + 1) * w];
+        for col in 0..w {
+            let y = i32::from(y_row[col]) - 16;
+            let cx = col >> sx;
+            let cb = i32::from(cb_row[cx]) - 128;
+            let cr = i32::from(cr_row[cx]) - 128;
+
+            // BT.601 studio-swing (16..235 luma, 16..240 chroma) -> 0..255 RGB.
+            let c = 298 * y + 128;
+            let r = ((c + 409 * cr) >> 8).clamp(0, 255) as u32;
+            let g = ((c - 100 * cb - 208 * cr) >> 8).clamp(0, 255) as u32;
+            let b = ((c + 516 * cb) >> 8).clamp(0, 255) as u32;
+            dst[col] = r | (g << 8) | (b << 16) | 0xFF00_0000;
+        }
+    }
+    Frame { width: w as u32, height: h as u32, pixels }
+}
+
+struct FfmpegDecoder {
+    _guard: ChildGuard,
+    stdout: std::process::ChildStdout,
+    width: u32,
+    height: u32,
+    raw: Vec<u8>,
+}
+
+impl FfmpegDecoder {
+    fn open(path: &Path, width: u32, height: u32) -> Result<Option<Self>> {
+        let mut cmd = Command::new(crate::paths::ffmpeg());
+        cmd.args(["-hide_banner", "-v", "error", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("spawning ffmpeg"),
+        };
+        let mut guard = ChildGuard(child);
+        let stdout = guard.0.stdout.take().context("ffmpeg stdout missing")?;
+        let raw = vec![0u8; width as usize * height as usize * 4];
+        Ok(Some(Self { _guard: guard, stdout, width, height, raw }))
+    }
+
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        if !read_frame(&mut self.stdout, &mut self.raw)? {
+            return Ok(None);
+        }
+        Ok(Some(Frame { width: self.width, height: self.height, pixels: rgba_to_u32(&self.raw) }))
+    }
 }
 
 fn frame_deadline(index: u64, fps_num: u32, fps_den: u32) -> Duration {
@@ -341,5 +528,82 @@ mod tests {
         assert_eq!(normalize_movie_name("AGETEC.PSS"), "AGETEC.PSS");
         assert_eq!(normalize_movie_name(r"cdrom0:\EROPEN.PSS;1"), "EROPEN.PSS");
         assert_eq!(normalize_movie_name(r"\MOVIES\TEXT0.PSS;1"), "MOVIES/TEXT0.PSS");
+    }
+
+    #[test]
+    fn bt601_conversion_maps_black_and_white() {
+        use oxideav_mpeg12video::sequence_extension::ChromaFormat;
+        let mut fb = FrameBuffer::new(2, 2, ChromaFormat::Yuv420);
+        fb.y.put_sample(0, 0, 16);
+        fb.y.put_sample(1, 0, 235);
+        fb.cb.put_sample(0, 0, 128);
+        fb.cr.put_sample(0, 0, 128);
+        let frame = frame_buffer_to_frame(&fb);
+        assert_eq!(frame.pixels[0].to_le_bytes(), [0, 0, 0, 255]);
+        assert_eq!(frame.pixels[1].to_le_bytes(), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires local game/ PSS files"]
+    fn decodes_real_pss_movies_in_process() {
+        let game_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game");
+        for name in ["AGETEC.PSS", "EROPEN.PSS", "ERDEMO.PSS", "STAFF.PSS", "TEXT0.PSS", "TEXT1.PSS"] {
+            let path = resolve_movie_path(&game_dir, name).expect(name);
+            let mut dec = BuiltinMpeg2Decoder::open(&path).unwrap();
+            let t0 = Instant::now();
+            let mut count = 0usize;
+            let mut non_black = 0usize;
+            let mut sample_frame = None;
+            while let Some(frame) = dec.next_frame().unwrap() {
+                assert_eq!((frame.width, frame.height), (640, 448));
+                if frame.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                    non_black += 1;
+                    if sample_frame.is_none() && count >= 45 {
+                        sample_frame = Some((count, frame));
+                    }
+                }
+                count += 1;
+                if count >= 75 {
+                    break;
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "{name}: decoded {count} frames ({non_black} non-black) in {secs:.2}s ({:.1} fps), concealed={} skipped={}",
+                count as f64 / secs,
+                dec.decoder.concealed(),
+                dec.decoder.skipped()
+            );
+            assert!(count >= 60, "{name}: too few frames decoded ({count})");
+            if !name.starts_with("TEXT") {
+                assert!(non_black > 0, "{name}: all frames black");
+            }
+
+            // Compare one non-black frame against ffmpeg when available to verify color/pixel accuracy.
+            if name == "AGETEC.PSS"
+                && let Some((idx, frame)) = sample_frame
+                && let Ok(Some(mut ff)) = FfmpegDecoder::open(&path, 640, 448)
+            {
+                let mut ff_frame = None;
+                for i in 0..=idx {
+                    ff_frame = ff.next_frame().unwrap();
+                    if i == idx {
+                        break;
+                    }
+                }
+                let ff_frame = ff_frame.expect("ffmpeg frame");
+                let mut total_diff = 0u64;
+                for (&a, &b) in frame.pixels.iter().zip(&ff_frame.pixels) {
+                    let ab = a.to_le_bytes();
+                    let bb = b.to_le_bytes();
+                    for c in 0..3 {
+                        total_diff += u64::from(ab[c].abs_diff(bb[c]));
+                    }
+                }
+                let mae = total_diff as f64 / (frame.pixels.len() as f64 * 3.0);
+                eprintln!("{name} frame #{idx} MAE vs ffmpeg: {mae:.2} / 255");
+                assert!(mae < 8.0, "{name} frame #{idx} diverged from ffmpeg (MAE={mae:.2})");
+            }
+        }
     }
 }
