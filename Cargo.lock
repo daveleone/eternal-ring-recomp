@@ -660,6 +660,7 @@ dependencies = [
  "cpal",
  "formats",
  "gilrs",
+ "libloading",
  "pollster",
  "runtime",
  "serde",
@@ -1782,6 +1783,7 @@ dependencies = [
  "formats",
  "r5900",
  "serde",
+ "sha2",
  "toml",
 ]
 

@@ -12,7 +12,7 @@
 use crate::ctx::{COP0_STATUS, U128, reg};
 use crate::intc::HANDLER_STACK;
 use crate::mem::Memory;
-use crate::{Ctx, Runtime, fibers};
+use crate::{Ctx, FuncEntry, HookEntry, Runtime, fibers};
 
 /// # Safety
 /// `ctx` must be the live context created by [`Runtime::run`].
@@ -235,6 +235,86 @@ pub unsafe extern "C" fn rt_cycles(ctx: *mut Ctx) -> u32 {
     unsafe { rt(ctx) }.cycles()
 }
 
+/// Bumped whenever [`RtApi`] or [`GameCodeInfo`] change; `PS2RT_API_VERSION`
+/// in `include/ps2recomp.h`.
+pub const PS2RT_API_VERSION: u32 = 1;
+
+/// The runtime's entry points, as a gamecode library built with
+/// `PS2RECOMP_DYNAMIC` calls them. Mirrors `RtApi` in `include/ps2recomp.h`.
+#[repr(C)]
+pub struct RtApi {
+    pub version: u32,
+    pub size: u32,
+    pub read8: unsafe extern "C" fn(*mut Ctx, u32) -> u8,
+    pub read16: unsafe extern "C" fn(*mut Ctx, u32) -> u16,
+    pub read32: unsafe extern "C" fn(*mut Ctx, u32) -> u32,
+    pub read64: unsafe extern "C" fn(*mut Ctx, u32) -> u64,
+    pub write8: unsafe extern "C" fn(*mut Ctx, u32, u8),
+    pub write16: unsafe extern "C" fn(*mut Ctx, u32, u16),
+    pub write32: unsafe extern "C" fn(*mut Ctx, u32, u32),
+    pub write64: unsafe extern "C" fn(*mut Ctx, u32, u64),
+    pub read128: unsafe extern "C" fn(*mut Ctx, u32, *mut U128),
+    pub write128: unsafe extern "C" fn(*mut Ctx, u32, *const U128),
+    pub syscall: unsafe extern "C" fn(*mut Ctx),
+    pub call_indirect: unsafe extern "C" fn(*mut Ctx, u32),
+    pub hook: unsafe extern "C" fn(*mut Ctx, u32),
+    pub unimplemented: unsafe extern "C" fn(*mut Ctx, u32, u32) -> !,
+    pub brk: unsafe extern "C" fn(*mut Ctx, u32, u32) -> !,
+    pub cycles: unsafe extern "C" fn(*mut Ctx) -> u32,
+}
+
+pub static RT_API: RtApi = RtApi {
+    version: PS2RT_API_VERSION,
+    size: size_of::<RtApi>() as u32,
+    read8: rt_read8,
+    read16: rt_read16,
+    read32: rt_read32,
+    read64: rt_read64,
+    write8: rt_write8,
+    write16: rt_write16,
+    write32: rt_write32,
+    write64: rt_write64,
+    read128: rt_read128,
+    write128: rt_write128,
+    syscall: rt_syscall,
+    call_indirect: rt_call_indirect,
+    hook: rt_hook,
+    unimplemented: rt_unimplemented,
+    brk: rt_break,
+    cycles: rt_cycles,
+};
+
+/// A VU1 program in a gamecode library. Mirrors `Vu1ProgramDesc`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vu1ProgramDesc {
+    /// In instructions.
+    pub addr: u32,
+    pub len: u32,
+    pub code: *const u64,
+    pub starts: *const u16,
+    pub start_count: u32,
+}
+
+/// What `gamecode_init` returns. Mirrors `GameCodeInfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GameCodeInfo {
+    pub version: u32,
+    pub size: u32,
+    pub funcs: *const FuncEntry,
+    pub func_count: usize,
+    pub hooks: *const HookEntry,
+    pub hook_count: usize,
+    pub vu1: *const Vu1ProgramDesc,
+    pub vu1_count: usize,
+    /// NUL-terminated lowercase hex.
+    pub elf_sha256: *const core::ffi::c_char,
+}
+
+/// `gamecode_init`, the one symbol a gamecode library exports.
+pub type GameCodeInit = unsafe extern "C" fn(*const RtApi) -> *const GameCodeInfo;
+
 /// Stop the game with a message. Panicking is not an option here: these
 /// functions are called from C, and a panic cannot unwind through C frames
 /// (it aborts with a confusing second message).
@@ -246,7 +326,6 @@ fn fatal(msg: std::fmt::Arguments) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FuncEntry;
     use crate::ctx::STATUS_EIE;
     use crate::intc::{self, cause};
     use std::time::Duration;
@@ -318,5 +397,32 @@ mod tests {
         unsafe { rt_write32(&mut ctx, intc::STAT, 1 << cause::VBLANK_START) };
         let stat = unsafe { rt_read32(&mut ctx, intc::STAT) };
         assert_eq!(stat & START, 0);
+    }
+
+    /// Offsets as C lays out the structs in `include/ps2recomp.h`: each
+    /// field at the next multiple of its alignment.
+    #[test]
+    fn abi_structs_match_the_c_header() {
+        use std::mem::{align_of, offset_of};
+        let ptr = size_of::<usize>();
+        let up = |n: usize, a: usize| n.div_ceil(a) * a;
+
+        assert_eq!(offset_of!(RtApi, read8), 8);
+        assert_eq!(offset_of!(RtApi, cycles), 8 + 15 * ptr);
+        assert_eq!(size_of::<RtApi>(), 8 + 16 * ptr);
+        assert_eq!(RT_API.size as usize, size_of::<RtApi>());
+
+        assert_eq!(offset_of!(Vu1ProgramDesc, code), 8);
+        assert_eq!(offset_of!(Vu1ProgramDesc, starts), 8 + ptr);
+        assert_eq!(offset_of!(Vu1ProgramDesc, start_count), 8 + 2 * ptr);
+        assert_eq!(size_of::<Vu1ProgramDesc>(), up(12 + 2 * ptr, ptr));
+
+        assert_eq!(offset_of!(GameCodeInfo, funcs), 8);
+        assert_eq!(offset_of!(GameCodeInfo, elf_sha256), 8 + 6 * ptr);
+        assert_eq!(size_of::<GameCodeInfo>(), 8 + 7 * ptr);
+        assert_eq!(align_of::<GameCodeInfo>(), ptr);
+
+        assert_eq!(offset_of!(FuncEntry, func), ptr.max(4));
+        assert_eq!(offset_of!(HookEntry, name), ptr.max(4));
     }
 }

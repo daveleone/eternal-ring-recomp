@@ -8,7 +8,11 @@
 
 #define PS2_RAM_SIZE 0x02000000u
 
-/* ---- Runtime entry points (Rust) ---- */
+/* ---- Runtime entry points (Rust) ----
+ * Static builds link the rt_* functions directly. A gamecode library built
+ * with PS2RECOMP_DYNAMIC reaches them through the RtApi table the runtime
+ * hands to gamecode_init. */
+#ifndef PS2RECOMP_DYNAMIC
 uint8_t  rt_read8 (Ctx *ctx, uint32_t addr);
 uint16_t rt_read16(Ctx *ctx, uint32_t addr);
 uint32_t rt_read32(Ctx *ctx, uint32_t addr);
@@ -25,6 +29,59 @@ void rt_hook(Ctx *ctx, uint32_t index);         /* index into recomp_hooks */
 _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word);
 _Noreturn void rt_break(Ctx *ctx, uint32_t pc, uint32_t code);
 uint32_t rt_cycles(Ctx *ctx); /* EE cycles since start (294.912 MHz), wrapping */
+#else
+#define PS2RT_API_VERSION 1
+
+typedef struct RtApi {
+    uint32_t version, size; /* PS2RT_API_VERSION, sizeof(RtApi) */
+    uint8_t  (*read8)(Ctx *ctx, uint32_t addr);
+    uint16_t (*read16)(Ctx *ctx, uint32_t addr);
+    uint32_t (*read32)(Ctx *ctx, uint32_t addr);
+    uint64_t (*read64)(Ctx *ctx, uint32_t addr);
+    void (*write8)(Ctx *ctx, uint32_t addr, uint8_t v);
+    void (*write16)(Ctx *ctx, uint32_t addr, uint16_t v);
+    void (*write32)(Ctx *ctx, uint32_t addr, uint32_t v);
+    void (*write64)(Ctx *ctx, uint32_t addr, uint64_t v);
+    void (*read128)(Ctx *ctx, uint32_t addr, U128 *out);
+    void (*write128)(Ctx *ctx, uint32_t addr, const U128 *v);
+    void (*syscall)(Ctx *ctx);
+    void (*call_indirect)(Ctx *ctx, uint32_t addr);
+    void (*hook)(Ctx *ctx, uint32_t index);
+    void (*unimplemented)(Ctx *ctx, uint32_t pc, uint32_t word); /* never returns */
+    void (*brk)(Ctx *ctx, uint32_t pc, uint32_t code);           /* never returns */
+    uint32_t (*cycles)(Ctx *ctx);
+} RtApi;
+
+#ifdef _WIN32
+#define PS2_HIDDEN
+#else
+#define PS2_HIDDEN __attribute__((visibility("hidden")))
+#endif
+extern PS2_HIDDEN const RtApi *ps2_rt;
+
+static inline uint8_t  rt_read8 (Ctx *ctx, uint32_t addr) { return ps2_rt->read8(ctx, addr); }
+static inline uint16_t rt_read16(Ctx *ctx, uint32_t addr) { return ps2_rt->read16(ctx, addr); }
+static inline uint32_t rt_read32(Ctx *ctx, uint32_t addr) { return ps2_rt->read32(ctx, addr); }
+static inline uint64_t rt_read64(Ctx *ctx, uint32_t addr) { return ps2_rt->read64(ctx, addr); }
+static inline void rt_write8 (Ctx *ctx, uint32_t addr, uint8_t v)  { ps2_rt->write8(ctx, addr, v); }
+static inline void rt_write16(Ctx *ctx, uint32_t addr, uint16_t v) { ps2_rt->write16(ctx, addr, v); }
+static inline void rt_write32(Ctx *ctx, uint32_t addr, uint32_t v) { ps2_rt->write32(ctx, addr, v); }
+static inline void rt_write64(Ctx *ctx, uint32_t addr, uint64_t v) { ps2_rt->write64(ctx, addr, v); }
+static inline void rt_read128(Ctx *ctx, uint32_t addr, U128 *out) { ps2_rt->read128(ctx, addr, out); }
+static inline void rt_write128(Ctx *ctx, uint32_t addr, const U128 *v) { ps2_rt->write128(ctx, addr, v); }
+static inline void rt_syscall(Ctx *ctx) { ps2_rt->syscall(ctx); }
+static inline void rt_call_indirect(Ctx *ctx, uint32_t addr) { ps2_rt->call_indirect(ctx, addr); }
+static inline void rt_hook(Ctx *ctx, uint32_t index) { ps2_rt->hook(ctx, index); }
+static inline _Noreturn void rt_unimplemented(Ctx *ctx, uint32_t pc, uint32_t word) {
+    ps2_rt->unimplemented(ctx, pc, word);
+    __builtin_unreachable();
+}
+static inline _Noreturn void rt_break(Ctx *ctx, uint32_t pc, uint32_t code) {
+    ps2_rt->brk(ctx, pc, code);
+    __builtin_unreachable();
+}
+static inline uint32_t rt_cycles(Ctx *ctx) { return ps2_rt->cycles(ctx); }
+#endif
 
 /* ---- Function table exported by generated/table.c ---- */
 typedef struct FuncEntry {
@@ -41,6 +98,37 @@ typedef struct HookEntry {
 } HookEntry;
 extern const HookEntry recomp_hooks[];
 extern const size_t recomp_hook_count;
+
+#ifdef PS2RECOMP_DYNAMIC
+/* ---- What a gamecode library hands the runtime ---- */
+/* A compiled VU1 program's code and block starts, in instructions; the
+ * runtime interprets it, using the starts to recognise it in code memory. */
+typedef struct Vu1ProgramDesc {
+    uint32_t addr, len;
+    const uint64_t *code;
+    const uint16_t *starts;
+    uint32_t start_count;
+} Vu1ProgramDesc;
+
+typedef struct GameCodeInfo {
+    uint32_t version, size; /* PS2RT_API_VERSION, sizeof(GameCodeInfo) */
+    const FuncEntry *funcs;
+    size_t func_count;
+    const HookEntry *hooks;
+    size_t hook_count;
+    const Vu1ProgramDesc *vu1;
+    size_t vu1_count;
+    const char *elf_sha256; /* of the executable this was translated from, lowercase hex */
+} GameCodeInfo;
+
+#ifdef _WIN32
+#define PS2_EXPORT __declspec(dllexport)
+#else
+#define PS2_EXPORT __attribute__((visibility("default")))
+#endif
+/* NULL if `api` is not the version this library was built for. */
+PS2_EXPORT const GameCodeInfo *gamecode_init(const RtApi *api);
+#endif
 
 /* ---- Registers ---- */
 #define GPR64(ctx, r) ((ctx)->gpr[(r)].lo)

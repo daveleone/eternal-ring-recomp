@@ -15,12 +15,18 @@ anyhow.workspace = true
 cpal.workspace = true
 formats.workspace = true
 gilrs.workspace = true
+libloading.workspace = true
 pollster.workspace = true
 runtime.workspace = true
 serde.workspace = true
 toml.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[features]
+# A redistributable build: no generated/ code is compiled in; the game code
+# comes from a gamecode library next to the executable.
+dist = []
 
 [build-dependencies]
 cc.workspace = true
