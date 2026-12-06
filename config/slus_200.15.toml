@@ -195,3 +195,26 @@ before = true
 address = 0x00104478
 runtime = "ui_send_packet"
 before = true
+
+# VU1 object kicks, lit (object in $t2) and basic (object in $a3): record the
+# object's and each part's world matrix so high-frame-rate presentation can
+# interpolate them. The game's own code then builds and sends the packet.
+[[hook]]
+address = 0x00107F50
+runtime = "vu1_kick_lit"
+before = true
+
+[[hook]]
+address = 0x001082A0
+runtime = "vu1_kick_basic"
+before = true
+
+# VU1 packet kick taking `(packet, world_screen, lights_dir, lights_col)`:
+# used for the camera-attached first-person arm/sword (`0x00204360`) as well
+# as several world-anchored effects. Tag the viewmodel packet as `PROV_VIEW`
+# so high-refresh replay keeps it locked to the camera instead of reprojecting
+# it as static world geometry.
+[[hook]]
+address = 0x00107BF8
+runtime = "vu1_kick_view"
+before = true

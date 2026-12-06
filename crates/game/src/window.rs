@@ -5,7 +5,7 @@
 //! can show the game's frame rate in the top-right corner.
 
 use crate::audio::Level;
-use crate::config::SharedConfig;
+use crate::config::{FpsLimit, SharedConfig};
 use crate::controls::Keyboard;
 use crate::fps::{FlipDetector, FpsMeter};
 use crate::fxaa::{OVERLAY_SHADER, PRESENT_SHADER};
@@ -14,18 +14,20 @@ use crate::gamepad::{Gamepads, Rumble};
 use crate::menu::{FPS_BADGE_H, FPS_BADGE_W, MENU_H, MENU_W, MenuEffect, OptionsMenu, render_fps_badge};
 use anyhow::{Context, Result, anyhow};
 use runtime::VblankHook;
-use runtime::gs::{DisplayTexture, Frame, Gs};
+use runtime::gs::{DisplayTexture, Frame, Gs, SceneReplayer};
+use runtime::interp::SharedInterpolator;
 use runtime::pause_menu::PauseMenuBridge;
+use runtime::player::Steering;
 use runtime::prompts::ActiveInput;
 use runtime::sif::pad::Input;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -61,11 +63,13 @@ struct Screen {
 #[derive(Clone)]
 pub struct FrameSender {
     screen: Arc<Screen>,
+    interp: SharedInterpolator,
     proxy: EventLoopProxy<Wake>,
 }
 
 impl FrameSender {
     pub fn present(&self, frame: Frame) {
+        self.interp.reset();
         *self.screen.frame.lock().unwrap() = Some(Presented::Cpu(frame, FMV_ASPECT));
         self.screen.dirty.store(true, Ordering::Relaxed);
         self.screen.flips.fetch_add(1, Ordering::Relaxed);
@@ -80,6 +84,7 @@ enum Wake {
 
 type GameStart = Box<dyn FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static>;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     controls: Keyboard,
     config: Arc<SharedConfig>,
@@ -87,6 +92,8 @@ pub fn run(
     pause_menu: Arc<PauseMenuBridge>,
     art: Arc<OnceLock<GameArt>>,
     level: Arc<Level>,
+    interp: SharedInterpolator,
+    steering: Vec<Arc<Steering>>,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
@@ -97,6 +104,8 @@ pub fn run(
     let mut app = App {
         fps: FpsMeter::new(Instant::now(), 0),
         fps_shown: None,
+        fps_mode_high: false,
+        presented_frames: 0,
         art,
         active_input,
         fps_pixels: vec![0; (FPS_BADGE_W * FPS_BADGE_H * 4) as usize],
@@ -111,11 +120,17 @@ pub fn run(
         controls,
         menu,
         level,
+        interp,
+        steering,
         recapture_on_close: false,
         cursor_pos: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
         window: None,
         gpu: None,
+        replayer: None,
+        last_authoritative: None,
+        next_frame_at: None,
+        present_diag: PresentDiag::default(),
         outcome: Ok(()),
     };
     event_loop.run_app(&mut app)?;
@@ -125,22 +140,38 @@ pub fn run(
 fn vblank_hook(
     screen: Arc<Screen>,
     proxy: EventLoopProxy<Wake>,
+    config: Arc<SharedConfig>,
     aspect_source: Arc<AtomicU32>,
     pause_menu: Arc<PauseMenuBridge>,
+    interp: SharedInterpolator,
 ) -> impl FnMut(&mut Gs) + Send + 'static {
     let mut was_memory_view = false;
     let mut flips = FlipDetector::default();
+    let mut applied_gen = None;
+    let mut allow_high_fps = config.snapshot().display.fps_limit.allows_high_fps();
     move |gs: &mut Gs| {
         if flips.flipped(gs) {
             screen.flips.fetch_add(1, Ordering::Relaxed);
+        }
+        let cur_gen = config.generation();
+        if applied_gen != Some(cur_gen) {
+            applied_gen = Some(cur_gen);
+            allow_high_fps = config.snapshot().display.fps_limit.allows_high_fps();
         }
         let memory_view = screen.memory_view.load(Ordering::Relaxed);
         let forced = screen.dirty.swap(false, Ordering::Relaxed);
         let aspect = f32::from_bits(aspect_source.load(Ordering::Relaxed));
         let picture = if memory_view {
+            gs.set_gpu_record_replay(false);
+            interp.reset();
             Some(Presented::Cpu(gs.memory_view(), 1.0))
         } else if gs.has_gpu() {
-            gs.display_texture().map(|tex| Presented::Gpu(tex, aspect))
+            let tex = gs.display_texture();
+            gs.set_gpu_record_replay(allow_high_fps);
+            if !allow_high_fps {
+                interp.reset();
+            }
+            tex.map(|tex| Presented::Gpu(tex, aspect))
         } else {
             // Coming back from the memory view or a cutscene, the picture is needed even unchanged.
             let frame = if was_memory_view || forced { gs.display() } else { gs.display_if_changed() };
@@ -156,10 +187,45 @@ fn vblank_hook(
     }
 }
 
+#[derive(Default)]
+struct PresentDiag {
+    window_start: Option<Instant>,
+    replay: u32,
+    fallback: u32,
+    base60: u32,
+}
+
+impl PresentDiag {
+    fn maybe_report(&mut self, now: Instant, limit: FpsLimit, vsync: bool, mode: wgpu::PresentMode) {
+        if !runtime::interp::debug_enabled() {
+            return;
+        }
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) < Duration::from_secs(1) {
+            return;
+        }
+        eprintln!(
+            "[interp] present: replay={} fallback={} base60={} limit={} vsync={} mode={:?}",
+            self.replay,
+            self.fallback,
+            self.base60,
+            limit.label(),
+            vsync,
+            mode,
+        );
+        self.window_start = Some(now);
+        self.replay = 0;
+        self.fallback = 0;
+        self.base60 = 0;
+    }
+}
+
 struct App {
     fps: FpsMeter,
     /// What the badge says now, in whole frames per second, and whether in the game's font.
     fps_shown: Option<(Option<u32>, bool)>,
+    fps_mode_high: bool,
+    presented_frames: u32,
     art: Arc<OnceLock<GameArt>>,
     active_input: Arc<ActiveInput>,
     fps_pixels: Vec<u8>,
@@ -174,11 +240,17 @@ struct App {
     controls: Keyboard,
     menu: OptionsMenu,
     level: Arc<Level>,
+    interp: SharedInterpolator,
+    steering: Vec<Arc<Steering>>,
     recapture_on_close: bool,
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
+    replayer: Option<SceneReplayer>,
+    last_authoritative: Option<(DisplayTexture, f32)>,
+    next_frame_at: Option<Instant>,
+    present_diag: PresentDiag,
     outcome: Result<()>,
 }
 
@@ -207,27 +279,43 @@ impl App {
         }
     }
 
-    fn apply_effect(&self, window: &Window, effect: MenuEffect) {
+    fn apply_effect(&mut self, window: &Window, effect: MenuEffect) {
         if let Some(fullscreen) = effect.set_fullscreen {
             window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+            self.controls.reassert_capture(window);
         }
         if let Some((w, h)) = effect.resize_window {
             let _ = window.request_inner_size(LogicalSize::new(w, h));
+            self.controls.reassert_capture(window);
         }
     }
 
-    fn toggle_fullscreen(&self, window: &Window) {
+    fn toggle_fullscreen(&mut self, window: &Window) {
         let mut now_full = false;
         self.config.update(|cfg| {
             cfg.display.fullscreen = !cfg.display.fullscreen;
             now_full = cfg.display.fullscreen;
         });
         window.set_fullscreen(now_full.then_some(Fullscreen::Borderless(None)));
+        self.controls.reassert_capture(window);
+    }
+
+    fn high_fps_active(&self, limit: FpsLimit) -> bool {
+        limit.allows_high_fps()
+            && !self.menu.is_open()
+            && !self.screen.memory_view.load(Ordering::Relaxed)
+            && self.interp.has_frame()
     }
 
     /// Redraws the badge only when the number on it changes.
-    fn update_fps_badge(&mut self) {
-        let fps = self.fps.sample(Instant::now(), self.screen.flips.load(Ordering::Relaxed));
+    fn update_fps_badge(&mut self, high_fps: bool) {
+        let now = Instant::now();
+        let counter = if high_fps { self.presented_frames } else { self.screen.flips.load(Ordering::Relaxed) };
+        if self.fps_mode_high != high_fps {
+            self.fps_mode_high = high_fps;
+            self.fps = FpsMeter::new(now, counter);
+        }
+        let fps = self.fps.sample(now, counter);
         let art = self.art.get();
         let shown = (fps.map(|f| f.round() as u32), art.is_some());
         if self.fps_shown != Some(shown)
@@ -273,10 +361,16 @@ impl ApplicationHandler<Wake> for App {
                     let hook = vblank_hook(
                         self.screen.clone(),
                         self.proxy.clone(),
+                        self.config.clone(),
                         self.config.aspect_source(),
                         self.pause_menu.clone(),
+                        self.interp.clone(),
                     );
-                    let sender = FrameSender { screen: self.screen.clone(), proxy: self.proxy.clone() };
+                    let sender = FrameSender {
+                        screen: self.screen.clone(),
+                        interp: self.interp.clone(),
+                        proxy: self.proxy.clone(),
+                    };
                     let ctx = GpuContext { device: gpu.device.clone(), queue: gpu.queue.clone() };
                     let proxy = self.proxy.clone();
                     if let Err(e) = std::thread::Builder::new().name("game".into()).spawn(move || {
@@ -288,6 +382,7 @@ impl ApplicationHandler<Wake> for App {
                         return;
                     }
                 }
+                self.replayer = Some(SceneReplayer::new(gpu.device.clone(), gpu.queue.clone()));
                 self.window = Some(window);
                 self.gpu = Some(gpu);
                 eprintln!(
@@ -305,7 +400,12 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
         match event {
             Wake::Frame => {
-                if let Some(w) = &self.window {
+                let limit = self.config.snapshot().display.fps_limit;
+                let deferred_by_cap = self.high_fps_active(limit)
+                    && limit.target_fps().is_some()
+                    && self.next_frame_at.is_some_and(|t| Instant::now() < t)
+                    && !self.pause_menu.has_open_request();
+                if !deferred_by_cap && let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
@@ -313,6 +413,34 @@ impl ApplicationHandler<Wake> for App {
                 self.outcome = result.map_err(|e| anyhow!(e));
                 event_loop.exit();
             }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let limit = self.config.snapshot().display.fps_limit;
+        if self.high_fps_active(limit) {
+            if let Some(cap) = limit.target_fps() {
+                let now = Instant::now();
+                let target = self.next_frame_at.unwrap_or(now);
+                if now >= target {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else {
+                    let _ = cap;
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+                }
+            } else {
+                self.next_frame_at = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        } else {
+            self.next_frame_at = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -328,6 +456,10 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.controls.reassert_capture(&window);
+            }
+            WindowEvent::Moved(_) => {
+                self.controls.reassert_capture(&window);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
@@ -395,6 +527,13 @@ impl ApplicationHandler<Wake> for App {
                         self.menu.handle_mouse_move(mx, my);
                         window.request_redraw();
                     }
+                } else {
+                    self.controls.center_cursor_if_needed(&window, nx, ny);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if !self.menu.is_open() {
+                    self.controls.reassert_capture(&window);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -441,6 +580,8 @@ impl ApplicationHandler<Wake> for App {
                 if !focused {
                     self.recapture_on_close = false;
                     self.controls.release(&window);
+                } else {
+                    self.controls.reassert_capture(&window);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -457,17 +598,72 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 let display = self.config.snapshot().display;
+                let high_fps = self.high_fps_active(display.fps_limit);
+                let was_high_fps = self.fps_mode_high;
+                if high_fps {
+                    self.presented_frames = self.presented_frames.wrapping_add(1);
+                    if let Some(cap) = display.fps_limit.target_fps() {
+                        let period = Duration::from_secs_f64(1.0 / f64::from(cap));
+                        let now = Instant::now();
+                        self.next_frame_at = Some(match self.next_frame_at {
+                            Some(prev) if prev + period > now => prev + period,
+                            _ => now + period,
+                        });
+                    } else {
+                        self.next_frame_at = None;
+                    }
+                } else {
+                    self.next_frame_at = None;
+                }
                 if display.show_fps {
-                    self.update_fps_badge();
+                    self.update_fps_badge(high_fps);
+                } else {
+                    self.fps_mode_high = high_fps;
                 }
                 let Some(gpu) = &mut self.gpu else { return };
                 if let Some(presented) = self.screen.frame.lock().unwrap().take() {
                     match presented {
-                        Presented::Cpu(frame, aspect) => gpu.upload(&frame, aspect),
-                        Presented::Gpu(tex, aspect) => gpu.set_gpu_texture(tex, aspect),
+                        Presented::Cpu(frame, aspect) => {
+                            self.last_authoritative = None;
+                            gpu.upload(&frame, aspect);
+                        }
+                        Presented::Gpu(tex, aspect) => {
+                            self.last_authoritative = Some((tex.clone(), aspect));
+                            gpu.set_gpu_texture(tex, aspect);
+                        }
+                    }
+                }
+                if high_fps && let Some(replayer) = &mut self.replayer {
+                    let steering = &self.steering;
+                    let (corr, rec_frame) = self.interp.sample_with_frame(Instant::now(), || {
+                        steering.iter().fold((0.0f32, 0.0f32), |acc, s| {
+                            let (y, p) = s.peek_look();
+                            (acc.0 + y, acc.1 + p)
+                        })
+                    });
+                    if corr.active
+                        && let Some((rec, aspect)) = rec_frame
+                    {
+                        let replayed = replayer.replay(&rec, corr.az, corr.cz, true, &corr.matrices);
+                        gpu.set_gpu_texture(replayed, aspect);
+                        self.present_diag.replay += 1;
+                    } else if let Some((tex, auth_aspect)) = &self.last_authoritative {
+                        gpu.set_gpu_texture(tex.clone(), *auth_aspect);
+                        self.present_diag.fallback += 1;
+                    }
+                } else {
+                    self.present_diag.base60 += 1;
+                    if was_high_fps && let Some((tex, aspect)) = &self.last_authoritative {
+                        gpu.set_gpu_texture(tex.clone(), *aspect);
                     }
                 }
                 gpu.set_vsync(display.vsync);
+                self.present_diag.maybe_report(
+                    Instant::now(),
+                    display.fps_limit,
+                    display.vsync,
+                    gpu.config.present_mode,
+                );
                 let overlay = self.menu.is_open().then(|| self.menu.render());
                 if let Err(e) = gpu.draw(display.anti_aliasing.fxaa(), display.sharp_filter, display.show_fps, overlay)
                 {

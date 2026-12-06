@@ -9,8 +9,8 @@ use crate::mem::Memory;
 use crate::sif::pad::{PRESSURE_ORDER, button};
 use crate::{Ctx, Runtime};
 use std::f32::consts::{PI, TAU};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod character {
@@ -54,7 +54,7 @@ const PRESSURE_MODE: u32 = 2;
 /// Vblanks without an active gameplay update before `in_gameplay` clears.
 const GAMEPLAY_STALE_VBLANKS: u8 = 3;
 
-const PITCH_LIMIT: f32 = 1.0;
+pub(crate) const PITCH_LIMIT: f32 = 1.0;
 /// Pitch grows looking up (L2 in the default key config).
 const LOOK_UP: f32 = 1.0;
 /// Longer between updates and the game was elsewhere: look moved meanwhile is dropped.
@@ -62,6 +62,9 @@ const STALE: Duration = Duration::from_millis(250);
 /// Turning by stick never jumps further than this in one update.
 const MAX_STEP: Duration = Duration::from_millis(50);
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// How much of the previous update's turn rate the next one keeps, so the
+/// culling guard does not flicker while turning unevenly.
+const TURN_RATE_DECAY: f32 = 0.5;
 
 /// The key config's masks, by what they do.
 #[derive(Debug, Clone, Copy)]
@@ -72,32 +75,52 @@ enum Key {
     StrafeRight = 6,
 }
 
+/// Look state kept under one lock so `take` -> `in_flight` transitions,
+/// `peek_look`, and `ack_tick` never observe a torn half-consumed state.
+#[derive(Debug, Default)]
+struct LookState {
+    /// Look not applied yet: (yaw, pitch) in radians.
+    look: (f32, f32),
+    /// (yaw, pitch) in radians per second.
+    turn: (f32, f32),
+    /// Look applied by updates whose frame has not been published to the interpolator yet.
+    in_flight: (f32, f32),
+    /// Timestamp of the last player update.
+    updated_at: Option<Instant>,
+    /// Look given now lands at the next update (3D gameplay, the player in control).
+    active: bool,
+}
+
 /// One source of modern input (keyboard and mouse, a gamepad), set from any
 /// thread. Yaw grows turning right, pitch looking up.
 #[derive(Debug, Default)]
 pub struct Steering {
-    /// Look not applied yet: (yaw, pitch) in radians.
-    look: AtomicU64,
-    /// (yaw, pitch) in radians per second.
-    turn: AtomicU64,
+    look_state: Mutex<LookState>,
     /// (forward, right), each within -1..=1.
     walk: AtomicU64,
     /// Queued Magic Ring cycle steps (`+1` next, `-1` previous, from mouse wheel).
     ring_cycle: AtomicI32,
+    /// (yaw, pitch) the last update turned the camera by, as the game stores them.
+    applied: AtomicU64,
+    /// `f32` bits: radians per update, decaying.
+    turn_rate: AtomicU32,
 }
 
 impl Steering {
+    fn lock_look(&self) -> MutexGuard<'_, LookState> {
+        self.look_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Turns the view by this much at the next update.
     pub fn look(&self, yaw: f32, pitch: f32) {
-        let _ = self.look.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let (y, p) = unpack(v);
-            Some(pack(y + yaw, p + pitch))
-        });
+        let mut s = self.lock_look();
+        s.look.0 += yaw;
+        s.look.1 += pitch;
     }
 
     /// Keeps turning the view at this rate.
     pub fn set_turn(&self, yaw: f32, pitch: f32) {
-        self.turn.store(pack(yaw, pitch), Ordering::Relaxed);
+        self.lock_look().turn = (yaw, pitch);
     }
 
     pub fn set_walk(&self, forward: f32, right: f32) {
@@ -112,14 +135,79 @@ impl Steering {
     }
 
     pub fn stop(&self) {
-        for v in [&self.look, &self.turn, &self.walk] {
-            v.store(0, Ordering::Relaxed);
+        {
+            let mut s = self.lock_look();
+            s.look = (0.0, 0.0);
+            s.turn = (0.0, 0.0);
         }
+        self.walk.store(0, Ordering::Relaxed);
         self.ring_cycle.store(0, Ordering::Relaxed);
     }
 
-    fn take_look(&self) -> (f32, f32) {
-        unpack(self.look.swap(0, Ordering::Relaxed))
+    /// The turn the next update will apply if it came now, as the game stores
+    /// it (pitch grows looking up): look not consumed yet, look already applied
+    /// by an update whose frame is not shown yet, and the stick's rate since the
+    /// last update. Zero when look would be dropped (menus, events, no gameplay).
+    pub fn peek_look(&self) -> (f32, f32) {
+        self.peek_look_at(Instant::now())
+    }
+
+    fn peek_look_at(&self, now: Instant) -> (f32, f32) {
+        let s = self.lock_look();
+        if !s.active {
+            return (0.0, 0.0);
+        }
+        let Some(since) = s.updated_at.map(|at| now.saturating_duration_since(at)).filter(|&d| d < STALE) else {
+            return (0.0, 0.0);
+        };
+        let dt = since.min(MAX_STEP).as_secs_f32();
+        let (yaw, pitch) = s.look;
+        let (turn_yaw, turn_pitch) = s.turn;
+        let (fly_yaw, fly_pitch) = s.in_flight;
+        (fly_yaw + yaw + turn_yaw * dt, fly_pitch + LOOK_UP * (pitch + turn_pitch * dt))
+    }
+
+    /// (yaw, pitch) the last update turned the camera by; zero if it did not.
+    pub fn last_applied_look(&self) -> (f32, f32) {
+        unpack(self.applied.load(Ordering::Relaxed))
+    }
+
+    /// How fast this source is turning the camera, in radians per update.
+    pub fn turn_rate_rad_per_tick(&self) -> f32 {
+        f32::from_bits(self.turn_rate.load(Ordering::Relaxed))
+    }
+
+    /// When the last update ran, if any has.
+    pub fn last_update(&self) -> Option<Instant> {
+        self.lock_look().updated_at
+    }
+
+    /// Atomically moves pending look into `in_flight` (when `in_control`) and
+    /// records the update timestamp, eliminating any torn `(look=0, in_flight=0)` window.
+    fn consume_and_publish(&self, now: Instant, dt: f32, fresh: bool, in_control: bool) -> (f32, f32) {
+        let (own_yaw, own_pitch) = {
+            let mut s = self.lock_look();
+            let (yaw, pitch) = std::mem::replace(&mut s.look, (0.0, 0.0));
+            let (turn_yaw, turn_pitch) = s.turn;
+            let (mut own_yaw, mut own_pitch) = (turn_yaw * dt, turn_pitch * dt);
+            if fresh {
+                own_yaw += yaw;
+                own_pitch += pitch;
+            }
+            let applied = if in_control { (own_yaw, LOOK_UP * own_pitch) } else { (0.0, 0.0) };
+            s.in_flight.0 += applied.0;
+            s.in_flight.1 += applied.1;
+            s.updated_at = Some(now);
+            s.active = in_control;
+            (own_yaw, own_pitch)
+        };
+        let applied = if in_control { (own_yaw, LOOK_UP * own_pitch) } else { (0.0, 0.0) };
+        self.applied.store(pack(applied.0, applied.1), Ordering::Relaxed);
+        let rate = applied.0.hypot(applied.1);
+        let rate = rate.max(self.turn_rate_rad_per_tick() * TURN_RATE_DECAY);
+        let rate = if rate.is_finite() && rate > 1e-6 { rate } else { 0.0 };
+        self.turn_rate.store(rate.to_bits(), Ordering::Relaxed);
+        (own_yaw, own_pitch)
     }
 
     fn take_ring_cycle(&self) -> i32 {
@@ -161,25 +249,61 @@ impl Player {
         }
         if self.gameplay_ttl == 0 {
             self.in_gameplay.store(false, Ordering::Relaxed);
+            for s in &self.sources {
+                s.lock_look().active = false;
+            }
         }
     }
 
-    /// All sources together, for an update `since` the previous one.
+    /// Whether 3D gameplay is active (the player's update runs, no menu or event).
+    pub fn in_gameplay(&self) -> bool {
+        self.in_gameplay.load(Ordering::Relaxed)
+    }
+
+    /// What all sources turned the camera by at the last update, as the game stores it.
+    pub fn last_applied_look(&self) -> (f32, f32) {
+        self.sources.iter().map(|s| s.last_applied_look()).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
+    /// How fast all sources together are turning the camera, in radians per update.
+    pub fn turn_rate_rad_per_tick(&self) -> f32 {
+        self.sources.iter().map(|s| s.turn_rate_rad_per_tick()).sum()
+    }
+
+    /// The frame holding every update so far has been published to the
+    /// interpolator: [`Steering::peek_look`] stops counting what they applied.
+    pub fn ack_tick(&self) {
+        for s in &self.sources {
+            s.lock_look().in_flight = (0.0, 0.0);
+        }
+    }
+
+    /// Summed [`Steering::peek_look`] across all connected sources.
+    pub fn peek_look(&self) -> (f32, f32) {
+        self.sources.iter().fold((0.0, 0.0), |acc, s| {
+            let (y, p) = s.peek_look();
+            (acc.0 + y, acc.1 + p)
+        })
+    }
+
+    #[cfg(test)]
     fn take(&mut self, since: Option<Duration>) -> Steer {
+        self.take_at(Instant::now(), since, true)
+    }
+
+    /// All sources together, for an update `since` the previous one.
+    fn take_at(&mut self, now: Instant, since: Option<Duration>, in_control: bool) -> Steer {
         let fresh = since.filter(|&d| d < STALE);
         let dt = fresh.unwrap_or(FRAME).min(MAX_STEP).as_secs_f32();
         let mut steer = Steer::default();
         for s in &self.sources {
-            let (yaw, pitch) = s.take_look();
-            let (turn_yaw, turn_pitch) = unpack(s.turn.load(Ordering::Relaxed));
+            let (own_yaw, own_pitch) = s.consume_and_publish(now, dt, fresh.is_some(), in_control);
             let ring_cycle = s.take_ring_cycle();
             if fresh.is_some() {
-                steer.yaw += yaw;
-                steer.pitch += pitch;
                 steer.ring_cycle = steer.ring_cycle.saturating_add(ring_cycle);
             }
-            steer.yaw += turn_yaw * dt;
-            steer.pitch += turn_pitch * dt;
+            steer.yaw += own_yaw;
+            steer.pitch += own_pitch;
             let (forward, right) = unpack(s.walk.load(Ordering::Relaxed));
             steer.forward = furthest(steer.forward, forward);
             steer.right = furthest(steer.right, right);
@@ -196,7 +320,6 @@ fn furthest(a: f32, b: f32) -> f32 {
 pub fn update(_: &mut Ctx, rt: &mut Runtime) {
     let now = Instant::now();
     let since = rt.player.last_update.replace(now).map(|last| now - last);
-    let steer = rt.player.take(since);
     let pc_menu_open = rt.pause_menu.as_ref().is_some_and(|p| p.is_menu_open());
     let active_3d = !pc_menu_open
         && rt.mem.read8(EVENT) == 0
@@ -210,7 +333,9 @@ pub fn update(_: &mut Ctx, rt: &mut Runtime) {
         rt.player.gameplay_ttl = 0;
         rt.player.in_gameplay.store(false, Ordering::Relaxed);
     }
-    if !pc_menu_open {
+    let in_control = active_3d && rt.mem.read32(character::BUSY) <= 1;
+    let steer = rt.player.take_at(now, since, in_control);
+    if in_control {
         steer.apply(&mut rt.mem);
     }
 }
@@ -226,7 +351,8 @@ struct Steer {
 }
 
 impl Steer {
-    fn apply(self, mem: &mut Memory) {
+    /// Returns whether the player is in control, so the update reads the pad.
+    fn apply(self, mem: &mut Memory) -> bool {
         // As the update itself: BUSY reaches 0 before it reads the pad.
         let in_control = mem.read8(EVENT) == 0
             && mem.read8(MENU_OPEN) == 0
@@ -234,7 +360,7 @@ impl Steer {
             && mem.read16(character::SCRIPTED) == 0
             && mem.read32(character::BUSY) <= 1;
         if !in_control {
-            return;
+            return false;
         }
         if self.ring_cycle != 0 {
             apply_ring_cycle(mem, self.ring_cycle.signum());
@@ -247,7 +373,7 @@ impl Steer {
         let keys = std::array::from_fn(|i| mem.read32(character::KEYS + 4 * i as u32) as u16);
         let held = walk_buttons(self.forward, self.right, &keys);
         if held == 0 {
-            return;
+            return true;
         }
         mem.write32(HELD, mem.read32(HELD) | u32::from(held));
         if mem.read32(character::PAD_MODE) == PRESSURE_MODE {
@@ -257,6 +383,7 @@ impl Steer {
                 }
             }
         }
+        true
     }
 }
 
@@ -282,6 +409,11 @@ fn apply_ring_cycle(mem: &mut Memory, dir: i32) {
     }
     mem.write32(HELD, mem.read32(HELD) | u32::from(button::CIRCLE));
     mem.write32(PRESSED, mem.read32(PRESSED) | u32::from(button::CIRCLE));
+}
+
+/// A game menu or subscreen (Magic Lab, Save/Load) is open.
+pub fn menu_open(mem: &Memory) -> bool {
+    mem.read8(MENU_OPEN) != 0 || mem.read8(SUBSCREEN) != 0
 }
 
 /// Into -π..=π, as the update keeps it.
@@ -313,6 +445,7 @@ fn walk_buttons(forward: f32, right: f32, keys: &[u16; 8]) -> u16 {
 mod tests {
     use super::*;
     use crate::sif::pad::button::*;
+    use crate::{Ctx, Runtime};
 
     /// The default key config.
     const KEYS: [u16; 8] = [UP, DOWN, LEFT, RIGHT, L1, L2, R1, R2];
@@ -458,5 +591,86 @@ mod tests {
         // A long stall turns by one step at most.
         mouse.set_turn(1.0, 0.0);
         assert_eq!(player.take(Some(Duration::from_millis(200))).yaw, MAX_STEP.as_secs_f32());
+    }
+
+    fn runtime_with(source: &Arc<Steering>) -> (Ctx, Runtime) {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        rt.player.connect(source.clone());
+        (Ctx::new(), rt)
+    }
+
+    #[test]
+    fn peek_look_is_zero_until_an_update_puts_the_player_in_control() {
+        let mouse = Arc::new(Steering::default());
+        mouse.look(0.2, 0.1);
+        assert_eq!(mouse.peek_look(), (0.0, 0.0));
+        assert_eq!(mouse.last_update(), None);
+
+        let (mut ctx, mut rt) = runtime_with(&mouse);
+        update(&mut ctx, &mut rt);
+        // The first update drops look: there is no previous one to measure from.
+        assert_eq!(mouse.last_applied_look(), (0.0, 0.0));
+        assert!(mouse.last_update().is_some());
+        mouse.look(0.2, 0.1);
+        let (yaw, pitch) = mouse.peek_look();
+        assert!((yaw - 0.2).abs() < 1e-6 && (pitch - 0.1).abs() < 1e-6, "{yaw} {pitch}");
+
+        // A menu: look would be dropped, so none is predicted.
+        rt.mem.write8(MENU_OPEN, 1);
+        update(&mut ctx, &mut rt);
+        assert_eq!(mouse.peek_look(), (0.0, 0.0));
+        assert_eq!(mouse.last_applied_look(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn applied_look_stays_in_flight_until_the_frame_is_published() {
+        let mouse = Arc::new(Steering::default());
+        let (mut ctx, mut rt) = runtime_with(&mouse);
+        update(&mut ctx, &mut rt);
+        mouse.look(0.3, -0.1);
+        update(&mut ctx, &mut rt);
+        let applied = mouse.last_applied_look();
+        assert!((applied.0 - 0.3).abs() < 1e-6 && (applied.1 - -0.1).abs() < 1e-6, "{applied:?}");
+        assert_eq!(rt.player.last_applied_look(), applied);
+        assert!((angles(&rt.mem).0 - 0.3).abs() < 1e-6);
+        // Applied, but the frame showing it is not out yet.
+        assert_eq!(mouse.peek_look(), applied);
+        mouse.look(0.05, 0.0);
+        assert!((mouse.peek_look().0 - 0.35).abs() < 1e-6);
+        rt.player.ack_tick();
+        assert!((mouse.peek_look().0 - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stick_turning_is_extrapolated_since_the_last_update_and_bounded() {
+        let pad = Arc::new(Steering::default());
+        let (mut ctx, mut rt) = runtime_with(&pad);
+        update(&mut ctx, &mut rt);
+        rt.player.ack_tick();
+        pad.set_turn(2.0, 0.0);
+        let at = pad.last_update().unwrap();
+        let (yaw, _) = pad.peek_look_at(at + Duration::from_millis(10));
+        assert!((yaw - 0.02).abs() < 1e-5, "{yaw}");
+        let (yaw, _) = pad.peek_look_at(at + Duration::from_millis(200));
+        assert!((yaw - 2.0 * MAX_STEP.as_secs_f32()).abs() < 1e-5, "{yaw}");
+        // Long enough and the next update drops it all.
+        assert_eq!(pad.peek_look_at(at + STALE), (0.0, 0.0));
+    }
+
+    #[test]
+    fn turn_rate_follows_applied_look_and_decays() {
+        let mouse = Arc::new(Steering::default());
+        let (mut ctx, mut rt) = runtime_with(&mouse);
+        update(&mut ctx, &mut rt);
+        assert_eq!(rt.player.turn_rate_rad_per_tick(), 0.0);
+        mouse.look(0.3, 0.4);
+        update(&mut ctx, &mut rt);
+        assert!((mouse.turn_rate_rad_per_tick() - 0.5).abs() < 1e-6);
+        update(&mut ctx, &mut rt);
+        assert!((rt.player.turn_rate_rad_per_tick() - 0.25).abs() < 1e-6);
+        for _ in 0..40 {
+            update(&mut ctx, &mut rt);
+        }
+        assert_eq!(rt.player.turn_rate_rad_per_tick(), 0.0);
     }
 }

@@ -59,7 +59,29 @@ impl Runtime {
                 }
             }
             a if Vif::owns(a) => self.vif.write_register(a, value as u32),
-            a => return self.gif.write_register(a, value as u32) || self.gs.write_privileged(a, value),
+            a => {
+                if self.gif.write_register(a, value as u32) {
+                    return true;
+                }
+                if !self.gs.write_privileged(a, value) {
+                    return false;
+                }
+                match a {
+                    0x1200_0070 | 0x1200_0090 => {
+                        let fbp = (value & 0x1FF) as u32;
+                        let first = self.vblanks_since_flip > 0;
+                        self.flip_diag.note_dispfb(first, fbp);
+                        if first {
+                            self.disp_flip_armed = true;
+                        }
+                    }
+                    0x1200_0080 | 0x1200_00A0 if self.disp_flip_armed => {
+                        self.disp_flip_armed = false;
+                        self.on_frame_flip();
+                    }
+                    _ => {}
+                }
+            }
         }
         true
     }
@@ -175,5 +197,37 @@ mod tests {
         let mut rt = Runtime::new(&[], &[], "").unwrap();
         assert_eq!(rt.read_register(0x1000_0000), None);
         assert!(!rt.write_register(0x1000_0000, 1));
+    }
+
+    #[test]
+    fn back_to_back_dbuff_swaps_flip_once_per_vblank() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        let flips = Arc::new(AtomicUsize::new(0));
+        let flips_cb = flips.clone();
+        rt.on_vblank(move |_gs, _mem| {
+            flips_cb.fetch_add(1, Ordering::Relaxed);
+        });
+
+        // One vblank allows the primary `sceGsSwapDBuff(db1)` to flip, even if
+        // the immediately following `sceGsSwapDBuff(db2)` writes a different FBP.
+        rt.vblanks_since_flip = 1;
+        assert!(rt.write_register(0x1200_0090, 0)); // DISPFB2 = FBP 0
+        assert!(rt.write_register(0x1200_00A0, 0)); // DISPLAY2
+        assert_eq!(flips.load(Ordering::Relaxed), 1);
+        assert_eq!(rt.vblanks_since_flip, 0);
+
+        // Second back-to-back swap (`db2`, out-of-phase FBP 70) in the same vblank must be ignored.
+        assert!(rt.write_register(0x1200_0090, 70)); // DISPFB2 = FBP 70
+        assert!(rt.write_register(0x1200_00A0, 0)); // DISPLAY2
+        assert_eq!(flips.load(Ordering::Relaxed), 1);
+
+        // Next vblank re-enables flipping.
+        rt.vblanks_since_flip = 1;
+        assert!(rt.write_register(0x1200_0090, 70));
+        assert!(rt.write_register(0x1200_00A0, 0));
+        assert_eq!(flips.load(Ordering::Relaxed), 2);
     }
 }

@@ -13,6 +13,7 @@ use runtime::prompts::ActiveInput;
 use runtime::sif::pad::{Input, State, button};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use winit::dpi::PhysicalPosition;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 use winit::window::{CursorGrabMode, Window};
@@ -173,6 +174,10 @@ pub struct Keyboard {
     menu_walk: u16,
     walking: Vec<Walk>,
     captured: bool,
+    /// True when the platform fell back to `CursorGrabMode::Confined` (Windows)
+    /// rather than `Locked`, so we recenter the pointer and re-confine after
+    /// resize/focus/fullscreen transitions.
+    confined: bool,
 }
 
 impl Keyboard {
@@ -198,6 +203,7 @@ impl Keyboard {
             menu_walk: 0,
             walking: Vec::new(),
             captured: false,
+            confined: false,
         }
     }
 
@@ -344,14 +350,74 @@ impl Keyboard {
         self.pad.set(State { buttons: self.keys | self.mouse | menu_dpad, ..State::default() });
     }
 
+    fn apply_grab(&mut self, window: &Window) -> Result<(), winit::error::ExternalError> {
+        // Windows only supports `Confined`; look reads raw motion either way.
+        match window.set_cursor_grab(CursorGrabMode::Locked) {
+            Ok(()) => {
+                self.confined = false;
+                Ok(())
+            }
+            Err(_) => {
+                self.confined = true;
+                let res = window.set_cursor_grab(CursorGrabMode::Confined);
+                self.center_cursor_now(window);
+                res
+            }
+        }
+    }
+
+    fn center_cursor_now(&self, window: &Window) {
+        let size = window.inner_size();
+        if size.width >= 8 && size.height >= 8 {
+            let cx = f64::from(size.width) * 0.5;
+            let cy = f64::from(size.height) * 0.5;
+            let _ = window.set_cursor_position(PhysicalPosition::new(cx, cy));
+        }
+    }
+
+    /// Re-applies cursor confinement after OS events that silently drop `ClipCursor`
+    /// on Windows (fullscreen toggle, resize, window move, focus regain, cursor escape).
+    pub fn reassert_capture(&mut self, window: &Window) {
+        if self.captured && window.has_focus() {
+            let _ = self.apply_grab(window);
+            window.set_cursor_visible(false);
+        }
+    }
+
+    /// Keeps a confined cursor near the window center so fast flicks cannot reach
+    /// the window border or escape if the OS dropped `ClipCursor`.
+    pub fn center_cursor_if_needed(&self, window: &Window, x: f32, y: f32) {
+        if !self.captured || !self.confined || !window.has_focus() {
+            return;
+        }
+        let size = window.inner_size();
+        if size.width < 8 || size.height < 8 {
+            return;
+        }
+        let w = size.width as f32;
+        let h = size.height as f32;
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let near_edge = x <= 16.0 || y <= 16.0 || x >= w - 16.0 || y >= h - 16.0;
+        if near_edge {
+            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+        }
+        if near_edge || (x - cx).abs() > w * 0.25 || (y - cy).abs() > h * 0.25 {
+            let _ = window.set_cursor_position(PhysicalPosition::new(f64::from(cx), f64::from(cy)));
+        }
+    }
+
     pub fn set_captured(&mut self, window: &Window, captured: bool) {
         if captured == self.captured {
+            if captured {
+                self.reassert_capture(window);
+            }
             return;
         }
         let grabbed = if captured {
-            // Windows can only confine the cursor; the look reads raw motion either way.
-            window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            self.apply_grab(window)
         } else {
+            self.confined = false;
             window.set_cursor_grab(CursorGrabMode::None)
         };
         if let Err(e) = grabbed {

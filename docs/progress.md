@@ -408,3 +408,29 @@
   thin LTO, high-resolution Windows waitable-timer vsync sleeping (including
   `sceGsSyncV`'s direct `INTC_STAT` poll loop), and `ER_GS_STATS=1` frame
   profiling telemetry
+- [x] High-FPS interpolated rendering (`60` / `120` / `144` / `165` / `240` /
+  `Uncapped` Hz at 60 Hz simulation speed, `ER_FPS_LIMIT`, PC Options Display →
+  Frame Rate): decouples GPU presentation from the 60 Hz EE simulation via
+  `RecordedFrame` and `SceneReplayer` (`crates/runtime/src/gs/gpu.rs`),
+  reprojecting 3D draws in homogeneous clip space with per-camera (`PROV_CAMERA`)
+  and per-object/part (`PROV_OBJECT_BASE + i`) correction matrices while keeping
+  2D HUD/menus (`PROV_2D`) and camera-locked first-person viewmodels (`PROV_VIEW`,
+  via `vu1_kick_view` at `0x00107BF8`) fixed (`crates/runtime/src/interp.rs`,
+  `dmac.rs`, `vif.rs`, `hooks.rs`, `config/slus_200.15.toml`); adds zero-latency mouse-look
+  lead (`Steering::peek_look()` / atomic `LookState` in `player.rs`) with
+  auto-calibrated yaw/pitch sign, turn-rate angular culling guard in
+  `frustum.rs`, single-flip-per-vblank `DISPFB`/`DISPLAY` gating in
+  `registers.rs` (ignoring Eternal Ring's secondary `db2` swap), stale-frame
+  rejection, `ER_INTERP_DEBUG=1` diagnostics, and resilient Windows cursor
+  confinement across resize/move/fullscreen/focus transitions (`controls.rs`,
+  `window.rs`)
+- [x] Native GPU VU1 vertex shader (`vs_vu1` in `crates/runtime/src/gs/gpu.rs`):
+  `CODE_000` (unlit), `CODE_200` (3 directional lights + ambient) and `CODE_400`
+  (+ point light) batches skip CPU VU1 and GIF Path 1 entirely. The MSCAL set-up
+  block still runs on the CPU, the validated A+D preamble is kicked through Path 1,
+  and the raw input quadwords go straight to the GPU, which does projection,
+  lighting, fog, `ADC` strip/list/fan rejection and triangle expansion
+  (`crates/runtime/src/vu/mod.rs`). High-FPS replay reprojects these draws from
+  raw clip space. `CODE_600`, unvalidated packets, `ER_SW_GS=1`,
+  `ER_VU1_INTERPRET=1` and `ER_GPU_VU1=0` fall back to the CPU path; offloaded
+  batches show as `g` in `ER_GS_STATS=1`

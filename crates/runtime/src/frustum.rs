@@ -22,12 +22,19 @@
 //! These hooks preserve exact original behavior at 4:3 (`fov_scale == 1.0`)
 //! and scale the frustum margins, near-camera bypass radii, and behind-camera
 //! tolerances cleanly when widened.
+//!
+//! Presented faster than 60 Hz, the view turns ahead of the game by the look
+//! not applied yet (see [`crate::interp`]), so while the camera turns the
+//! screen-space boxes and behind-camera bounds also widen by the angle it may
+//! turn in a tick ([`Guard`]). Standing still, culling is unchanged.
 
 use crate::ctx::reg;
 use crate::gs::aspect_x_scale;
 use crate::mem::Memory;
 use crate::{Ctx, Runtime};
 
+/// `ViewScreen` matrix (`0x00200000 - 3840`): `m00`, `m11` are the focal lengths.
+const VIEW_SCREEN: u32 = 0x001F_F100;
 /// Camera world position `[x, y, z]` (`0x00200000 - 3264`).
 const CAMERA_POS: u32 = 0x001F_F340;
 /// Primary `ViewScreen * WorldView` matrix (`0x00200000 - 3584`).
@@ -64,6 +71,14 @@ const FAR_LOD_SQ: f32 = 12_960_000.0; // 3600^2
 const OBJ_NO_CULL_RADIUS: f32 = 200.0;
 const OBJ_MAX_SCREEN_Z: f32 = 18_000_000.0;
 
+/// Ticks of turning the view may lead the game by, with some slack.
+const GUARD_LEAD_TICKS: f32 = 1.5;
+/// Largest angular guard, radians (~35°).
+const GUARD_MAX: f32 = 0.61;
+/// A box edge this close to 90° off-axis keeps everything on that side.
+const GUARD_EDGE_MAX: f64 = 1.55;
+const GUARD_UNBOUNDED: i32 = 1 << 24;
+
 /// Horizontal and vertical FOV widening factors relative to 4:3 at `1.0x` FOV.
 /// Never shrinks below `1.0`, so narrower FOVs never cull more aggressively
 /// than the original game.
@@ -82,6 +97,58 @@ impl Widen {
 
     fn is_widened(self) -> bool {
         self.h > 1.0001 || self.v > 1.0001
+    }
+}
+
+/// How far the view may turn before the game's next tick, from the player's
+/// turn rate. Zero (no change to culling) when not turning.
+#[derive(Debug, Clone, Copy)]
+struct Guard {
+    /// Radians.
+    angle: f32,
+    /// Focal lengths in pixels: `sx - 2048 = fx * x / z`.
+    fx: f32,
+    fy: f32,
+}
+
+impl Guard {
+    fn from_runtime(rt: &Runtime) -> Self {
+        let angle = (rt.player.turn_rate_rad_per_tick() * GUARD_LEAD_TICKS).clamp(0.0, GUARD_MAX);
+        let focal = |addr: u32, fallback: f32| {
+            let f = read_f32(&rt.mem, addr).abs();
+            if f.is_finite() && f > 1.0 { f } else { fallback }
+        };
+        Self {
+            angle: if angle.is_finite() { angle } else { 0.0 },
+            fx: focal(VIEW_SCREEN, 512.0),
+            fy: focal(VIEW_SCREEN + 20, 256.0),
+        }
+    }
+
+    fn x(self, margin: i32) -> i32 {
+        self.screen(margin, self.fx)
+    }
+
+    fn y(self, margin: i32) -> i32 {
+        self.screen(margin, self.fy)
+    }
+
+    /// A 12.4 half-width `margin` around the screen center, widened by the
+    /// guard angle at the box edge.
+    fn screen(self, margin: i32, focal: f32) -> i32 {
+        if self.angle <= 0.0 {
+            return margin;
+        }
+        let edge = (f64::from(margin) / 16.0 / f64::from(focal)).atan() + f64::from(self.angle);
+        if edge >= GUARD_EDGE_MAX {
+            return GUARD_UNBOUNDED;
+        }
+        ((16.0 * f64::from(focal) * edge.tan()).round() as i32).max(margin)
+    }
+
+    /// Multiplier for the behind-camera bounds.
+    fn behind(self) -> f32 {
+        if self.angle <= 0.0 { 1.0 } else { 1.0 + 2.0 * self.angle.sin() }
     }
 }
 
@@ -145,6 +212,7 @@ pub fn cull_object(ctx: &mut Ctx, rt: &mut Runtime) {
     rt.mem.write16(flags_addr, flags);
 
     let widen = Widen::from_runtime(rt);
+    let guard = Guard::from_runtime(rt);
     let h_sq = widen.h * widen.h;
     if dist_xz_sq <= NEAR_SKIP_SQ * h_sq {
         ctx.set_return(0);
@@ -164,8 +232,8 @@ pub fn cull_object(ctx: &mut Ctx, rt: &mut Runtime) {
     }
 
     if dist_xz_sq > FAR_TIER_MAP_SQ * h_sq {
-        let x_half = scaled_margin(16_384, widen.h);
-        let y_half = scaled_margin(16_384, widen.v);
+        let x_half = guard.x(scaled_margin(16_384, widen.h));
+        let y_half = guard.y(scaled_margin(16_384, widen.v));
         if !in_box(sx, sy, GS_CENTER - x_half, GS_CENTER + x_half, GS_CENTER - y_half, GS_CENTER + y_half) {
             ctx.set_return(1);
             return;
@@ -177,8 +245,8 @@ pub fn cull_object(ctx: &mut Ctx, rt: &mut Runtime) {
         return;
     }
 
-    let x_half = scaled_margin(32_768, widen.h);
-    let y_half = scaled_margin(32_768, widen.v);
+    let x_half = guard.x(scaled_margin(32_768, widen.h));
+    let y_half = guard.y(scaled_margin(32_768, widen.v));
     let culled = !in_box(sx, sy, GS_CENTER - x_half, GS_CENTER + x_half, GS_CENTER - y_half, GS_CENTER + y_half);
     ctx.set_return(i32::from(culled));
 }
@@ -207,19 +275,24 @@ fn cull_scene_entry(ctx: &Ctx, rt: &mut Runtime, profile: SceneCullProfile) -> b
     rt.mem.write16(flags_addr, flags & !FLAG_DIST_CULLED);
 
     let widen = Widen::from_runtime(rt);
+    let guard = Guard::from_runtime(rt);
+    let behind = guard.behind();
     let col3 = mul_mat4_vec4(&rt.mem, WORLD_SCREEN_2, read_vec4(&rt.mem, obj.wrapping_add(OBJ_MAT_COL3)));
     let (clip_x, clip_z, clip_w) = (col3[0], col3[2], col3[3]);
 
     let mut behind_near_plane = false;
+    let x_limit = CLIP_X_LIMIT * behind;
     if !widen.is_widened() {
-        if clip_z > CLIP_Z_BEHIND_MAX {
+        let max_clip_z =
+            if behind == 1.0 { CLIP_Z_BEHIND_MAX } else { PROJ_AZ + (CLIP_Z_BEHIND_MAX - PROJ_AZ) * behind };
+        if clip_z > max_clip_z {
             return true;
         }
-        if clip_z > CLIP_Z_NEAR_PLANE && (clip_x < -CLIP_X_LIMIT || clip_x > CLIP_X_LIMIT) {
+        if clip_z > CLIP_Z_NEAR_PLANE && (clip_x < -x_limit || clip_x > x_limit) {
             return true;
         }
     } else {
-        let max_clip_z = PROJ_AZ + (CLIP_Z_BEHIND_MAX - PROJ_AZ) * widen.h;
+        let max_clip_z = PROJ_AZ + (CLIP_Z_BEHIND_MAX - PROJ_AZ) * widen.h * behind;
         if clip_z > max_clip_z {
             return true;
         }
@@ -228,7 +301,7 @@ fn cull_scene_entry(ctx: &Ctx, rt: &mut Runtime, profile: SceneCullProfile) -> b
             // screen-center term so left and right bounds stay symmetric and
             // widen automatically with `1 / m00`.
             let centered_x = clip_x - 2048.0 * clip_w;
-            if centered_x < -CLIP_X_LIMIT || centered_x > CLIP_X_LIMIT {
+            if centered_x < -x_limit || centered_x > x_limit {
                 return true;
             }
             behind_near_plane = true;
@@ -244,7 +317,7 @@ fn cull_scene_entry(ctx: &Ctx, rt: &mut Runtime, profile: SceneCullProfile) -> b
             // Origin sits behind/on the camera plane in `WORLD_SCREEN`; avoid
             // dividing by `<= 0` (which flips signs) and test unshifted X instead.
             let centered_x = p[0] - 2048.0 * p[3];
-            if centered_x < -CLIP_X_LIMIT || centered_x > CLIP_X_LIMIT {
+            if centered_x < -x_limit || centered_x > x_limit {
                 return true;
             }
         } else {
@@ -253,13 +326,13 @@ fn cull_scene_entry(ctx: &Ctx, rt: &mut Runtime, profile: SceneCullProfile) -> b
             let sy = (p[1] * q * 16.0) as i32;
 
             let visible = if dist_xz_sq > profile.far_tier_sq * h_sq {
-                let x_half = scaled_margin(profile.far_x_margin, widen.h);
-                let y_neg = scaled_margin(profile.far_y_neg_margin, widen.v);
-                let y_pos = scaled_margin(profile.far_y_pos_margin, widen.v);
+                let x_half = guard.x(scaled_margin(profile.far_x_margin, widen.h));
+                let y_neg = guard.y(scaled_margin(profile.far_y_neg_margin, widen.v));
+                let y_pos = guard.y(scaled_margin(profile.far_y_pos_margin, widen.v));
                 in_box(sx, sy, GS_CENTER - x_half, GS_CENTER + x_half, GS_CENTER - y_neg, GS_CENTER + y_pos)
             } else {
-                let x_half = scaled_margin(profile.mid_margin, widen.h);
-                let y_half = scaled_margin(profile.mid_margin, widen.v);
+                let x_half = guard.x(scaled_margin(profile.mid_margin, widen.h));
+                let y_half = guard.y(scaled_margin(profile.mid_margin, widen.v));
                 in_box(sx, sy, GS_CENTER - x_half, GS_CENTER + x_half, GS_CENTER - y_half, GS_CENTER + y_half)
             };
             if !visible {
@@ -451,5 +524,67 @@ mod tests {
         cull_object(&mut ctx, &mut rt);
         assert_eq!(ctx.gpr[reg::V0].lo, 0);
         assert_eq!(rt.mem.read16(TEST_OBJ + OBJ_FLAGS) & FLAG_FAR_LOD, 0);
+    }
+
+    /// Turns the view by `yaw` radians through the player's update, as mouse look would.
+    fn turn(rt: &mut Runtime, yaw: f32) -> std::sync::Arc<crate::player::Steering> {
+        let mouse = std::sync::Arc::new(crate::player::Steering::default());
+        rt.player.connect(mouse.clone());
+        let mut ctx = Ctx::new();
+        crate::player::update(&mut ctx, rt);
+        mouse.look(yaw, 0.0);
+        crate::player::update(&mut ctx, rt);
+        assert!((rt.player.turn_rate_rad_per_tick() - yaw).abs() < 1e-6);
+        mouse
+    }
+
+    #[test]
+    fn turning_widens_the_boxes_while_standing_still_does_not() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        let mut ctx = setup_scene(&mut rt, 4.0 / 3.0, 1.0, 6000.0);
+        // Culled at 4:3 standing still (see prop_cull_widens_for_widescreen_and_fov).
+        set_obj(&mut rt, [2200.0, 0.0, 1000.0], 0, 50.0);
+        let mouse = turn(&mut rt, 0.0);
+        cull_prop(&mut ctx, &mut rt);
+        assert_eq!(ctx.gpr[reg::V0].lo, 1, "no turn, no guard");
+
+        mouse.look(0.2, 0.0);
+        crate::player::update(&mut Ctx::new(), &mut rt);
+        set_obj(&mut rt, [2200.0, 0.0, 1000.0], 0, 50.0);
+        cull_prop(&mut ctx, &mut rt);
+        assert_eq!(ctx.gpr[reg::V0].lo, 0, "turning keeps the edge prop that is about to come into view");
+
+        // Far off to the side even a fast turn does not reach it in a tick.
+        set_obj(&mut rt, [0.0, 0.0, -2500.0], 0, 50.0);
+        cull_map(&mut ctx, &mut rt);
+        assert_eq!(ctx.gpr[reg::V0].lo, 1, "far behind stays culled");
+    }
+
+    #[test]
+    fn guard_is_bounded_and_identity_at_rest() {
+        let still = Guard { angle: 0.0, fx: 384.0, fy: 256.0 };
+        for m in [16_384, 32_768, 49_152] {
+            assert_eq!(still.x(m), m);
+            assert_eq!(still.y(m), m);
+        }
+        assert_eq!(still.behind(), 1.0);
+
+        let turning = Guard { angle: 0.1, fx: 384.0, fy: 256.0 };
+        // 16384 / 16 = 1024 px at 384 px focal: atan(2.667) = 69.4°, +5.7° = 75.2°.
+        let x = turning.x(16_384);
+        assert!(x > 16_384 && (x - (16.0 * 384.0 * (2.667f64.atan() + 0.1).tan()) as i32).abs() < 40, "{x}");
+        assert!(turning.behind() > 1.0 && turning.behind() < 1.25);
+        let fast = Guard { angle: GUARD_MAX, fx: 384.0, fy: 256.0 };
+        assert_eq!(fast.x(32_768), GUARD_UNBOUNDED);
+        assert!(fast.behind() < 2.2);
+    }
+
+    #[test]
+    fn turn_rate_guard_is_capped() {
+        let mut rt = Runtime::new(&[], &[], "").unwrap();
+        turn(&mut rt, 3.0);
+        assert_eq!(Guard::from_runtime(&rt).angle, GUARD_MAX);
+        let rt = Runtime::new(&[], &[], "").unwrap();
+        assert_eq!(Guard::from_runtime(&rt).angle, 0.0);
     }
 }

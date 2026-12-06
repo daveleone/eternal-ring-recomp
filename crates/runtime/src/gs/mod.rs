@@ -12,8 +12,9 @@ pub use display::{
     FOV_SCALE_MAX, FOV_SCALE_MIN, Frame, apply_live_aspect, apply_live_projection, aspect_x_scale, set_fov,
     set_half_offset, view_screen_matrix,
 };
-pub use gpu::DisplayTexture;
 pub(crate) use gpu::gs_stats_enabled as stats_enabled;
+pub use gpu::{DisplayTexture, RecordedFrame, SceneReplayer};
+pub(crate) use gpu::{Vu1BatchDesc, Vu1Variant};
 
 use draw::{Draw, Rows, Target, Vertex};
 use memory::{LocalMemory, psm};
@@ -199,6 +200,61 @@ impl Gs {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_anisotropy(level);
         }
+    }
+
+    /// Enables or disables recording each 60 Hz frame as a [`RecordedFrame`]
+    /// for high-refresh interpolated replay via [`SceneReplayer`].
+    pub fn set_gpu_record_replay(&mut self, enabled: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_record_replay(enabled);
+        }
+    }
+
+    pub fn is_gpu_recording(&self) -> bool {
+        self.gpu.as_ref().is_some_and(gpu::GpuGs::is_recording)
+    }
+
+    /// Sets the current provenance tag written to `GpuVertex.pos.w` (`0` = 2D,
+    /// `1` = camera-only 3D, `2` = viewmodel, `3+` = per-object/part provenance).
+    pub fn set_gpu_provenance(&mut self, provenance: u32) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_provenance(provenance);
+        }
+    }
+
+    pub fn last_recorded_frame(&self) -> Option<Arc<RecordedFrame>> {
+        self.gpu.as_ref()?.last_recorded_frame()
+    }
+
+    /// Submits a raw VU1 geometry batch (`CODE_000`/`CODE_200`/`CODE_400`) directly
+    /// to the GPU `vs_vu1` vertex shader, bypassing CPU VU1 projection/lighting and
+    /// GIF Path 1 unpacking. Returns `false` if CPU fallback is needed.
+    pub fn draw_vu1_batch(
+        &mut self,
+        prim: u64,
+        desc: gpu::Vu1BatchDesc<'_>,
+        last_stq: (f32, f32, f32),
+        last_rgba: u32,
+    ) -> bool {
+        if self.gpu.is_none() {
+            return false;
+        }
+        self.flush_gpu_upload();
+        let effective_prim =
+            if self.reg(reg::PRMODECONT) & 1 != 0 { prim } else { (prim & 7) | (self.reg(reg::PRMODE) & !7) };
+        let ok = self
+            .gpu
+            .as_mut()
+            .is_some_and(|gpu| gpu.draw_vu1_batch(&self.mem, &self.clut, &self.regs, effective_prim, desc));
+        if ok {
+            self.regs[usize::from(reg::PRIM)] = prim;
+            self.regs[usize::from(reg::ST)] = u64::from(last_stq.0.to_bits()) | (u64::from(last_stq.1.to_bits()) << 32);
+            self.regs[usize::from(reg::RGBAQ)] = u64::from(last_rgba) | (u64::from(last_stq.2.to_bits()) << 32);
+            self.queued = 0;
+            self.draw_cache = None;
+            self.log_primitive(prim & 7, effective_prim & !7);
+        }
+        ok
     }
 
     fn flush_gpu_upload(&mut self) {

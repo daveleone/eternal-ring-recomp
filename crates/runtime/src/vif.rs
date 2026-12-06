@@ -32,7 +32,7 @@ impl Default for Vif {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Stream {
     next: Next,
     cycle: u32,
@@ -49,9 +49,36 @@ struct Stream {
     dbf: bool,
     mark: u32,
     code: u32,
+    /// Provenance tag attached to GS vertices produced by VU1 `XGKICK` draws.
+    vu1_provenance: u32,
     logged: BTreeSet<u32>,
     /// MPG loads and program starts, already logged.
     programs: BTreeSet<(u32, u32)>,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Stream {
+            next: Next::default(),
+            cycle: 0,
+            mode: 0,
+            mask: 0,
+            row: [0; 4],
+            col: [0; 4],
+            base: 0,
+            ofst: 0,
+            tops: 0,
+            top: 0,
+            itops: 0,
+            itop: 0,
+            dbf: false,
+            mark: 0,
+            code: 0,
+            vu1_provenance: crate::interp::PROV_CAMERA,
+            logged: BTreeSet::new(),
+            programs: BTreeSet::new(),
+        }
+    }
 }
 
 /// What the stream's next word is.
@@ -141,6 +168,10 @@ impl Vif {
             _ => {}
         }
         self.regs[((addr - REGISTERS) / 16) as usize] = value;
+    }
+
+    pub fn set_vu1_provenance(&mut self, provenance: u32) {
+        self.vif1.vu1_provenance = provenance;
     }
 
     pub fn vif1(&mut self, gif: &mut Gif, gs: &mut Gs, vu1: &mut Vu1, mut words: &[u32]) {
@@ -382,7 +413,9 @@ impl Stream {
             eprintln!("[vif] VU1 runs the program at 0x{:04X}", addr * 8);
         }
         let t0 = crate::gs::stats_enabled().then(std::time::Instant::now);
+        gs.set_gpu_provenance(self.vu1_provenance);
         vu1.run(start, self.top, self.itop, gif, gs);
+        gs.set_gpu_provenance(crate::interp::PROV_2D);
         if let Some(t0) = t0 {
             crate::fibers::add_vu1_ns(t0.elapsed().as_nanos() as u64);
         }
