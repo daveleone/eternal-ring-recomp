@@ -25,6 +25,11 @@ const BAR_TRACK: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
 const OK: Color32 = Color32::from_rgb(0x74, 0xC9, 0x8A);
 const ERR: Color32 = Color32::from_rgb(0xE8, 0x62, 0x5C);
 const WARN: Color32 = Color32::from_rgb(0xEB, 0xB8, 0x4E);
+const GEM: Color32 = Color32::from_rgb(0x9C, 0x88, 0xFF);
+const CTRL_HOVER: Color32 = Color32::from_rgb(0x22, 0x22, 0x28);
+const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+
+const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
 
 enum IsoState {
     Empty,
@@ -242,13 +247,19 @@ impl eframe::App for SetupApp {
         self.poll_background(ctx);
         self.handle_file_drops(ctx);
 
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !is_maximized {
+            handle_frameless_resize(ctx);
+        }
+        ui_title_bar(ctx, is_maximized);
+
         let footer_frame = egui::Frame::NONE
             .fill(BG)
             .inner_margin(egui::Margin { left: 32, right: 32, top: 0, bottom: 28 });
 
         let center_frame = egui::Frame::NONE
             .fill(BG)
-            .inner_margin(egui::Margin { left: 32, right: 32, top: 28, bottom: 18 });
+            .inner_margin(egui::Margin { left: 32, right: 32, top: 14, bottom: 18 });
 
         match &self.run {
             RunState::Idle => {
@@ -629,6 +640,163 @@ impl eframe::App for SetupApp {
                 }
             }
         }
+
+        // Crisp 1px outer frame around the borderless window when not maximized.
+        if !is_maximized {
+            let screen = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win_border")))
+                .rect_stroke(screen, CornerRadius::ZERO, Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
+        }
+    }
+}
+
+fn ui_title_bar(ctx: &egui::Context, is_maximized: bool) {
+    let title_frame = egui::Frame::NONE
+        .fill(BG)
+        .inner_margin(egui::Margin::ZERO);
+
+    egui::TopBottomPanel::top("custom_title_bar")
+        .exact_height(36.0)
+        .frame(title_frame)
+        .show_separator_line(false)
+        .show(ctx, |ui| {
+            let bar_rect = ui.max_rect();
+            let ctrl_w = 44.0_f32;
+            let controls_total_w = ctrl_w * 3.0;
+
+            // Draggable region covering everything to the left of the window controls.
+            let drag_rect = Rect::from_min_max(
+                bar_rect.min,
+                Pos2::new((bar_rect.max.x - controls_total_w).max(bar_rect.min.x), bar_rect.max.y),
+            );
+            let drag_resp = ui.interact(drag_rect, ui.id().with("title_drag"), Sense::click_and_drag());
+            if drag_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            // Left: mini vector ring icon + "Setup"
+            let icon_center = Pos2::new(bar_rect.min.x + 22.0, bar_rect.center().y + 1.0);
+            paint_mini_ring_icon(ui.painter(), icon_center);
+            ui.painter().text(
+                Pos2::new(bar_rect.min.x + 36.0, bar_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Setup",
+                FontId::proportional(12.5),
+                MUTED,
+            );
+
+            // Right: Minimize, Maximize/Restore, Close
+            let min_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.max.x - ctrl_w * 3.0, bar_rect.min.y),
+                Vec2::new(ctrl_w, bar_rect.height()),
+            );
+            let max_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.max.x - ctrl_w * 2.0, bar_rect.min.y),
+                Vec2::new(ctrl_w, bar_rect.height()),
+            );
+            let close_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.max.x - ctrl_w, bar_rect.min.y),
+                Vec2::new(ctrl_w, bar_rect.height()),
+            );
+
+            // Minimize button
+            let min_resp = ui.interact(min_rect, ui.id().with("btn_min"), Sense::click());
+            if min_resp.hovered() {
+                ui.painter().rect_filled(min_rect, CornerRadius::ZERO, CTRL_HOVER);
+            }
+            let min_col = if min_resp.hovered() { TXT } else { MUTED };
+            let mc = min_rect.center();
+            ui.painter().line_segment(
+                [Pos2::new(mc.x - 5.0, mc.y), Pos2::new(mc.x + 5.0, mc.y)],
+                Stroke::new(1.2_f32, min_col),
+            );
+            if min_resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+
+            // Maximize / Restore button
+            let max_resp = ui.interact(max_rect, ui.id().with("btn_max"), Sense::click());
+            if max_resp.hovered() {
+                ui.painter().rect_filled(max_rect, CornerRadius::ZERO, CTRL_HOVER);
+            }
+            let max_col = if max_resp.hovered() { TXT } else { MUTED };
+            let xc = max_rect.center();
+            if is_maximized {
+                let front = Rect::from_center_size(Pos2::new(xc.x - 1.0, xc.y + 1.0), Vec2::splat(8.0));
+                ui.painter().rect_stroke(front, CornerRadius::ZERO, Stroke::new(1.2_f32, max_col), egui::StrokeKind::Middle);
+                let back_top = Pos2::new(xc.x - 3.0, xc.y - 5.0);
+                let back_tr = Pos2::new(xc.x + 5.0, xc.y - 5.0);
+                let back_br = Pos2::new(xc.x + 5.0, xc.y + 3.0);
+                ui.painter().line_segment([back_top, back_tr], Stroke::new(1.2_f32, max_col));
+                ui.painter().line_segment([back_tr, back_br], Stroke::new(1.2_f32, max_col));
+            } else {
+                let sq = Rect::from_center_size(xc, Vec2::splat(9.0));
+                ui.painter().rect_stroke(sq, CornerRadius::ZERO, Stroke::new(1.2_f32, max_col), egui::StrokeKind::Middle);
+            }
+            if max_resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+
+            // Close button
+            let close_resp = ui.interact(close_rect, ui.id().with("btn_close"), Sense::click());
+            if close_resp.hovered() {
+                ui.painter().rect_filled(close_rect, CornerRadius::ZERO, CLOSE_HOVER);
+            }
+            let close_col = if close_resp.hovered() { Color32::WHITE } else { MUTED };
+            let cc = close_rect.center();
+            let d = 4.5_f32;
+            ui.painter().line_segment(
+                [Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)],
+                Stroke::new(1.25_f32, close_col),
+            );
+            ui.painter().line_segment(
+                [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
+                Stroke::new(1.25_f32, close_col),
+            );
+            if close_resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+}
+
+fn paint_mini_ring_icon(painter: &egui::Painter, center: Pos2) {
+    painter.circle_stroke(Pos2::new(center.x, center.y + 1.0), 5.2, Stroke::new(1.7_f32, GOLD));
+    let top = Pos2::new(center.x, center.y - 6.8);
+    let right = Pos2::new(center.x + 2.4, center.y - 4.0);
+    let bottom = Pos2::new(center.x, center.y - 1.2);
+    let left = Pos2::new(center.x - 2.4, center.y - 4.0);
+    painter.add(egui::Shape::convex_polygon(vec![top, right, bottom, left], GEM, Stroke::NONE));
+}
+
+fn handle_frameless_resize(ctx: &egui::Context) {
+    let rect = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let edge = 5.0_f32;
+    let in_title_controls = pos.y <= rect.top() + 36.0 && pos.x >= rect.right() - 132.0;
+    let left = pos.x <= rect.left() + edge;
+    let right = !in_title_controls && pos.x >= rect.right() - edge;
+    let top = !in_title_controls && pos.y <= rect.top() + edge;
+    let bottom = pos.y >= rect.bottom() - edge;
+
+    let (dir, cursor) = match (left, right, top, bottom) {
+        (true, _, true, _) => (egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe),
+        (_, true, true, _) => (egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw),
+        (true, _, _, true) => (egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw),
+        (_, true, _, true) => (egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe),
+        (true, _, _, _) => (egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal),
+        (_, true, _, _) => (egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal),
+        (_, _, true, _) => (egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical),
+        (_, _, _, true) => (egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical),
+        _ => return,
+    };
+
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
     }
 }
 
@@ -907,9 +1075,16 @@ fn open_folder(dir: &Path) {
 }
 
 pub fn run_gui(initial_iso: Option<PathBuf>, initial_out: Option<PathBuf>) -> anyhow::Result<()> {
+    let icon = Arc::new(egui::IconData {
+        rgba: ICON_64_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Setup")
+            .with_icon(icon)
+            .with_decorations(false)
             .with_inner_size([660.0, 560.0])
             .with_min_inner_size([520.0, 440.0])
             .with_drag_and_drop(true),

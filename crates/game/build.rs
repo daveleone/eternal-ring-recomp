@@ -11,10 +11,22 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_game_code)");
     println!("cargo::rustc-check-cfg=cfg(has_vu1_code)");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icon = root.join("assets/icon.ico");
+        if icon.exists() {
+            println!("cargo::rerun-if-changed={}", icon.display());
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon(icon.to_str().unwrap());
+            res.compile().expect("embedding Windows icon resource");
+        }
+    }
+
     if std::env::var_os("CARGO_FEATURE_DIST").is_some() {
         return;
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let generated = root.join("generated");
     let include = root.join("include");
     println!("cargo::rerun-if-changed={}", generated.display());
