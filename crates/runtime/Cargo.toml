@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
 corosensei.workspace = true
 formats.workspace = true
 r5900.workspace = true
@@ -19,4 +20,5 @@ png.workspace = true
 
 [dev-dependencies]
 formats = { workspace = true, features = ["testing"] }
+naga = { version = "30", features = ["wgsl-in"] }
 pollster.workspace = true
