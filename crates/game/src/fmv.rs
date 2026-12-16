@@ -248,8 +248,8 @@ impl BuiltinMpeg2Decoder {
             if self.finished {
                 return Ok(None);
             }
-            match self.stream.next_chunk()? {
-                Some(chunk) => self.decoder.push(&chunk),
+            match self.stream.next_slice()? {
+                Some(chunk) => self.decoder.push(chunk),
                 None => {
                     self.decoder.finish();
                     self.finished = true;

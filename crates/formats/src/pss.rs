@@ -42,13 +42,13 @@ pub fn probe<R: Read>(reader: R) -> Result<PssInfo> {
     while let Some(pkt) = scanner.next_packet()? {
         match pkt.stream_id {
             0xE0..=0xEF if video.is_none() => {
-                video_es.extend_from_slice(&pkt.payload);
+                video_es.extend_from_slice(&scanner.buf[pkt.payload.clone()]);
                 if let Some(info) = parse_mpeg2_sequence_header(&video_es)? {
                     video = Some(info);
                 }
             }
-            0xBD if audio.is_none() && pkt.payload.starts_with(&SUBSTREAM_PCM) => {
-                audio_es.extend_from_slice(&pkt.payload[SUBSTREAM_PCM.len()..]);
+            0xBD if audio.is_none() && scanner.buf[pkt.payload.clone()].starts_with(&SUBSTREAM_PCM) => {
+                audio_es.extend_from_slice(&scanner.buf[pkt.payload][SUBSTREAM_PCM.len()..]);
                 if let Some((info, _)) = try_parse_sshd(&audio_es)? {
                     audio = Some(info);
                 }
@@ -81,9 +81,14 @@ impl<R: Read> VideoStream<R> {
 
     /// Returns the next video PES payload chunk, or `Ok(None)` at EOF.
     pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.next_slice()?.map(<[u8]>::to_vec))
+    }
+
+    /// Borrow the next video payload until the next stream read.
+    pub fn next_slice(&mut self) -> Result<Option<&[u8]>> {
         while let Some(pkt) = self.scanner.next_packet()? {
             if matches!(pkt.stream_id, 0xE0..=0xEF) && !pkt.payload.is_empty() {
-                return Ok(Some(pkt.payload));
+                return Ok(Some(&self.scanner.buf[pkt.payload]));
             }
         }
         Ok(None)
@@ -113,8 +118,8 @@ impl<R: Read> AudioStream<R> {
         let mut raw = Vec::new();
 
         while let Some(pkt) = scanner.next_packet()? {
-            if pkt.stream_id == 0xBD && pkt.payload.starts_with(&SUBSTREAM_PCM) {
-                raw.extend_from_slice(&pkt.payload[SUBSTREAM_PCM.len()..]);
+            if pkt.stream_id == 0xBD && scanner.buf[pkt.payload.clone()].starts_with(&SUBSTREAM_PCM) {
+                raw.extend_from_slice(&scanner.buf[pkt.payload][SUBSTREAM_PCM.len()..]);
                 if let Some((info, header_end)) = try_parse_sshd(&raw)? {
                     let tail = raw.split_off(header_end);
                     let remaining = info.data_size;
@@ -198,8 +203,8 @@ impl<R: Read> AudioStream<R> {
 
     fn pull_audio_packet(&mut self) -> Result<()> {
         while let Some(pkt) = self.scanner.next_packet()? {
-            if pkt.stream_id == 0xBD && pkt.payload.starts_with(&SUBSTREAM_PCM) {
-                self.raw.extend_from_slice(&pkt.payload[SUBSTREAM_PCM.len()..]);
+            if pkt.stream_id == 0xBD && self.scanner.buf[pkt.payload.clone()].starts_with(&SUBSTREAM_PCM) {
+                self.raw.extend_from_slice(&self.scanner.buf[pkt.payload][SUBSTREAM_PCM.len()..]);
                 return Ok(());
             }
         }
@@ -242,12 +247,12 @@ pub fn demux(
     let mut remaining = 0;
     while let Some(pkt) = scanner.next_packet()? {
         if matches!(pkt.stream_id, 0xE0..=0xEF) && !pkt.payload.is_empty() {
-            video(&pkt.payload)?;
+            video(&scanner.buf[pkt.payload.clone()])?;
         }
-        if pkt.stream_id != 0xBD || !pkt.payload.starts_with(&SUBSTREAM_PCM) {
+        if pkt.stream_id != 0xBD || !scanner.buf[pkt.payload.clone()].starts_with(&SUBSTREAM_PCM) {
             continue;
         }
-        pending.extend_from_slice(&pkt.payload[SUBSTREAM_PCM.len()..]);
+        pending.extend_from_slice(&scanner.buf[pkt.payload][SUBSTREAM_PCM.len()..]);
         let mut pos = 0;
         let info = if let Some(info) = track {
             info
@@ -348,14 +353,16 @@ fn try_parse_sshd(data: &[u8]) -> Result<Option<(AudioInfo, usize)>> {
     Ok(Some((AudioInfo { sample_rate, channels, interleave, data_size }, ssbd_at + 8)))
 }
 
+// Payload indexes the scanner buffer until the next call to next_packet.
 struct PesPacket {
     stream_id: u8,
-    payload: Vec<u8>,
+    payload: std::ops::Range<usize>,
 }
 
 struct PesScanner<R: Read> {
     reader: R,
     buf: Vec<u8>,
+    end: usize,
     pos: usize,
     eof: bool,
     bytes_read: usize,
@@ -363,7 +370,7 @@ struct PesScanner<R: Read> {
 
 impl<R: Read> PesScanner<R> {
     fn new(reader: R) -> Self {
-        PesScanner { reader, buf: Vec::with_capacity(READ_CHUNK * 2), pos: 0, eof: false, bytes_read: 0 }
+        PesScanner { reader, buf: vec![0; READ_CHUNK], end: 0, pos: 0, eof: false, bytes_read: 0 }
     }
 
     fn next_packet(&mut self) -> Result<Option<PesPacket>> {
@@ -413,7 +420,7 @@ impl<R: Read> PesScanner<R> {
                     }
                     let pay_start = self.pos + 3 + hdr_len;
                     let pay_end = self.pos + len;
-                    let payload = self.buf[pay_start..pay_end].to_vec();
+                    let payload = pay_start..pay_end;
                     self.advance(len);
                     return Ok(Some(PesPacket { stream_id, payload }));
                 }
@@ -424,7 +431,7 @@ impl<R: Read> PesScanner<R> {
 
     fn find_start_code(&mut self) -> Result<Option<u8>> {
         loop {
-            let slice = &self.buf[self.pos..];
+            let slice = &self.buf[self.pos..self.end];
             if slice.len() >= 4 {
                 if let Some(off) = slice.windows(3).position(|w| w == [0x00, 0x00, 0x01]) {
                     if off + 4 <= slice.len() {
@@ -461,7 +468,7 @@ impl<R: Read> PesScanner<R> {
 
     fn skip(&mut self, mut n: usize) -> Result<()> {
         while n > 0 {
-            let avail = self.buf.len() - self.pos;
+            let avail = self.end - self.pos;
             if avail > 0 {
                 let take = avail.min(n);
                 self.advance(take);
@@ -474,7 +481,7 @@ impl<R: Read> PesScanner<R> {
     }
 
     fn ensure(&mut self, n: usize) -> Result<bool> {
-        while self.buf.len() - self.pos < n {
+        while self.end - self.pos < n {
             if !self.fill()? {
                 return Ok(false);
             }
@@ -484,27 +491,25 @@ impl<R: Read> PesScanner<R> {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        } else if self.pos >= READ_CHUNK {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
     }
 
     fn fill(&mut self) -> Result<bool> {
         if self.eof {
             return Ok(false);
         }
+        // Track readers often return one short PES packet. Reuse initialized
+        // storage and expose only bytes actually supplied by the reader.
         if self.pos > 0 {
-            self.buf.drain(..self.pos);
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
             self.pos = 0;
         }
-        let start = self.buf.len();
-        self.buf.resize(start + READ_CHUNK, 0);
-        let n = self.reader.read(&mut self.buf[start..]).context("reading PSS stream")?;
-        self.buf.truncate(start + n);
+        if self.end == self.buf.len() {
+            self.buf.resize(self.end + READ_CHUNK, 0);
+        }
+        let limit = self.buf.len().min(self.end + READ_CHUNK);
+        let n = self.reader.read(&mut self.buf[self.end..limit]).context("reading PSS stream")?;
+        self.end += n;
         self.bytes_read = self.bytes_read.saturating_add(n);
         if n == 0 {
             self.eof = true;
@@ -684,5 +689,24 @@ mod tests {
         assert_eq!(video, [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(audio, [[1, 3], [2, 4]]);
         assert!(demux(audio_pes(&stream[..45]).as_slice(), |_| Ok(()), |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn borrowed_video_survives_short_reads_growth_and_truncated_tail() {
+        struct Short(std::io::Cursor<Vec<u8>>);
+        impl Read for Short {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = out.len().min(7);
+                self.0.read(&mut out[..n])
+            }
+        }
+        let large = vec![42; 50000];
+        let mut data = pes(0xe0, &large);
+        data.extend(pes(0xe0, &[7]));
+        data.extend([0, 0, 1, 0xe0, 0, 9, 0]);
+        let mut video = VideoStream::open(Short(std::io::Cursor::new(data)));
+        assert_eq!(video.next_slice().unwrap().unwrap(), large);
+        assert_eq!(video.next_chunk().unwrap().unwrap(), [7]);
+        assert!(video.next_slice().unwrap().is_none());
     }
 }
