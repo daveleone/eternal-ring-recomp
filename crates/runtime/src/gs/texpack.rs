@@ -12,14 +12,17 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
 /// Largest replacement scale per axis.
 pub const MAX_HD_SCALE: u32 = 16;
 /// Largest replacement side, wgpu's default 2D texture limit.
 pub const MAX_HD_SIZE: u32 = 8192;
-/// Decoded replacements kept in memory before the cache is dropped.
+/// Decoded replacements kept in memory before LRU eviction kicks in.
 const MAX_CACHED_BYTES: usize = 1 << 30;
+/// PNG `tEXt` key marking raw unscaled PS2 alpha (`0..=255`) for textures using alpha > 0x80.
+const RAW_ALPHA_TEXT_KEY: &str = "er-alpha";
+const RAW_ALPHA_TEXT_VAL: &str = "raw";
 
 /// Where to look for replacements and where to dump.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,6 +132,11 @@ pub fn load_png(path: &Path) -> Result<HdImage, String> {
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let raw_alpha = reader
+        .info()
+        .uncompressed_latin1_text
+        .iter()
+        .any(|t| t.keyword == RAW_ALPHA_TEXT_KEY && t.text == RAW_ALPHA_TEXT_VAL);
     let mut buf = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let (width, height) = (info.width, info.height);
@@ -149,22 +157,38 @@ pub fn load_png(path: &Path) -> Result<HdImage, String> {
     if rgba.len() != px * 4 {
         return Err("unexpected pixel data size".into());
     }
-    for p in rgba.as_chunks_mut::<4>().0 {
-        p[3] = png_to_ps2_alpha(p[3]);
+    if !raw_alpha {
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p[3] = png_to_ps2_alpha(p[3]);
+        }
     }
     Ok(HdImage { width, height, rgba })
 }
 
-/// Encode RGBA with PS2 alpha as a PNG with full-range alpha.
+/// Encode RGBA with PS2 alpha as a PNG.
+///
+/// Textures whose alpha stays within the normal GS `0..=0x80` range are scaled
+/// to `0..=255` so opaque pixels look opaque in image editors. Textures that
+/// use alpha values above `0x80` (e.g. `AREF = 255` cutouts) are written with
+/// raw `0..=255` alpha and tagged with an `er-alpha=raw` PNG text chunk so
+/// dumping and re-importing round-trips without losing high alpha values.
 pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let has_high_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0x80);
     let mut px = rgba.to_vec();
-    for p in px.as_chunks_mut::<4>().0 {
-        p[3] = ps2_to_png_alpha(p[3]);
+    if !has_high_alpha {
+        for p in px.as_chunks_mut::<4>().0 {
+            p[3] = ps2_to_png_alpha(p[3]);
+        }
     }
     let mut encoder = png::Encoder::new(&mut out, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    if has_high_alpha {
+        encoder
+            .add_text_chunk(RAW_ALPHA_TEXT_KEY.to_string(), RAW_ALPHA_TEXT_VAL.to_string())
+            .map_err(|e| e.to_string())?;
+    }
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&px).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
@@ -211,19 +235,106 @@ impl Dumper {
     }
 }
 
+struct LoaderJob {
+    generation: u64,
+    hash: u64,
+    w: u32,
+    h: u32,
+    path: PathBuf,
+}
+
+struct LoaderResult {
+    generation: u64,
+    hash: u64,
+    image: Option<Arc<HdImage>>,
+}
+
+struct Loader {
+    tx: SyncSender<LoaderJob>,
+    rx: Receiver<LoaderResult>,
+    in_flight: HashSet<u64>,
+}
+
+impl Loader {
+    fn new() -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<LoaderJob>(256);
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<LoaderResult>();
+        std::thread::Builder::new()
+            .name("texture-load".into())
+            .spawn(move || {
+                for job in job_rx {
+                    let image = decode_replacement(&job.path, job.w, job.h);
+                    if res_tx.send(LoaderResult { generation: job.generation, hash: job.hash, image }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawning the texture load thread");
+        Loader { tx: job_tx, rx: res_rx, in_flight: HashSet::new() }
+    }
+}
+
+fn decode_replacement(path: &Path, w: u32, h: u32) -> Option<Arc<HdImage>> {
+    match load_png(path) {
+        Ok(img) if img.scale_for(w, h).is_some() => Some(Arc::new(img)),
+        Ok(img) => {
+            eprintln!(
+                "[textures] {}: {}x{} is not a whole multiple (up to {MAX_HD_SCALE}x) of {w}x{h}; ignored",
+                path.display(),
+                img.width,
+                img.height
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("[textures] {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+struct CacheEntry {
+    image: Option<Arc<HdImage>>,
+    last_used: u64,
+}
+
+/// Non-blocking replacement lookup state for the hardware GS thread.
+pub enum LookupState {
+    /// Decoded replacement is ready in memory.
+    Ready(Arc<HdImage>),
+    /// Replacement exists on disk and is currently decoding on the background thread.
+    Pending,
+    /// No usable replacement for this texture.
+    None,
+}
+
 /// The hardware GS's view of the texture directories.
 pub struct TexturePacks {
     config: TexturePackConfig,
     index: HashMap<u64, PathBuf>,
-    loaded: HashMap<u64, Option<Arc<HdImage>>>,
+    loaded: HashMap<u64, CacheEntry>,
     loaded_bytes: usize,
+    max_cached_bytes: usize,
+    access_clock: u64,
+    generation: u64,
+    loader: Option<Loader>,
     dumper: Option<(PathBuf, Dumper)>,
 }
 
 impl TexturePacks {
     pub fn new(config: TexturePackConfig) -> Self {
         let dumper = config.dump_dir.clone().map(|dir| (dir.clone(), Dumper::new(dir)));
-        let mut packs = TexturePacks { config, index: HashMap::new(), loaded: HashMap::new(), loaded_bytes: 0, dumper };
+        let mut packs = TexturePacks {
+            config,
+            index: HashMap::new(),
+            loaded: HashMap::new(),
+            loaded_bytes: 0,
+            max_cached_bytes: MAX_CACHED_BYTES,
+            access_clock: 0,
+            generation: 0,
+            loader: None,
+            dumper,
+        };
         packs.rescan();
         if let Some((dir, _)) = &packs.dumper {
             eprintln!("[textures] dumping new textures to {}", dir.display());
@@ -233,8 +344,13 @@ impl TexturePacks {
 
     /// Re-reads the replacement folder (when replacements are on).
     pub fn rescan(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.loaded.clear();
         self.loaded_bytes = 0;
+        if let Some(loader) = &mut self.loader {
+            loader.in_flight.clear();
+            while loader.rx.try_recv().is_ok() {}
+        }
         self.index = if self.config.replace { scan(&self.config.replace_dir) } else { HashMap::new() };
         if !self.index.is_empty() {
             eprintln!("[textures] {} replacements in {}", self.index.len(), self.config.replace_dir.display());
@@ -258,13 +374,57 @@ impl TexturePacks {
         !self.index.is_empty() || self.dumper.is_some()
     }
 
-    /// Hashes a freshly decoded texture, queues it for dumping, and returns
-    /// its replacement if there is a usable one.
-    pub fn process(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<Arc<HdImage>> {
-        if !self.active() {
-            return None;
+    /// Drains any replacements finished by the background loader thread into
+    /// the LRU cache. Returns `true` if at least one new replacement arrived.
+    pub fn poll_loaded(&mut self) -> bool {
+        let Some(loader) = &mut self.loader else { return false };
+        let mut completed = Vec::new();
+        while let Ok(res) = loader.rx.try_recv() {
+            if res.generation == self.generation {
+                loader.in_flight.remove(&res.hash);
+                completed.push((res.hash, res.image));
+            }
         }
-        let hash = content_hash(w, h, rgba);
+        let mut arrived = false;
+        for (hash, image) in completed {
+            if image.is_some() {
+                arrived = true;
+            }
+            self.insert_loaded(hash, image);
+        }
+        arrived
+    }
+
+    /// Blocks until all in-flight background texture decodes finish and are
+    /// inserted into the LRU cache. Returns `true` if any replacement arrived.
+    #[cfg(test)]
+    pub fn wait_idle(&mut self) -> bool {
+        let mut arrived = self.poll_loaded();
+        loop {
+            let pending = self.loader.as_ref().is_some_and(|l| !l.in_flight.is_empty());
+            if !pending {
+                break;
+            }
+            let res = self.loader.as_ref().unwrap().rx.recv();
+            match res {
+                Ok(res) => {
+                    if res.generation == self.generation {
+                        if let Some(loader) = &mut self.loader {
+                            loader.in_flight.remove(&res.hash);
+                        }
+                        if res.image.is_some() {
+                            arrived = true;
+                        }
+                        self.insert_loaded(res.hash, res.image);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        arrived
+    }
+
+    fn maybe_dump(&mut self, hash: u64, w: u32, h: u32, rgba: &[u8]) {
         if let Some((dir, dumper)) = &mut self.dumper
             && dumper.seen.insert(hash)
         {
@@ -273,38 +433,96 @@ impl TexturePacks {
                 dumper.seen.remove(&hash); // try again next time it is decoded
             }
         }
-        self.lookup(hash, w, h)
     }
 
-    fn lookup(&mut self, hash: u64, w: u32, h: u32) -> Option<Arc<HdImage>> {
-        if let Some(hit) = self.loaded.get(&hash) {
-            return hit.clone();
+    /// Hashes a freshly decoded texture, queues it for dumping, and returns
+    /// its replacement synchronously if there is a usable one.
+    pub fn process(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<Arc<HdImage>> {
+        if !self.active() {
+            return None;
         }
-        let path = self.index.get(&hash)?;
-        let image = match load_png(path) {
-            Ok(img) if img.scale_for(w, h).is_some() => Some(Arc::new(img)),
-            Ok(img) => {
-                eprintln!(
-                    "[textures] {}: {}x{} is not a whole multiple (up to {MAX_HD_SCALE}x) of {w}x{h}; ignored",
-                    path.display(),
-                    img.width,
-                    img.height
-                );
-                None
-            }
-            Err(e) => {
-                eprintln!("[textures] {}: {e}", path.display());
-                None
-            }
+        self.poll_loaded();
+        let hash = content_hash(w, h, rgba);
+        self.maybe_dump(hash, w, h, rgba);
+        self.lookup_sync(hash, w, h)
+    }
+
+    /// Non-blocking replacement lookup for the hardware GS thread: never stalls
+    /// gameplay on PNG disk decoding. Uncached replacements are decoded on a
+    /// background thread and reported as [`LookupState::Pending`] until ready.
+    pub fn process_nonblocking(&mut self, w: u32, h: u32, rgba: &[u8]) -> LookupState {
+        if !self.active() {
+            return LookupState::None;
+        }
+        self.poll_loaded();
+        let hash = content_hash(w, h, rgba);
+        self.maybe_dump(hash, w, h, rgba);
+        if let Some(hit) = self.get_loaded(hash) {
+            return match hit {
+                Some(img) => LookupState::Ready(img),
+                None => LookupState::None,
+            };
+        }
+        let Some(path) = self.index.get(&hash).cloned() else {
+            return LookupState::None;
         };
-        if let Some(img) = &image {
-            if self.loaded_bytes + img.rgba.len() > MAX_CACHED_BYTES {
-                self.loaded.retain(|_, v| v.is_none());
-                self.loaded_bytes = 0;
-            }
-            self.loaded_bytes += img.rgba.len();
+        let loader = self.loader.get_or_insert_with(Loader::new);
+        if loader.in_flight.contains(&hash) {
+            return LookupState::Pending;
         }
-        self.loaded.insert(hash, image.clone());
+        let job = LoaderJob { generation: self.generation, hash, w, h, path };
+        match loader.tx.try_send(job) {
+            Ok(()) => {
+                loader.in_flight.insert(hash);
+                LookupState::Pending
+            }
+            Err(TrySendError::Full(_)) => LookupState::Pending,
+            Err(TrySendError::Disconnected(_)) => LookupState::None,
+        }
+    }
+
+    fn get_loaded(&mut self, hash: u64) -> Option<Option<Arc<HdImage>>> {
+        let entry = self.loaded.get_mut(&hash)?;
+        self.access_clock += 1;
+        entry.last_used = self.access_clock;
+        Some(entry.image.clone())
+    }
+
+    fn insert_loaded(&mut self, hash: u64, image: Option<Arc<HdImage>>) {
+        if let Some(old) = self.loaded.remove(&hash)
+            && let Some(old_img) = old.image
+        {
+            self.loaded_bytes = self.loaded_bytes.saturating_sub(old_img.rgba.len());
+        }
+        if let Some(img) = &image {
+            let need = img.rgba.len();
+            while self.loaded_bytes.saturating_add(need) > self.max_cached_bytes {
+                let oldest = self
+                    .loaded
+                    .iter()
+                    .filter(|(_, e)| e.image.is_some())
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(&k, _)| k);
+                let Some(evict_key) = oldest else { break };
+                if let Some(evicted) = self.loaded.remove(&evict_key)
+                    && let Some(evicted_img) = evicted.image
+                {
+                    self.loaded_bytes = self.loaded_bytes.saturating_sub(evicted_img.rgba.len());
+                }
+            }
+            self.loaded_bytes += need;
+        }
+        self.access_clock += 1;
+        self.loaded.insert(hash, CacheEntry { image, last_used: self.access_clock });
+    }
+
+    fn lookup_sync(&mut self, hash: u64, w: u32, h: u32) -> Option<Arc<HdImage>> {
+        if let Some(hit) = self.get_loaded(hash) {
+            return hit;
+        }
+        let path = self.index.get(&hash)?.clone();
+        let image = decode_replacement(&path, w, h);
+        self.insert_loaded(hash, image.clone());
         image
     }
 }
@@ -436,6 +654,79 @@ mod tests {
         }
         assert_eq!(load_png(&path).unwrap().rgba, px);
         assert_eq!(std::fs::read_dir(&dump).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn png_round_trip_preserves_high_ps2_alpha_above_0x80() {
+        let mut px = checker(4, 4);
+        // Set AREF=255 cutout pixels and intermediate values > 0x80.
+        px[3] = 0xFF;
+        px[7] = 0xC0;
+        px[11] = 0x81;
+        px[15] = 0x00;
+        let dir = temp_dir("high-alpha");
+        let path = dir.join("cutout.png");
+        std::fs::write(&path, encode_png(4, 4, &px).unwrap()).unwrap();
+        let img = load_png(&path).unwrap();
+        assert_eq!(img.rgba, px);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lru_eviction_drops_oldest_entries_only() {
+        let dir = temp_dir("lru");
+        let make_pair = |seed: u8| {
+            let small: Vec<u8> = (0..16).flat_map(|i| [seed, i as u8, 0, 0x80]).collect();
+            let h = content_hash(4, 4, &small);
+            let hd: Vec<u8> = (0..64).flat_map(|i| [seed, i as u8, 1, 0x80]).collect(); // 256 bytes
+            std::fs::write(dir.join(format!("{h:016x}.png")), encode_png(8, 8, &hd).unwrap()).unwrap();
+            (small, h)
+        };
+        let (a, ha) = make_pair(1);
+        let (b, hb) = make_pair(2);
+        let (c, hc) = make_pair(3);
+
+        let mut packs =
+            TexturePacks::new(TexturePackConfig { replace_dir: dir.clone(), replace: true, dump_dir: None });
+        packs.max_cached_bytes = 512; // Fits 2 entries (256 B each), not 3.
+
+        assert!(packs.process(4, 4, &a).is_some());
+        assert!(packs.process(4, 4, &b).is_some());
+        // Touch `a` so `b` becomes least recently used.
+        assert!(packs.process(4, 4, &a).is_some());
+        // Inserting `c` must evict `b` and keep `a` and `c`.
+        assert!(packs.process(4, 4, &c).is_some());
+        assert!(packs.loaded.contains_key(&ha));
+        assert!(!packs.loaded.contains_key(&hb));
+        assert!(packs.loaded.contains_key(&hc));
+        assert_eq!(packs.loaded_bytes, 512);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nonblocking_lookup_loads_on_background_thread() {
+        let dir = temp_dir("async-load");
+        let small = checker(4, 4);
+        let hash = content_hash(4, 4, &small);
+        let hd = checker(8, 8);
+        std::fs::write(dir.join(format!("{hash:016x}.png")), encode_png(8, 8, &hd).unwrap()).unwrap();
+
+        let mut packs =
+            TexturePacks::new(TexturePackConfig { replace_dir: dir.clone(), replace: true, dump_dir: None });
+        assert!(matches!(packs.process_nonblocking(4, 4, &small), LookupState::Pending));
+
+        let mut ready = None;
+        for _ in 0..200 {
+            if let LookupState::Ready(img) = packs.process_nonblocking(4, 4, &small) {
+                ready = Some(img);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let img = ready.expect("background loader finished");
+        assert_eq!((img.width, img.height), (8, 8));
+        assert_eq!(img.rgba, hd);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

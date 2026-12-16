@@ -3160,8 +3160,10 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "corosensei",
  "formats",
+ "naga 30.0.2",
  "png",
  "pollster 1.0.3",
  "r5900",
