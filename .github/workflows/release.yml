@@ -70,6 +70,6 @@ jobs:
           else
             gh release create "$TAG" artifacts/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Eternal Ring PC Recomp $TAG" \
+              --title "${TAG#v}" \
               --generate-notes
           fi
