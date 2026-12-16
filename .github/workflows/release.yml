@@ -29,7 +29,8 @@ jobs:
             bin: target/release/eternal-ring-setup.exe
             asset: eternal-ring-setup-windows-x86_64.exe
           - name: linux-x86_64
-            os: ubuntu-latest
+            # Keep the Linux binaries compatible with glibc 2.35.
+            os: ubuntu-22.04
             bin: target/release/eternal-ring-setup
             asset: eternal-ring-setup-linux-x86_64
     steps:

@@ -25,7 +25,15 @@ jobs:
       # No game data in CI: the game crate builds without generated code.
       - run: cargo build --workspace --all-targets
       - run: cargo check --package game --features dist
+      - run: cargo clippy --package game --features dist --all-targets -- -D warnings
+      - run: cargo test --package game --features dist
       - run: cargo check --package setup
+      - name: Check setup with an embedded runtime
+        shell: pwsh
+        run: |
+          $dummy = New-TemporaryFile
+          $env:ER_DIST_GAME_EXE = $dummy.FullName
+          cargo check --package setup
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -36,8 +44,15 @@ jobs:
       - run: cargo fmt --all --check
 
   headers:
-    name: C headers compile with clang
-    runs-on: ubuntu-latest
+    name: C headers compile with clang (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       # Checks the Ctx layout _Static_asserts against the Rust side's numbers.
