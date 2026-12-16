@@ -156,9 +156,15 @@ impl Reverb {
         self.out_buf[0][self.fir_idx] = out_24k[0];
         self.out_buf[1][self.fir_idx] = out_24k[1];
 
-        let up_l = clamp_i16(fir(&self.out_buf[0], self.fir_idx) >> 14);
-        let up_r = clamp_i16(fir(&self.out_buf[1], self.fir_idx) >> 14);
-
+        // On odd ticks only the center tap sees a nonzero sample.
+        let up = |buf: &[i16; FIR_BUF]| {
+            if self.odd_tick {
+                buf[self.fir_idx.wrapping_sub(19) & FIR_MASK]
+            } else {
+                clamp_i16(side_taps(buf, self.fir_idx) >> 14)
+            }
+        };
+        let [up_l, up_r] = self.out_buf.each_ref().map(up);
         self.fir_idx = (self.fir_idx + 1) & FIR_MASK;
         self.odd_tick = !self.odd_tick;
         [i32::from(up_l), i32::from(up_r)]
@@ -171,13 +177,16 @@ impl Reverb {
             return [0, 0];
         }
         let size = end - start + 1;
-        let pos = if self.pos < size { self.pos } else { self.pos % size };
+        // Reciprocal reduction needs at most one correction for a u32 dividend.
+        let reciprocal = (1u64 << 32) / u64::from(size);
+        let reduce = |v: u32| v.wrapping_sub(size & 0u32.wrapping_sub(u32::from(v >= size)));
+        let wrap = |v: u32| reduce(v - ((u64::from(v) * reciprocal) >> 32) as u32 * size);
+        let pos = wrap(self.pos);
 
-        let wrap = |v: u32| -> u32 { if v < size { v } else { v % size } };
-        let addr = |offset: u32| -> usize { (start + wrap(pos + wrap(offset))) as usize };
+        let addr = |offset: u32| -> usize { (start + reduce(pos + wrap(offset))) as usize };
         let sub_off = |a: u32, b: u32| -> u32 {
             let (a, b) = (wrap(a), wrap(b));
-            if a >= b { a - b } else { a + size - b }
+            reduce(a + size - b)
         };
         let read = |ram: &[u16], offset: u32| -> i32 { i32::from(ram[addr(offset)] as i16) };
         let write = |ram: &mut [u16], offset: u32, val: i32| {
@@ -247,7 +256,7 @@ impl Reverb {
         write(ram, self.offsets[off::MIX_DEST_B1], out_r);
         out_r = clamp_i32(mul(out_r, fb_x) + apf2_r);
 
-        self.pos = (pos + 1) % size;
+        self.pos = reduce(pos + 1);
         [clamp_i16(out_l), clamp_i16(out_r)]
     }
 }
@@ -255,13 +264,15 @@ impl Reverb {
 /// Symmetric 39-tap PSX/SPU2 FIR filter (only the 11 non-zero half-taps; sum = 32768).
 #[inline(always)]
 fn fir(buf: &[i16; FIR_BUF], newest: usize) -> i32 {
+    i32::from(buf[newest.wrapping_sub(19) & FIR_MASK]) * 16384 + side_taps(buf, newest)
+}
+fn side_taps(buf: &[i16; FIR_BUF], newest: usize) -> i32 {
     let pair = |dist: usize, coeff: i32| -> i32 {
         let a = buf[newest.wrapping_sub(19 - dist) & FIR_MASK];
         let b = buf[newest.wrapping_sub(19 + dist) & FIR_MASK];
         (i32::from(a) + i32::from(b)) * coeff
     };
-    i32::from(buf[newest.wrapping_sub(19) & FIR_MASK]) * 16384
-        + pair(1, 10246)
+    pair(1, 10246)
         + pair(3, -2960)
         + pair(5, 1332)
         + pair(7, -616)

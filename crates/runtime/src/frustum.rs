@@ -28,23 +28,12 @@
 //! screen-space boxes and behind-camera bounds also widen by the angle it may
 //! turn in a tick ([`Guard`]). Standing still, culling is unchanged.
 
+use crate::symbols::frustum::*;
+
 use crate::ctx::reg;
 use crate::gs::aspect_x_scale;
 use crate::mem::Memory;
 use crate::{Ctx, Runtime};
-
-/// `ViewScreen` matrix (`0x00200000 - 3840`): `m00`, `m11` are the focal lengths.
-const VIEW_SCREEN: u32 = 0x001F_F100;
-/// Camera world position `[x, y, z]` (`0x00200000 - 3264`).
-const CAMERA_POS: u32 = 0x001F_F340;
-/// Primary `ViewScreen * WorldView` matrix (`0x00200000 - 3584`).
-const WORLD_SCREEN: u32 = 0x001F_F200;
-/// Secondary `ViewScreen * WorldView` matrix (`0x00200000 - 3520`).
-const WORLD_SCREEN_2: u32 = 0x001F_F240;
-
-/// GP-relative offsets for the current map's draw distance and its square.
-const GP_DRAW_DIST: u32 = (-21304i32) as u32;
-const GP_DRAW_DIST_SQ: u32 = (-21300i32) as u32;
 
 /// Object struct field offsets.
 const OBJ_FLAGS: u32 = 2;

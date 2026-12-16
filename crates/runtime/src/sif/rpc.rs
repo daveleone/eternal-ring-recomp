@@ -7,6 +7,8 @@
 //! would leave it, and the end function, if any, runs as the interrupt would
 //! run it.
 
+use crate::symbols::rpc::*;
+
 use crate::mem::Memory;
 use crate::{Ctx, Runtime, ctx::reg};
 use std::collections::BTreeSet;
@@ -60,11 +62,6 @@ mod client {
 
 /// The system register the library sets once the IOP's RPC layer is up.
 const RPC_INIT: u32 = 0x8000_0002;
-/// `sceSifInitCmd` in this game.
-const SIF_INIT_CMD: u32 = 0x001D_4028;
-/// The library's own "initialised" flag, in this game's RAM. `sceSifExitRpc`
-/// clears it, so the next init (after an IOP reboot) runs again.
-const INITIALISED: u32 = 0x0035_1280;
 
 /// What is known of the calls the game makes, for the log.
 #[derive(Debug, Default)]

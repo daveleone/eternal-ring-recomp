@@ -11,6 +11,8 @@
 //! rewrite only classified UI packets in scratchpad right before `f_00104478`
 //! kicks DMA channel 2.
 
+use crate::symbols::widescreen_ui::*;
+
 use crate::gs::aspect_x_scale;
 use crate::{Ctx, Runtime};
 
@@ -21,25 +23,6 @@ const GS_RIGHT: f32 = 0x9400 as f32;
 
 const GS_LEFT_I: i32 = 0x6C00;
 const GS_RIGHT_I: i32 = 0x9400;
-
-/// Text-rendering helpers (`f_00177858`, `f_00178028`) that invoke `f_00178700`
-/// per glyph. Their callers (including tail-call wrappers `f_001776D8`–`001777F0`)
-/// determine whether the text belongs to the HUD or to a centered menu/dialogue.
-const TEXT_HELPER_RANGE: (u32, u32) = (0x0017_7858, 0x0017_8700);
-
-/// Known 2D UI / sprite packet builders that terminate by calling `f_00104478`.
-const EMITTER_RANGES: &[(u32, u32)] = &[
-    (0x0010_8518, 0x0010_8798), // general textured sprite (title menu items)
-    (0x0010_8A18, 0x0010_8B40), // general untextured 2-vertex primitive
-    (0x0010_9398, 0x0010_9610), // title background strips (skipped by full-width rule)
-    (0x0017_7098, 0x0017_72D0), // UI emitter
-    (0x0017_8700, 0x0017_89C8), // primary UI textured sprite emitter
-    (0x0017_AA60, 0x0017_AB90), // UI emitter
-    (0x0017_AB90, 0x0017_ADC0), // UI emitter
-    (0x0017_ADC0, 0x0017_B000), // UI filled rectangle
-    (0x0017_B000, 0x0017_B380), // UI textured triangle strip (e.g. compass)
-    (0x0017_B380, 0x0017_B708), // UI textured triangle strip
-];
 
 /// How 2D UI and HUD elements adapt to widescreen aspect ratios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,23 +98,23 @@ fn in_range(addr: u32, (start, end): (u32, u32)) -> bool {
 
 fn classify_caller(caller_ra: u32) -> Policy {
     // Top-left HUD (HP/MP panel, compass, status text).
-    if in_range(caller_ra, (0x0017_8C60, 0x0017_9A78)) {
+    if in_range(caller_ra, HUD_LEFT) {
         return Policy::HudLeft;
     }
     // Top-right HUD (equipped ring/magic panel and label).
-    if in_range(caller_ra, (0x0017_A300, 0x0017_A898)) {
+    if in_range(caller_ra, HUD_RIGHT) {
         return Policy::HudRight;
     }
     // All remaining UI/menu/dialogue/text/toast functions (`0x0017B810` draws centered bottom toasts).
-    if in_range(caller_ra, (0x0016_4000, 0x0017_C000)) {
+    if in_range(caller_ra, UI) {
         return Policy::Center;
     }
     // Title screen loop and menu items.
-    if in_range(caller_ra, (0x0010_1C00, 0x0010_1CC0)) || in_range(caller_ra, (0x0010_1F20, 0x0010_3160)) {
+    if in_range(caller_ra, TITLE) || in_range(caller_ra, TITLE_MENU) {
         return Policy::Center;
     }
     // Memory card load/save screens.
-    if in_range(caller_ra, (0x001C_2BB8, 0x001C_2FC8)) || in_range(caller_ra, (0x001C_3CF0, 0x001C_40F0)) {
+    if in_range(caller_ra, CARD_LOAD) || in_range(caller_ra, CARD_SAVE) {
         return Policy::Center;
     }
     Policy::None
@@ -187,9 +170,12 @@ pub fn send_packet(ctx: &mut Ctx, rt: &mut Runtime) {
 /// parked at `X = 0` so off-screen cursors and slide-in panels never appear in
 /// the widescreen side margins.
 pub fn rewrite_gif_packet(buf: &mut [u8], anchor: f32, scale: f32) {
+    thread_local! {static VERTICES:std::cell::RefCell<Vec<usize>>=const{std::cell::RefCell::new(Vec::new())};}
+    VERTICES.with_borrow_mut(|verts| rewrite_with_scratch(buf, anchor, scale, verts));
+}
+fn rewrite_with_scratch(buf: &mut [u8], anchor: f32, scale: f32, verts: &mut Vec<usize>) {
     let mut pos = 0usize;
     let mut prim_type: u8 = 0;
-    let mut verts: Vec<usize> = Vec::with_capacity(8);
 
     while pos + 16 <= buf.len() {
         let lo = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
@@ -220,7 +206,7 @@ pub fn rewrite_gif_packet(buf: &mut [u8], anchor: f32, scale: f32) {
                     let desc = ((hi >> ((i % nreg) * 4)) & 0xF) as u8;
                     match desc {
                         0x00 => {
-                            flush_vertices(buf, &mut verts, prim_type, anchor, scale);
+                            flush_vertices(buf, verts, prim_type, anchor, scale);
                             prim_type = buf[pos] & 7;
                         }
                         0x04 | 0x05 => verts.push(pos),
@@ -228,7 +214,7 @@ pub fn rewrite_gif_packet(buf: &mut [u8], anchor: f32, scale: f32) {
                             // A+D: register address in byte 8.
                             match buf[pos + 8] {
                                 0x00 => {
-                                    flush_vertices(buf, &mut verts, prim_type, anchor, scale);
+                                    flush_vertices(buf, verts, prim_type, anchor, scale);
                                     prim_type = buf[pos] & 7;
                                 }
                                 0x04 | 0x05 | 0x0C | 0x0D => verts.push(pos),
@@ -250,7 +236,7 @@ pub fn rewrite_gif_packet(buf: &mut [u8], anchor: f32, scale: f32) {
                     let desc = ((hi >> ((i % nreg) * 4)) & 0xF) as u8;
                     match desc {
                         0x00 => {
-                            flush_vertices(buf, &mut verts, prim_type, anchor, scale);
+                            flush_vertices(buf, verts, prim_type, anchor, scale);
                             prim_type = buf[pos] & 7;
                         }
                         0x04 | 0x05 => verts.push(pos),
@@ -268,7 +254,7 @@ pub fn rewrite_gif_packet(buf: &mut [u8], anchor: f32, scale: f32) {
             }
         }
 
-        flush_vertices(buf, &mut verts, prim_type, anchor, scale);
+        flush_vertices(buf, verts, prim_type, anchor, scale);
         if eop {
             break;
         }

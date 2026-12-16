@@ -52,9 +52,6 @@ const HEAP_START: u32 = 0x1_0000;
 const LIMIT: u64 = 100_000_000;
 /// The most cycles a new module's threads run before the game goes on.
 const SETTLE: u64 = 1_000_000;
-/// The most cycles that run before devices catch up: a DMA transfer that
-/// starts is seen no later than this.
-const SLICE: u64 = 1024;
 
 pub struct Iop {
     pub cpu: Cpu,
@@ -230,7 +227,7 @@ impl Iop {
                 self.now = next.max(self.now);
                 continue;
             }
-            let (stop, n) = self.cpu.run(&mut self.mem, next.saturating_sub(self.now).clamp(1, SLICE));
+            let (stop, n) = self.cpu.run(&mut self.mem, next.saturating_sub(self.now).max(1));
             self.now += n;
             match stop {
                 Stop::Done => {}

@@ -239,12 +239,31 @@ fn chain(
     sink: &mut dyn FnMut(TransferEvent<'_>),
     vif: bool,
 ) -> Result<(), String> {
+    walk_chain(c, mem, vif, |event| match event {
+        ChainEvent::Data(addr, qwc) => feed_words(mem, addr, qwc, scratch, &mut |w| sink(TransferEvent::Words(w))),
+        ChainEvent::Tag(words) => sink(TransferEvent::Words(words)),
+        ChainEvent::Ref(addr) => sink(TransferEvent::Ref(addr)),
+    })
+}
+fn chain_bytes(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+    walk_chain(c, mem, false, |event| {
+        if let ChainEvent::Data(addr, qwc) = event {
+            feed_bytes(mem, addr, qwc, sink)
+        }
+    })
+}
+enum ChainEvent<'a> {
+    Data(u32, u32),
+    Tag(&'a [u32]),
+    Ref(u32),
+}
+fn walk_chain(c: &mut Channel, mem: &Memory, vif: bool, mut sink: impl FnMut(ChainEvent<'_>)) -> Result<(), String> {
     let tie = c.chcr & CHCR_TIE != 0;
     // Data left from an earlier start goes first. CHCR's TAG is the last
     // tag's upper half: written as 0 (refe) when the game starts a chain
     // with QWC set, which this game does to send one packet.
     if c.qwc > 0 {
-        feed_words(mem, c.madr, c.qwc, scratch, &mut |w| sink(TransferEvent::Words(w)));
+        sink(ChainEvent::Data(c.madr, c.qwc));
         c.madr = c.madr.wrapping_add(c.qwc * 16);
         let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
         if id == 0 || id == 7 || (irq && tie) {
@@ -256,7 +275,7 @@ fn chain(
         let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
         c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
         if vif && c.chcr & CHCR_TTE != 0 {
-            sink(TransferEvent::Words(&tag[2..]));
+            sink(ChainEvent::Tag(&tag[2..]));
         }
         let data = c.tadr.wrapping_add(16);
         let after = data.wrapping_add(qwc * 16);
@@ -281,58 +300,10 @@ fn chain(
             _ => (data, after, true),
         };
         if vif && matches!(id, 0 | 3 | 4) {
-            sink(TransferEvent::Ref(addr));
+            sink(ChainEvent::Ref(addr));
         }
         if qwc > 0 {
-            feed_words(mem, madr, qwc, scratch, &mut |w| sink(TransferEvent::Words(w)));
-        }
-        c.madr = madr.wrapping_add(qwc * 16);
-        c.tadr = next;
-        if end || (irq && tie) {
-            return Ok(());
-        }
-    }
-    Err(format!("no end after {MAX_TAGS} tags"))
-}
-
-fn chain_bytes(c: &mut Channel, mem: &Memory, sink: &mut dyn FnMut(&[u8])) -> Result<(), String> {
-    let tie = c.chcr & CHCR_TIE != 0;
-    if c.qwc > 0 {
-        feed_bytes(mem, c.madr, c.qwc, sink);
-        c.madr = c.madr.wrapping_add(c.qwc * 16);
-        let (id, irq) = ((c.chcr >> 28) & 7, c.chcr & (1 << 31) != 0);
-        if id == 0 || id == 7 || (irq && tie) {
-            return Ok(());
-        }
-    }
-    for _ in 0..MAX_TAGS {
-        let tag = read_tag(mem, c.tadr);
-        let (qwc, id, irq, addr) = (tag[0] & 0xFFFF, (tag[0] >> 28) & 7, tag[0] & (1 << 31) != 0, tag[1]);
-        c.chcr = (c.chcr & 0xFFFF) | (tag[0] & 0xFFFF_0000);
-        let data = c.tadr.wrapping_add(16);
-        let after = data.wrapping_add(qwc * 16);
-        let asp = (c.chcr & CHCR_ASP) >> 4;
-        let (madr, next, end) = match id {
-            0 => (addr, data, true),
-            1 => (data, after, false),
-            2 => (data, addr, false),
-            3 | 4 => (addr, data, false),
-            5 => {
-                if asp == 2 {
-                    return Err("call with both return addresses in use".into());
-                }
-                c.asr[asp as usize] = after;
-                c.chcr = (c.chcr & !CHCR_ASP) | (asp + 1) << 4;
-                (data, addr, false)
-            }
-            6 if asp > 0 => {
-                c.chcr = (c.chcr & !CHCR_ASP) | (asp - 1) << 4;
-                (data, c.asr[asp as usize - 1], false)
-            }
-            _ => (data, after, true),
-        };
-        if qwc > 0 {
-            feed_bytes(mem, madr, qwc, sink);
+            sink(ChainEvent::Data(madr, qwc));
         }
         c.madr = madr.wrapping_add(qwc * 16);
         c.tadr = next;

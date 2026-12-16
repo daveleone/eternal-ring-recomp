@@ -50,7 +50,7 @@ impl Cpu {
     /// Runs up to `budget` instructions; returns why it stopped and how many ran.
     pub fn run(&mut self, mem: &mut Memory, budget: u64) -> (Stop, u64) {
         let mut n = 0;
-        while n < budget {
+        while n < budget && mem.dma_started == 0 {
             let pc = self.pc;
             let w = Insn(mem.fetch(pc));
             self.pc = self.next;
@@ -233,6 +233,19 @@ mod tests {
     use super::*;
 
     const AT: u32 = 0x1000;
+    #[test]
+    fn dma_store_ends_slice() {
+        let mut cpu = Cpu::default();
+        let mut mem = Memory::default();
+        cpu.jump(AT);
+        cpu.r[1] = 0x1f80_10c8;
+        cpu.r[2] = 1 << 24;
+        mem.write::<4>(AT, 0xac22_0000); // sw v0,0(at)
+        mem.write::<4>(AT + 4, 0x0000_000d);
+        assert_eq!(cpu.run(&mut mem, 4096), (Stop::Done, 1));
+        assert_eq!(mem.take_dma_started(), 1 << 4);
+        assert_eq!(cpu.run(&mut mem, 4096), (Stop::Break(AT + 4), 1));
+    }
 
     fn run(code: &[u32]) -> Cpu {
         let mut mem = Memory::default();

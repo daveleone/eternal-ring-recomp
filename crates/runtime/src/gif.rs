@@ -79,11 +79,13 @@ impl Gif {
                 match p.format {
                     Some(Format::Image) => {
                         let take = (p.loops as usize).min(data.len() - i);
-                        let mut buf = Vec::with_capacity(take * 16);
-                        for &q in &data[i..i + take] {
-                            buf.extend_from_slice(&q.to_le_bytes());
+                        #[cfg(target_endian = "little")]
+                        // SAFETY: u128 has no padding and the byte view stays within the borrowed slice.
+                        gs.image(unsafe { std::slice::from_raw_parts(data[i..].as_ptr().cast(), take * 16) });
+                        #[cfg(target_endian = "big")]
+                        for q in &data[i..i + take] {
+                            gs.image(&q.to_le_bytes());
                         }
-                        gs.image(&buf);
                         p.loops -= take as u32;
                         i += take;
                         continue;

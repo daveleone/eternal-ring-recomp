@@ -14,7 +14,10 @@
 //! | 4        | `sceMcSeek`                                 |
 //! | 5        | `sceMcRead`                                 |
 //! | 6        | `sceMcWrite`                                |
+//! | 12       | `sceMcChdir`                                |
 //! | 13       | `sceMcGetDir`                               |
+//! | 14       | `sceMcSetFileInfo` (rename only)             |
+//! | 15       | `sceMcDelete`                               |
 //! | 16, 17   | `sceMcFormat`, `sceMcUnformat`              |
 
 use super::rpc::{Call, Reply};
@@ -32,6 +35,9 @@ const CLOSE: u32 = 3;
 const SEEK: u32 = 4;
 const READ: u32 = 5;
 const WRITE: u32 = 6;
+const CHDIR: u32 = 12;
+const SET_INFO: u32 = 14;
+const DELETE: u32 = 15;
 const GET_DIR: u32 = 13;
 const FORMAT: u32 = 16;
 const UNFORMAT: u32 = 17;
@@ -62,6 +68,8 @@ const ENTRIES_PER_CLUSTER: u64 = 2;
 const READ_ONLY: u32 = 0x1;
 const WRITE_ONLY: u32 = 0x2;
 const CREATE_DIR: u32 = 0x40;
+const APPEND: u32 = 0x100;
+const TRUNCATE: u32 = 0x400;
 const CREATE: u32 = 0x200;
 
 /// `sceMcTblGetDir.AttrFile` as on a formatted card.
@@ -147,6 +155,50 @@ impl Mc {
             }
             READ => self.read(mem, p),
             WRITE => self.write(mem, p),
+            CHDIR | DELETE | SET_INFO => {
+                let name = read_name(mem, p);
+                let table = mem.read32(p + named::TABLE);
+                let mode = mem.read32(p + named::MODE);
+                self.card_at(mem, p + named::PORT, p + named::SLOT).map_or(NO_CARD, |card| {
+                    let Some(path) = card.host_path(&name) else { return NO_ENTRY };
+                    match call.function {
+                        CHDIR if path.is_dir() => {
+                            card.cwd = path
+                                .strip_prefix(&card.root)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace(std::path::MAIN_SEPARATOR, "/");
+                            if table != 0 {
+                                mem.write_bytes(table, format!("/{}\0", card.cwd).as_bytes());
+                            }
+                            SUCCEED
+                        }
+                        CHDIR => NO_ENTRY,
+                        _ if !path.exists() => NO_ENTRY,
+                        _ if card.root.join(&card.cwd).starts_with(&path) => DENIED,
+                        DELETE => {
+                            let result = if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) };
+                            result.map_or(DENIED, |_| SUCCEED)
+                        }
+                        // sceMcRename sends SetFileInfo with the EntryName bit.
+                        SET_INFO if mode == 0x10 && table != 0 => {
+                            let bytes = mem.read_bytes(table.wrapping_add(32), 32);
+                            let Ok(new) = std::str::from_utf8(bytes.split(|&v| v == 0).next().unwrap()) else {
+                                return DENIED;
+                            };
+                            if new.is_empty() || new.contains('/') || matches!(new, "." | "..") || !valid_name(new) {
+                                return DENIED;
+                            }
+                            let target = path.with_file_name(new);
+                            if target.exists() {
+                                return DENIED;
+                            }
+                            fs::rename(path, target).map_or(DENIED, |_| SUCCEED)
+                        }
+                        _ => DENIED,
+                    }
+                })
+            }
             GET_DIR => self.get_dir(mem, p),
             FORMAT => self.card_at(mem, p + packet::PORT, p + packet::SLOT).map_or(NO_CARD, |c| c.format()),
             UNFORMAT => self.card_at(mem, p + packet::PORT, p + packet::SLOT).map_or(NO_CARD, |c| c.unformat()),
@@ -227,6 +279,7 @@ fn read_name(mem: &Memory, p: u32) -> String {
 #[derive(Debug)]
 pub struct Card {
     root: PathBuf,
+    cwd: String,
     /// Not reported by `sceMcGetInfo` yet: it says the card changed.
     new: bool,
     /// Indexed by file descriptor.
@@ -239,13 +292,13 @@ impl Card {
     /// The card in `dir`, created if missing.
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(Card { root: dir.to_path_buf(), new: true, files: Vec::new(), listing: Vec::new() })
+        Ok(Card { cwd: String::new(), root: dir.to_path_buf(), new: true, files: Vec::new(), listing: Vec::new() })
     }
 
-    /// The host path of a card path. Every path starts at the root, as the
-    /// game never changes directory; `..` stops there.
+    /// Relative names start in cwd. Parent traversal stops at the card root.
     fn host_path(&self, name: &str) -> Option<PathBuf> {
-        let mut parts = Vec::new();
+        let mut parts: Vec<_> =
+            if name.starts_with('/') { Vec::new() } else { self.cwd.split('/').filter(|s| !s.is_empty()).collect() };
         for part in name.split('/') {
             match part {
                 "" | "." => {}
@@ -256,7 +309,14 @@ impl Card {
                 _ => return None,
             }
         }
-        Some(parts.iter().fold(self.root.clone(), |path, part| path.join(part)))
+        let mut path = self.root.clone();
+        for part in parts {
+            path.push(part);
+            if path.is_symlink() {
+                return None;
+            }
+        }
+        Some(path)
     }
 
     fn open_file(&mut self, name: &str, mode: u32) -> i32 {
@@ -286,10 +346,18 @@ impl Card {
         let file = OpenOptions::new()
             .read(mode & READ_ONLY != 0)
             .write(mode & (WRITE_ONLY | CREATE) != 0)
+            .append(mode & APPEND != 0 && mode & WRITE_ONLY != 0)
+            .truncate(mode & TRUNCATE != 0 && mode & WRITE_ONLY != 0 && mode & APPEND == 0)
             .create(mode & CREATE != 0)
             .open(&path);
         match file {
             Ok(file) => {
+                // OpenOptions disallows combining append and truncate.
+                if mode & (APPEND | TRUNCATE | WRITE_ONLY) == (APPEND | TRUNCATE | WRITE_ONLY)
+                    && file.set_len(0).is_err()
+                {
+                    return DENIED;
+                }
                 if created {
                     eprintln!("[mc] created {name}");
                 }
@@ -343,7 +411,7 @@ impl Card {
     }
 
     /// A card that is a folder is always formatted, and formatting it keeps
-    /// the files: nothing here deletes saves.
+    /// the files: format never deletes saves.
     fn format(&mut self) -> i32 {
         eprintln!("[mc] format: the files in {} are kept", self.root.display());
         match fs::create_dir_all(&self.root) {
@@ -361,7 +429,7 @@ impl Card {
     /// last part may hold `*` and `?`. None if the directory is missing.
     fn list(&self, pattern: &str) -> Option<Vec<[u8; ENTRY_SIZE]>> {
         let (dir, wanted) = pattern.rsplit_once('/').unwrap_or(("", pattern));
-        let dir = self.host_path(dir)?;
+        let dir = self.host_path(if dir.is_empty() && pattern.starts_with('/') { "/" } else { dir })?;
         let mut names = vec![".".to_string(), "..".to_string()];
         let mut children: Vec<String> =
             fs::read_dir(&dir).ok()?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
@@ -534,6 +602,29 @@ mod tests {
         assert_eq!(get_info(&mut mc, &mut mem, 1), (NO_CARD, 0, 0, 0));
     }
 
+    #[test]
+    fn modify_save() {
+        let (mut mc, dir) = mc("modify");
+        let mut mem = Memory::new();
+        assert_eq!(named_call(&mut mc, &mut mem, OPEN, 0, "/save", CREATE_DIR), 0);
+        mem.write32(NAMED + named::TABLE, TABLE);
+        assert_eq!(named_call(&mut mc, &mut mem, CHDIR, 0, "save", 0), 0);
+        assert_eq!(mem.read_bytes(TABLE, 6), b"/save\0");
+        for (mode, data) in [(CREATE, "long"), (TRUNCATE, "a"), (APPEND, "b")] {
+            let fd = named_call(&mut mc, &mut mem, OPEN, 0, "old", mode | WRITE_ONLY);
+            assert!(fd >= 0);
+            let c = mc.card.as_mut().unwrap();
+            assert_eq!(c.write(fd as u32, data.as_bytes()), data.len() as i32);
+            c.close(fd as u32);
+        }
+        mem.write_bytes(TABLE + 32, b"new\0");
+        assert_eq!(named_call(&mut mc, &mut mem, SET_INFO, 0, "old", 0x10), 0);
+        assert_eq!(fs::read(dir.join("save/new")).unwrap(), b"ab");
+        assert_eq!(named_call(&mut mc, &mut mem, DELETE, 0, "new", 0), 0);
+        assert_eq!(named_call(&mut mc, &mut mem, DELETE, 0, "new", 0), NO_ENTRY);
+        assert_eq!(named_call(&mut mc, &mut mem, DELETE, 0, "/", 0), DENIED);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn files_round_trip() {
         let (mut mc, dir) = mc("files");

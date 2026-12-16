@@ -34,27 +34,39 @@ impl Entry {
 pub struct Disc {
     /// By LSN, which is also path order.
     entries: Vec<Entry>,
-    dir: PathBuf,
+    hosts: Vec<PathBuf>,
     /// The file last read from, kept open: reads come in runs from one file.
     open: RefCell<Option<(usize, File)>>,
 }
 
 impl Disc {
-    /// Every file under `dir`, recursively.
+    /// Merge the extracted disc with loose files from a sibling `mods/`
+    /// directory or `ER_MODS_DIR`. Paths are relative to each root and
+    /// case insensitive. Reopen the disc after changing files.
     pub fn open(dir: &Path) -> Result<Self> {
-        let mut paths = Vec::new();
+        let overrides =
+            std::env::var_os("ER_MODS_DIR").map(PathBuf::from).unwrap_or_else(|| dir.with_file_name("mods"));
+        Self::open_with_overrides(dir, &overrides)
+    }
+    fn open_with_overrides(dir: &Path, overrides: &Path) -> Result<Self> {
+        let mut paths = std::collections::BTreeMap::new();
         collect(dir, dir, &mut paths)?;
-        paths.sort();
+        // Merge by ISO name before assigning sectors, retaining actual host spelling.
+        if overrides.is_dir() {
+            collect(overrides, overrides, &mut paths)?;
+        }
+        let mut hosts = Vec::new();
         let mut entries = Vec::new();
         let mut lsn = FIRST_LSN;
-        for (path, size) in paths {
+        for (path, (host, size)) in paths {
+            hosts.push(host);
             let size = u32::try_from(size).with_context(|| format!("{path} is over 4 GB"))?;
             let entry = Entry { path, lsn, size };
             lsn += entry.sectors().max(1);
             entries.push(entry);
         }
         ensure!(!entries.is_empty(), "no game files in {}", dir.display());
-        Ok(Disc { entries, dir: dir.to_path_buf(), open: RefCell::new(None) })
+        Ok(Disc { entries, hosts, open: RefCell::new(None) })
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -105,8 +117,8 @@ impl Disc {
     fn read_file(&self, index: usize, offset: u64, out: &mut [u8]) -> Result<()> {
         let mut open = self.open.borrow_mut();
         if open.as_ref().is_none_or(|(i, _)| *i != index) {
-            let host = self.dir.join(self.entries[index].path.replace('\\', std::path::MAIN_SEPARATOR_STR));
-            *open = Some((index, File::open(&host).with_context(|| format!("opening {}", host.display()))?));
+            let host = &self.hosts[index];
+            *open = Some((index, File::open(host).with_context(|| format!("opening {}", host.display()))?));
         }
         let (_, file) = open.as_mut().unwrap();
         file.seek(SeekFrom::Start(offset))?;
@@ -115,7 +127,7 @@ impl Disc {
     }
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<()> {
+fn collect(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (PathBuf, u64)>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -123,7 +135,7 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<()> 
             collect(root, &path, out)?;
         } else {
             let relative = path.strip_prefix(root)?.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "\\");
-            out.push((relative.to_ascii_uppercase(), entry.metadata()?.len()));
+            out.insert(relative.to_ascii_uppercase(), (path, entry.metadata()?.len()));
         }
     }
     Ok(())
@@ -140,9 +152,28 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.join("SUB")).unwrap();
         std::fs::write(dir.join("A.BIN"), [1u8; 3000]).unwrap();
         std::fs::write(dir.join("SUB").join("B.BIN"), [2u8; 2048]).unwrap();
-        Disc::open(&dir).unwrap()
+        Disc::open_with_overrides(&dir, &dir.join("absent")).unwrap()
     }
 
+    #[test]
+    fn loose_override_applies_to_names_and_sectors() {
+        let root = std::env::temp_dir().join(format!("er-mod-test-{}", std::process::id()));
+        let data = root.join("game");
+        let mods = root.join("mods");
+        for d in [&data, &mods] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(data.join("ERDATA.BIN"), b"base").unwrap();
+        std::fs::write(mods.join("erdata.bin"), b"mod").unwrap();
+        let disc = Disc::open_with_overrides(&data, &mods).unwrap();
+        assert_eq!(disc.entries().len(), 1);
+        assert_eq!(disc.file("ERDATA.BIN;1").unwrap().unwrap(), b"mod");
+        let mut bytes = [0; 4];
+        disc.read(FIRST_LSN, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"mod\0");
+        drop(disc);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn files_get_consecutive_sectors_in_path_order() {
         let disc = sample("layout");

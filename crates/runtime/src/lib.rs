@@ -25,6 +25,7 @@ pub mod player;
 pub mod prompts;
 mod registers;
 pub mod sif;
+pub mod symbols;
 pub mod tty;
 pub mod video;
 pub mod vif;
@@ -159,6 +160,7 @@ pub struct Runtime {
     funcs: Vec<FuncEntry>,
     /// By index in the generated hook table.
     hooks: Vec<hooks::Hook>,
+    hot_hooks: Vec<bool>,
     pub kernel: kernel::Kernel,
     pub intc: intc::Intc,
     pub video: video::Video,
@@ -213,6 +215,21 @@ impl Runtime {
     pub fn new(funcs: &[FuncEntry], hooks: &[(u32, &str)], boot_path: &str) -> Result<Self> {
         let mut funcs = funcs.to_vec();
         funcs.sort_by_key(|f| f.addr);
+        let hot_hooks = hooks
+            .iter()
+            .map(|&(_, name)| {
+                matches!(
+                    name,
+                    "frustum_cull_map"
+                        | "frustum_cull_prop"
+                        | "frustum_cull_object"
+                        | "ui_emitter_enter"
+                        | "vu1_kick_lit"
+                        | "vu1_kick_basic"
+                        | "vu1_kick_view"
+                )
+            })
+            .collect();
         let hooks = hooks
             .iter()
             .map(|&(addr, name)| {
@@ -225,6 +242,7 @@ impl Runtime {
             mem: Memory::new(),
             funcs,
             hooks,
+            hot_hooks,
             kernel: kernel::Kernel::new(boot_path),
             intc: intc::Intc::default(),
             video: video::Video::default(),

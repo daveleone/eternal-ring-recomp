@@ -131,6 +131,12 @@ pub unsafe extern "C" fn rt_call_indirect(ctx: *mut Ctx, addr: u32) {
 /// Called only from generated code with a valid context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_hook(ctx: *mut Ctx, index: u32) {
+    // These before-hooks only inspect or update draw state and never queue guest work.
+    if unsafe { rt(ctx) }.hot_hooks.get(index as usize) == Some(&true) {
+        let rt = unsafe { rt(ctx) };
+        rt.hooks[index as usize](unsafe { &mut *ctx }, rt);
+        return;
+    }
     unsafe { take_interrupts(ctx) };
     let rt = unsafe { rt(ctx) };
     let hook = rt.hook(index).unwrap_or_else(|| fatal(format_args!("no hook number {index}")));
@@ -355,7 +361,7 @@ mod tests {
     fn runtime() -> Runtime {
         let funcs = [FuncEntry { addr: HANDLER, func: handler }];
         let mut rt = Runtime::new(&funcs, &[], "").unwrap();
-        rt.started -= Duration::from_millis(17);
+        rt.started = std::time::Instant::now() - Duration::from_millis(17);
         rt
     }
 

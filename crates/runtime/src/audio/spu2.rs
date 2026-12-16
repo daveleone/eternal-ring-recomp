@@ -481,6 +481,9 @@ impl Spu2 {
     fn keys(&mut self, core: usize) {
         let kon = std::mem::take(&mut self.cores[core].kon);
         let koff = std::mem::take(&mut self.cores[core].koff);
+        if kon | koff == 0 {
+            return;
+        }
         self.cores[core].endx &= !kon;
         for (v, voice) in self.cores[core].voices.iter_mut().enumerate() {
             if kon >> v & 1 != 0 {
