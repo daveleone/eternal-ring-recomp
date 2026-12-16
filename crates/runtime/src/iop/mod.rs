@@ -77,6 +77,8 @@ pub struct Iop {
     reply: Option<u32>,
     /// IOP cycles since it started.
     now: u64,
+    /// Wall-clock target at the last vblank, including time spent in RPCs.
+    vblank_cycle: u64,
     /// IOP cycle up to which the SPU2 has been stepped.
     spu2_cycle: u64,
     /// Modules' SIF DMA to the EE: address, data.
@@ -151,6 +153,7 @@ impl Default for Iop {
             started: None,
             reply: None,
             now: 0,
+            vblank_cycle: 0,
             spu2_cycle: 0,
             ee_writes: Vec::new(),
             dma_id: 0,
@@ -167,6 +170,15 @@ impl Default for Iop {
 }
 
 impl Iop {
+    /// Synchronous calls and module startup already advance the IOP and
+    /// produce audio between blanks. Charge those cycles against elapsed
+    /// time instead of synthesizing them again. Limit catch-up after a very
+    /// long blocking call so timers cannot remain frozen indefinitely.
+    pub(crate) fn run_vblank(&mut self, elapsed: u64) {
+        self.vblank_cycle = (self.vblank_cycle + elapsed).max(self.now.saturating_sub(CLOCK_HZ / 2));
+        self.run(self.vblank_cycle.saturating_sub(self.now));
+    }
+
     /// Runs the IOP for `cycles` of its clock.
     pub fn run(&mut self, cycles: u64) {
         let until = self.now + cycles;
@@ -191,6 +203,23 @@ impl Iop {
             .collect();
         let d = &mut self.debug;
         let failed = d.last_failed.map_or(String::new(), |(s, f)| format!(" last_failed=0x{s:X}#{f}"));
+        let ring_info = match &self.audio {
+            Some(a) => {
+                let s = a.take_stats();
+                format!(
+                    "{}({}..{}) und={}/{} evict={}/{} skew={:+}ppm",
+                    a.len(),
+                    s.min_ring,
+                    s.max_ring,
+                    s.underrun_events,
+                    s.underrun_frames,
+                    s.eviction_events,
+                    s.evicted_frames,
+                    s.skew_ppm,
+                )
+            }
+            None => "0".into(),
+        };
         let line = format!(
             "[audio] rpc ok={} timeout={} busy={}{failed} cd={}/{}err | {} | host_ring={} | threads {}",
             d.rpc_ok,
@@ -199,7 +228,7 @@ impl Iop {
             d.cd_reads,
             d.cd_errors,
             self.mem.spu2.debug_summary(),
-            self.audio.as_ref().map_or(0, |a| a.len()),
+            ring_info,
             threads.join(" "),
         );
         let d = &mut self.debug;
@@ -263,6 +292,18 @@ impl Iop {
         if let Some(buffer) = &self.audio
             && !self.pending_audio.is_empty()
         {
+            // Boot and sound-bank init can run hundreds of milliseconds of
+            // silent IOP RPCs in a single frame; drop excess pure silence once
+            // already well ahead of wall time instead of flooding the ring.
+            // Credit only the dropped samples to `vblank_cycle` so any earlier
+            // non-silent audio still waits for real time to catch up.
+            let silence_lead = CLOCK_HZ / 10;
+            if self.now > self.vblank_cycle + silence_lead && self.pending_audio.iter().all(|&s| s == [0, 0]) {
+                let dropped = self.pending_audio.len() as u64 * SPU2_CYCLES_PER_SAMPLE;
+                self.vblank_cycle = (self.vblank_cycle + dropped).min(self.now);
+                self.pending_audio.clear();
+                return;
+            }
             buffer.push(&self.pending_audio);
             self.pending_audio.clear();
         }
@@ -386,6 +427,15 @@ impl Iop {
         // Threads it started get going, so its RPC servers are there when
         // the game binds them.
         self.run_until(self.now + SETTLE, Iop::idle);
+        // Boot-time module initialization synthesizes silent settle cycles
+        // before the game starts playing; drop pure silence so the host ring
+        // does not start pre-filled with stale latency.
+        if self.pending_audio.iter().all(|&s| s == [0, 0]) {
+            self.pending_audio.clear();
+            self.vblank_cycle = self.vblank_cycle.max(self.now);
+        } else {
+            self.flush_audio();
+        }
         Ok(id)
     }
 
@@ -486,6 +536,45 @@ impl Iop {
 mod tests {
     use super::*;
     use formats::irx::testing::build;
+
+    #[test]
+    fn vblank_counts_audio_rendered_between_blanks_once() {
+        let mut iop = Iop::default();
+        let audio = Arc::new(AudioBuffer::default());
+        iop.set_audio_buffer(audio.clone());
+        let tick = CLOCK_HZ / 60;
+        iop.run_vblank(tick);
+        iop.run(tick / 4);
+        iop.run_vblank(tick);
+        assert_eq!(audio.len(), 1600);
+        iop.run(tick + tick / 2);
+        iop.run_vblank(tick);
+        iop.run_vblank(tick);
+        assert_eq!(audio.len(), 3200);
+    }
+
+    #[test]
+    fn dropping_silent_burst_preserves_debt_for_earlier_audio() {
+        let mut iop = Iop::default();
+        let audio = Arc::new(AudioBuffer::default());
+        iop.set_audio_buffer(audio.clone());
+        let burst = CLOCK_HZ / 4; // 250 ms = 12,000 samples
+        iop.pending_audio.resize(12_000, [1000, -1000]);
+        iop.now = burst;
+        iop.spu2_cycle = burst;
+        iop.flush_audio();
+        assert_eq!(audio.len(), 12_000);
+        // A subsequent tiny silent RPC must only credit its own dropped samples,
+        // never forgiving the 250 ms of non-silent audio already queued.
+        iop.pending_audio.resize(10, [0, 0]);
+        iop.now += 10 * SPU2_CYCLES_PER_SAMPLE;
+        iop.spu2_cycle = iop.now;
+        iop.flush_audio();
+        assert_eq!(audio.len(), 12_000);
+        // Next vblank advances vblank_cycle by 1/60 s, still behind `now`, so no extra samples.
+        iop.run_vblank(CLOCK_HZ / 60);
+        assert_eq!(audio.len(), 12_000);
+    }
 
     const V0: u32 = 2;
     const A0: u32 = 4;
