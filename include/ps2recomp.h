@@ -6,6 +6,11 @@
 #include <string.h>
 #include "ps2ctx.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define restrict __restrict
+#define __builtin_unreachable() __assume(0)
+#endif
+
 #define PS2_RAM_SIZE 0x02000000u
 
 /* ---- Runtime entry points (Rust) ----
@@ -138,45 +143,59 @@ PS2_EXPORT const GameCodeInfo *gamecode_init(const RtApi *api);
 #define SET_GPR32(ctx, r, v) ((ctx)->gpr[(r)].lo = SEXT32(v))
 
 /* ---- Memory ----
- * Fast path: plain physical RAM below 32 MB is accessed directly.
- * Everything else (KSEG mirrors, scratchpad, hardware) goes to the runtime. */
-#define DEFINE_MEM(bits)                                                          \
-    static inline uint##bits##_t MEM_READ##bits(Ctx *ctx, uint32_t a) {           \
-        if (a < PS2_RAM_SIZE) {                                                   \
-            uint##bits##_t v;                                                     \
-            memcpy(&v, ctx->ram + a, sizeof v);                                   \
-            return v;                                                             \
-        }                                                                         \
-        return rt_read##bits(ctx, a);                                             \
-    }                                                                             \
-    static inline void MEM_WRITE##bits(Ctx *ctx, uint32_t a, uint##bits##_t v) {  \
-        if (a < PS2_RAM_SIZE) {                                                   \
-            memcpy(ctx->ram + a, &v, sizeof v);                                   \
-            return;                                                               \
-        }                                                                         \
-        rt_write##bits(ctx, a, v);                                                \
+ * Use byte pointers and memcpy for unaligned accesses. Cross-region
+ * transfers stay with the runtime, with the original virtual address. */
+/* VU0 memories are shared by all translation units of one game library. */
+extern uint32_t ps2_vu0_data[256][4];
+extern uint64_t ps2_vu0_code[512];
+
+static inline uint8_t *ps2_direct(Ctx *ctx, uint32_t a, size_t width) {
+    if (width > 16) return NULL;
+    if ((a & 0xC0000000u) == 0x80000000u) a &= 0x1FFFFFFFu;
+    if (a <= PS2_RAM_SIZE - width) return ctx->ram + a;
+    uint32_t offset = a - 0x70000000u;
+    if (offset <= 0x4000u - width && ctx->scratchpad) return ctx->scratchpad + offset;
+#ifdef PS2_GENERATED
+    if (a - 0x11000000u <= 4096u - width) return (uint8_t *)ps2_vu0_code + (a - 0x11000000u);
+    if (a - 0x11004000u <= 4096u - width) return (uint8_t *)ps2_vu0_data + (a - 0x11004000u);
+#endif
+    return NULL;
+}
+
+/* The runtime's fixed-width helpers require a contiguous backing slice. */
+static inline int ps2_crosses_region(uint32_t a, size_t width) {
+    if ((a >> 28) == 7) return (a & 0x3FFFu) > 0x4000u - width;
+    uint32_t p = a & 0x1FFFFFFFu;
+    return p < PS2_RAM_SIZE && p > PS2_RAM_SIZE - width;
+}
+
+#define DEFINE_MEM(bits, type, slow_read, slow_write)                         \
+    static inline type MEM_READ##bits(Ctx *ctx, uint32_t a) {                 \
+        type v;                                                               \
+        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                          \
+        if (ptr) memcpy(&v, ptr, sizeof v);                                   \
+        else if (ps2_crosses_region(a, sizeof v)) {                           \
+            for (unsigned i = 0; i < sizeof v; ++i)                           \
+                ((uint8_t *)&v)[i] = rt_read8(ctx, a + i);                    \
+        } else { slow_read; }                                                 \
+        return v;                                                             \
+    }                                                                         \
+    static inline void MEM_WRITE##bits(Ctx *ctx, uint32_t a, type v) {        \
+        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                          \
+        if (ptr) memcpy(ptr, &v, sizeof v);                                   \
+        else if (ps2_crosses_region(a, sizeof v)) {                           \
+            for (unsigned i = 0; i < sizeof v; ++i)                           \
+                rt_write8(ctx, a + i, ((const uint8_t *)&v)[i]);              \
+        } else { slow_write; }                                                \
     }
-DEFINE_MEM(8)
-DEFINE_MEM(16)
-DEFINE_MEM(32)
-DEFINE_MEM(64)
+#define DEFINE_SCALAR(bits) DEFINE_MEM(bits, uint##bits##_t, v = rt_read##bits(ctx, a), rt_write##bits(ctx, a, v))
+DEFINE_SCALAR(8)
+DEFINE_SCALAR(16)
+DEFINE_SCALAR(32)
+DEFINE_SCALAR(64)
+DEFINE_MEM(128, U128, rt_read128(ctx, a, &v), rt_write128(ctx, a, &v))
+#undef DEFINE_SCALAR
 #undef DEFINE_MEM
-
-static inline U128 MEM_READ128(Ctx *ctx, uint32_t a) {
-    U128 v;
-    if (a < PS2_RAM_SIZE)
-        memcpy(&v, ctx->ram + a, sizeof v);
-    else
-        rt_read128(ctx, a, &v);
-    return v;
-}
-
-static inline void MEM_WRITE128(Ctx *ctx, uint32_t a, U128 v) {
-    if (a < PS2_RAM_SIZE)
-        memcpy(ctx->ram + a, &v, sizeof v);
-    else
-        rt_write128(ctx, a, &v);
-}
 
 /* ---- COP0 ----
  * Registers live in ctx->cop0. EI/DI only flip Status.EIE (privilege is not
@@ -374,16 +393,15 @@ static inline float ps2_fpu_operand(float f) {
  * when they do not happen. */
 static inline float ps2_fpu_result(Ctx *ctx, float f, int flags) {
     uint32_t u = ps2_f2u(f);
-    if ((u & ~FPU_SIGN) == FPU_EXPONENT) {
+    if (flags) ctx->fcr31 &= ~(FCR31_I | FCR31_D | FCR31_U | FCR31_O);
+    if ((u & FPU_EXPONENT) == FPU_EXPONENT) {
         if (flags) ctx->fcr31 |= FCR31_O | FCR31_SO;
         return ps2_u2f((u & FPU_SIGN) | FPU_MAX);
     }
-    if (flags) ctx->fcr31 &= ~FCR31_O;
     if ((u & FPU_EXPONENT) == 0 && (u & ~(FPU_SIGN | FPU_EXPONENT)) != 0) {
         if (flags) ctx->fcr31 |= FCR31_U | FCR31_SU;
         return ps2_u2f(u & FPU_SIGN);
     }
-    if (flags) ctx->fcr31 &= ~FCR31_U;
     return f;
 }
 
@@ -423,6 +441,7 @@ static inline float ps2_msuba_s(Ctx *ctx, float a, float b) {
 
 /* A zero or denormal divisor gives +/-FLT_MAX and sets D, or I for 0/0. */
 static inline float ps2_div_s(Ctx *ctx, float a, float b) {
+    ctx->fcr31 &= ~(FCR31_I | FCR31_D);
     uint32_t n = ps2_f2u(a), d = ps2_f2u(b);
     if ((d & FPU_EXPONENT) == 0) {
         ctx->fcr31 |= (n & FPU_EXPONENT) == 0 ? FCR31_I | FCR31_SI : FCR31_D | FCR31_SD;
@@ -435,7 +454,7 @@ static inline float ps2_div_s(Ctx *ctx, float a, float b) {
 static inline float ps2_sqrt_s(Ctx *ctx, float f) {
     uint32_t u = ps2_f2u(f);
     ctx->fcr31 &= ~(FCR31_I | FCR31_D);
-    if (u & FPU_SIGN) ctx->fcr31 |= FCR31_I | FCR31_SI;
+    if ((u & FPU_SIGN) && (u & ~FPU_SIGN)) ctx->fcr31 |= FCR31_I | FCR31_SI;
     if ((u & FPU_EXPONENT) == 0) return 0.0f;
     return sqrtf(fabsf(ps2_fpu_operand(f)));
 }
@@ -444,7 +463,7 @@ static inline float ps2_sqrt_s(Ctx *ctx, float f) {
 static inline float ps2_rsqrt_s(Ctx *ctx, float a, float b) {
     uint32_t n = ps2_f2u(a), d = ps2_f2u(b);
     ctx->fcr31 &= ~(FCR31_I | FCR31_D);
-    if (d & FPU_SIGN) ctx->fcr31 |= FCR31_I | FCR31_SI;
+    if ((d & FPU_SIGN) && (d & ~FPU_SIGN)) ctx->fcr31 |= FCR31_I | FCR31_SI;
     if ((d & FPU_EXPONENT) == 0) {
         ctx->fcr31 |= (n & FPU_EXPONENT) == 0 ? FCR31_I | FCR31_SI : FCR31_D | FCR31_SD;
         return ps2_u2f((n & FPU_SIGN) | FPU_MAX);
@@ -533,6 +552,9 @@ static inline uint32_t ps2_read_fcr31(const Ctx *ctx) {
  * the host are both little-endian). Each helper is named after its
  * instruction and takes rs before rt. Semantics follow the EE Core
  * Instruction Set Manual; results it leaves undefined are left unchanged. */
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(PS2_SCALAR)
+#define PS2_SIMD 1
+typedef float PS2_F4 __attribute__((vector_size(16)));
 typedef uint64_t PS2_UD __attribute__((vector_size(16)));
 typedef int64_t  PS2_SD __attribute__((vector_size(16)));
 typedef uint32_t PS2_UW __attribute__((vector_size(16)));
@@ -542,6 +564,25 @@ typedef int16_t  PS2_SH __attribute__((vector_size(16)));
 typedef uint8_t  PS2_UB __attribute__((vector_size(16)));
 typedef int8_t   PS2_SB __attribute__((vector_size(16)));
 
+#else
+#define PS2_SIMD 0
+typedef uint64_t PS2_UD[16 / sizeof(uint64_t)];
+typedef int64_t PS2_SD[16 / sizeof(int64_t)];
+typedef uint32_t PS2_UW[16 / sizeof(uint32_t)];
+typedef int32_t PS2_SW[16 / sizeof(int32_t)];
+typedef uint16_t PS2_UH[16 / sizeof(uint16_t)];
+typedef int16_t PS2_SH[16 / sizeof(int16_t)];
+typedef uint8_t PS2_UB[16 / sizeof(uint8_t)];
+typedef int8_t PS2_SB[16 / sizeof(int8_t)];
+#endif
+typedef uint64_t PS2_lane_ud;
+typedef int64_t PS2_lane_sd;
+typedef uint32_t PS2_lane_uw;
+typedef int32_t PS2_lane_sw;
+typedef uint16_t PS2_lane_uh;
+typedef int16_t PS2_lane_sh;
+typedef uint8_t PS2_lane_ub;
+typedef int8_t PS2_lane_sb;
 typedef union PS2Lanes {
     U128 q;
     PS2_UD ud;
@@ -563,7 +604,7 @@ static inline int64_t ps2_clamp(int64_t v, int64_t min, int64_t max) {
     static inline U128 ps2_##name(U128 rs, U128 rt) {                           \
         PS2Lanes s = {rs}, t = {rt}, d;                                         \
         for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
-            __typeof__(d.lane[0]) a = s.lane[i], b = t.lane[i];                 \
+            PS2_lane_##lane a = s.lane[i], b = t.lane[i];                       \
             d.lane[i] = (expr);                                                 \
         }                                                                       \
         return d.q;                                                             \
@@ -574,46 +615,87 @@ static inline int64_t ps2_clamp(int64_t v, int64_t min, int64_t max) {
     static inline U128 ps2_##name(U128 rt) {                                    \
         PS2Lanes t = {rt}, d;                                                   \
         for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
-            __typeof__(d.lane[0]) a = t.lane[i];                                \
+            PS2_lane_##lane a = t.lane[i];                                      \
             d.lane[i] = (expr);                                                 \
         }                                                                       \
         return d.q;                                                             \
     }
 
 /* rd = lanes picked by index: rt's lanes come first, then rs's. */
+#if PS2_SIMD
+#define PS2_PICK(dst, x, y, ...) ((dst) = __builtin_shufflevector(x, y, __VA_ARGS__))
+#define PS2_WRAP(name, lane, expr)                            \
+    static inline U128 ps2_##name(U128 rs, U128 rt) {         \
+        PS2Lanes a = {rs}, b = {rt}, d;                       \
+        d.lane = a.lane expr b.lane;                          \
+        return d.q;                                            \
+    }
+#else
+#define PS2_PICK(dst, x, y, ...) do {                         \
+    const unsigned idx[] = {__VA_ARGS__};                     \
+    const unsigned n = sizeof(idx) / sizeof(idx[0]);          \
+    unsigned char tmp[16];                                    \
+    for (unsigned j = 0; j < n; ++j)                          \
+        memcpy(tmp + j * sizeof((x)[0]),                      \
+            idx[j] < n ? &(x)[idx[j]] : &(y)[idx[j] - n], sizeof((x)[0])); \
+    memcpy(dst, tmp, sizeof tmp);                              \
+} while (0)
+#define PS2_WRAP(name, lane, op) PS2_LANEWISE(name, lane, a op b)
+#endif
+
 #define PS2_SHUFFLE(name, lane, ...)                                            \
     static inline U128 ps2_##name(U128 rs, U128 rt) {                           \
         PS2Lanes s = {rs}, t = {rt}, d;                                         \
-        d.lane = __builtin_shufflevector(t.lane, s.lane, __VA_ARGS__);          \
+        PS2_PICK(d.lane, t.lane, s.lane, __VA_ARGS__);                          \
         return d.q;                                                             \
     }
 
 #define PS2_SHUFFLE_RT(name, lane, ...)                                         \
     static inline U128 ps2_##name(U128 rt) {                                    \
         PS2Lanes t = {rt}, d;                                                   \
-        d.lane = __builtin_shufflevector(t.lane, t.lane, __VA_ARGS__);          \
+        PS2_PICK(d.lane, t.lane, t.lane, __VA_ARGS__);                          \
         return d.q;                                                             \
     }
 
 /* Arithmetic wraps unless saturating (S: signed, U: unsigned). */
-PS2_LANEWISE(paddw, uw, a + b)
-PS2_LANEWISE(psubw, uw, a - b)
-PS2_LANEWISE(paddh, uh, a + b)
-PS2_LANEWISE(psubh, uh, a - b)
-PS2_LANEWISE(paddb, ub, a + b)
-PS2_LANEWISE(psubb, ub, a - b)
+PS2_WRAP(paddw, uw, +)
+PS2_WRAP(psubw, uw, -)
+PS2_WRAP(paddh, uh, +)
+PS2_WRAP(psubh, uh, -)
+PS2_WRAP(paddb, ub, +)
+PS2_WRAP(psubb, ub, -)
 PS2_LANEWISE(paddsw, sw, ps2_clamp((int64_t)a + b, INT32_MIN, INT32_MAX))
 PS2_LANEWISE(psubsw, sw, ps2_clamp((int64_t)a - b, INT32_MIN, INT32_MAX))
 PS2_LANEWISE(paddsh, sh, ps2_clamp(a + b, INT16_MIN, INT16_MAX))
 PS2_LANEWISE(psubsh, sh, ps2_clamp(a - b, INT16_MIN, INT16_MAX))
 PS2_LANEWISE(paddsb, sb, ps2_clamp(a + b, INT8_MIN, INT8_MAX))
 PS2_LANEWISE(psubsb, sb, ps2_clamp(a - b, INT8_MIN, INT8_MAX))
+#if PS2_SIMD
+/* A carry fills the sum with ones; a borrow clears the difference. */
+#define PS2_UNSIGNED_SAT(suffix, lane, type)                                    \
+    static inline U128 ps2_paddu##suffix(U128 rs, U128 rt) {                    \
+        PS2Lanes a = {rs}, b = {rt}, d;                                        \
+        d.lane = a.lane + b.lane;                                             \
+        d.lane |= (type)(d.lane < a.lane);                                    \
+        return d.q;                                                            \
+    }                                                                          \
+    static inline U128 ps2_psubu##suffix(U128 rs, U128 rt) {                    \
+        PS2Lanes a = {rs}, b = {rt}, d;                                        \
+        d.lane = (a.lane - b.lane) & (type)(a.lane >= b.lane);                 \
+        return d.q;                                                            \
+    }
+PS2_UNSIGNED_SAT(w, uw, PS2_UW)
+PS2_UNSIGNED_SAT(h, uh, PS2_UH)
+PS2_UNSIGNED_SAT(b, ub, PS2_UB)
+#undef PS2_UNSIGNED_SAT
+#else
 PS2_LANEWISE(padduw, uw, ps2_clamp((int64_t)a + b, 0, UINT32_MAX))
 PS2_LANEWISE(psubuw, uw, ps2_clamp((int64_t)a - b, 0, UINT32_MAX))
 PS2_LANEWISE(padduh, uh, ps2_clamp(a + b, 0, UINT16_MAX))
 PS2_LANEWISE(psubuh, uh, ps2_clamp(a - b, 0, UINT16_MAX))
 PS2_LANEWISE(paddub, ub, ps2_clamp(a + b, 0, UINT8_MAX))
 PS2_LANEWISE(psubub, ub, ps2_clamp(a - b, 0, UINT8_MAX))
+#endif
 
 /* Comparisons set every bit of the lane when true. */
 PS2_LANEWISE(pcgtw, sw, a > b ? -1 : 0)
@@ -675,7 +757,7 @@ PS2_SHUFFLE_RT(pcpyh, uh, 0, 0, 0, 0, 4, 4, 4, 4)
         PS2Lanes t = {rt}, d;                                                   \
         sa &= (bits) - 1;                                                       \
         for (unsigned i = 0; i < sizeof d.lane / sizeof d.lane[0]; i++) {      \
-            __typeof__(d.lane[0]) a = t.lane[i];                                \
+            PS2_lane_##lane a = t.lane[i];                                      \
             d.lane[i] = (expr);                                                 \
         }                                                                       \
         return d.q;                                                             \
@@ -713,7 +795,14 @@ PS2_VARIABLE_SHIFT(psravw, (int32_t)v >> n)
  * low doubleword. */
 static inline uint32_t ps2_leading_sign_bits(uint32_t w) {
     w ^= (uint32_t)((int32_t)w >> 31);
-    return w == 0 ? 31u : (uint32_t)__builtin_clz(w) - 1;
+    if (!w) return 31u;
+#if defined(__clang__) || defined(__GNUC__)
+    return (uint32_t)__builtin_clz(w) - 1;
+#else
+    unsigned n = 0;
+    while (!(w & 0x40000000u)) { w <<= 1; ++n; }
+    return n;
+#endif
 }
 
 static inline uint64_t ps2_plzcw(uint64_t rs) {
@@ -733,19 +822,19 @@ static inline U128 ps2_qfsrv(const Ctx *ctx, U128 rs, U128 rt) {
 /* PMFHL: HI and LO interleaved, in one of five formats. */
 static inline U128 ps2_pmfhl_lw(const Ctx *ctx) {
     PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
-    d.uw = __builtin_shufflevector(lo.uw, hi.uw, 0, 4, 2, 6);
+    PS2_PICK(d.uw, lo.uw, hi.uw, 0, 4, 2, 6);
     return d.q;
 }
 
 static inline U128 ps2_pmfhl_uw(const Ctx *ctx) {
     PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
-    d.uw = __builtin_shufflevector(lo.uw, hi.uw, 1, 5, 3, 7);
+    PS2_PICK(d.uw, lo.uw, hi.uw, 1, 5, 3, 7);
     return d.q;
 }
 
 static inline U128 ps2_pmfhl_lh(const Ctx *ctx) {
     PS2Lanes hi = {ctx->hi}, lo = {ctx->lo}, d;
-    d.uh = __builtin_shufflevector(lo.uh, hi.uh, 0, 2, 8, 10, 4, 6, 12, 14);
+    PS2_PICK(d.uh, lo.uh, hi.uh, 0, 2, 8, 10, 4, 6, 12, 14);
     return d.q;
 }
 
@@ -769,8 +858,8 @@ static inline U128 ps2_pmfhl_sh(const Ctx *ctx) {
 /* LO words 0 and 2 and HI words 0 and 2 from rs words 0, 2, 1 and 3. */
 static inline void ps2_pmthl_lw(Ctx *ctx, U128 rs) {
     PS2Lanes s = {rs}, hi = {ctx->hi}, lo = {ctx->lo};
-    lo.uw = __builtin_shufflevector(lo.uw, s.uw, 4, 1, 6, 3);
-    hi.uw = __builtin_shufflevector(hi.uw, s.uw, 5, 1, 7, 3);
+    PS2_PICK(lo.uw, lo.uw, s.uw, 4, 1, 6, 3);
+    PS2_PICK(hi.uw, hi.uw, s.uw, 5, 1, 7, 3);
     ctx->hi = hi.q;
     ctx->lo = lo.q;
 }
@@ -857,6 +946,17 @@ static inline U128 ps2_halfword_pairs(Ctx *ctx, U128 rs, U128 rt, int subtract) 
 
 static inline U128 ps2_phmadh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 0); }
 static inline U128 ps2_phmsbh(Ctx *ctx, U128 rs, U128 rt) { return ps2_halfword_pairs(ctx, rs, rt, 1); }
+
+static inline void ps2_vu0_transfer(Ctx *ctx, unsigned vi, unsigned vf, unsigned mask, int store) {
+    unsigned addr = vi ? ctx->vi[vi] : 0;
+    uint32_t *data = ps2_vu0_data[addr & 255];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(mask & (8u >> i))) continue;
+        if (store) data[i] = ps2_f2u(ctx->vf[vf][i]);
+        else if (vf) ctx->vf[vf][i] = ps2_u2f(data[i]);
+    }
+    if (vi) ctx->vi[vi] = (addr + 1) & 0xFFFFu;
+}
 
 /* ---- VU0 macro mode (COP2) ----
  * The EE runs VU0 instructions one at a time as coprocessor 2. A VF register
@@ -957,6 +1057,26 @@ static inline void ps2_vu_set_mac(Ctx *ctx, uint32_t mac) {
 static inline void ps2_vu_fmac(Ctx *ctx, float *dest, unsigned mask, int op, PS2Vec s, PS2Vec t) {
     PS2Vec r = {{0}};
     uint32_t mac = 0;
+#if PS2_SIMD
+    PS2_F4 a, b, acc, result;
+    for (unsigned i = 0; i < 4; ++i) {
+        a[i] = ps2_fpu_operand(s.f[i]);
+        b[i] = ps2_fpu_operand(t.f[i]);
+        acc[i] = ps2_fpu_operand(ctx->vu_acc[i]);
+    }
+    switch (op) {
+    case PS2_VU_ADD: result = a + b; break;
+    case PS2_VU_SUB: result = a - b; break;
+    case PS2_VU_MUL: result = a * b; break;
+    default: {
+        PS2_F4 product = a * b;
+        result = op == PS2_VU_MADD ? acc + product : acc - product;
+    }
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(mask & (8u >> i))) continue;
+        float f = result[i];
+#else
     for (unsigned i = 0; i < 4; i++) {
         if (!(mask & (8u >> i))) continue;
         float a = ps2_fpu_operand(s.f[i]), b = ps2_fpu_operand(t.f[i]), f;
@@ -971,6 +1091,7 @@ static inline void ps2_vu_fmac(Ctx *ctx, float *dest, unsigned mask, int op, PS2
             f = op == PS2_VU_MADD ? acc + product : acc - product;
         }
         }
+#endif
         r.f[i] = ps2_vu_result(&mac, i, f);
     }
     ps2_vu_store(dest, mask, r);
@@ -1050,4 +1171,41 @@ static inline void ps2_vu_rsqrt(Ctx *ctx, float fs, float ft) {
     if (d < 0.0f) ps2_vu_flag(ctx, VU_STATUS_I);
     float root = sqrtf(fabsf(d));
     ctx->vu_q = ps2_fpu_operand(n / root);
+}
+
+/* VU0 calls start at a pair address in CMSAR0. Execute straight-line FMAC
+ * programs synchronously. Reject unsupported pairs before changing state. */
+static inline void ps2_vcall(Ctx *ctx, unsigned pc) {
+    int ending = 0;
+    for (unsigned left = 512; left; --left, ++pc) {
+        uint64_t pair = ps2_vu0_code[pc & 511];
+        uint32_t upper = (uint32_t)(pair >> 32), lower = (uint32_t)pair;
+        unsigned fd = (upper >> 6) & 31, fs = (upper >> 11) & 31, ft = (upper >> 16) & 31;
+        unsigned op = upper & 63, mask = (upper >> 21) & 15;
+        if (!(upper & 0x80000000u) && lower != 0x8000033Cu)
+            rt_unimplemented(ctx, 0x11000000u + (pc & 511) * 8, lower);
+        if ((upper & 0x7FF) != 0x2FF) {
+            PS2Vec t = ps2_vf(ctx, ft);
+            int kind;
+            if (op < 16 || (op >= 24 && op < 28)) {
+                static const int ops[] = {PS2_VU_ADD, PS2_VU_SUB, PS2_VU_MADD, PS2_VU_MSUB};
+                kind = op < 16 ? ops[op >> 2] : PS2_VU_MUL;
+                t = ps2_vu_bc(t.f[op & 3]);
+            } else {
+                switch (op) {
+                case 0x28: kind = PS2_VU_ADD; break;
+                case 0x29: kind = PS2_VU_MADD; break;
+                case 0x2A: kind = PS2_VU_MUL; break;
+                case 0x2C: kind = PS2_VU_SUB; break;
+                case 0x2D: kind = PS2_VU_MSUB; break;
+                default: rt_unimplemented(ctx, 0x11000004u + (pc & 511) * 8, upper);
+                }
+            }
+            ps2_vu_fmac(ctx, fd ? ctx->vf[fd] : NULL, mask, kind, ps2_vf(ctx, fs), t);
+        }
+        if (upper & 0x80000000u) ctx->vu_i = ps2_u2f(lower);
+        if (ending) return;
+        ending = (upper & 0x40000000u) != 0;
+    }
+    rt_unimplemented(ctx, 0x11000000u + (pc & 511) * 8, 0);
 }

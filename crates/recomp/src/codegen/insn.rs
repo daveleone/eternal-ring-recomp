@@ -175,15 +175,15 @@ fn fpr(reg: usize) -> String {
 }
 
 pub(super) fn word(reg: usize) -> String {
-    format!("GPR32(ctx, {reg})")
+    if reg == 0 { "0u".into() } else { format!("GPR32(ctx, {reg})") }
 }
 
 pub(super) fn dword(reg: usize) -> String {
-    format!("GPR64(ctx, {reg})")
+    if reg == 0 { "0ULL".into() } else { format!("GPR64(ctx, {reg})") }
 }
 
 fn signed(reg: usize) -> String {
-    format!("(int64_t)GPR64(ctx, {reg})")
+    format!("(int64_t){}", dword(reg))
 }
 
 /// Sign-extends to 64 bits. A `$zero` destination still evaluates the value,
@@ -204,7 +204,17 @@ pub(super) fn set64(reg: usize, value: String) -> String {
 
 fn address(base: usize, offset: i32) -> String {
     match offset {
-        0 => format!("GPR32(ctx, {base})"),
-        _ => format!("GPR32(ctx, {base}) + (uint32_t){offset}"),
+        0 => word(base),
+        _ => format!("{} + (uint32_t){offset}", word(base)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn zero_operands_are_literals() {
+        assert_eq!(super::word(0), "0u");
+        assert_eq!(super::dword(0), "0ULL");
+        assert_eq!(super::address(0, 0), "0u");
     }
 }

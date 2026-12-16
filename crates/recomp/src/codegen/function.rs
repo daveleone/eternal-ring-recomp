@@ -61,7 +61,8 @@ impl FunctionWriter<'_> {
         if let Some(name) = &self.f.name {
             self.line(0, format!("// {name}"));
         }
-        self.line(0, format!("void f_{:08X}(Ctx *ctx) {{", self.f.start));
+        self.line(0, format!("void f_{:08X}(Ctx *restrict ctx) {{", self.f.start));
+        self.line(1, "(void)ctx;"); // Empty returns and constant-only functions may not use it.
         // Before the first label, so a loop back to the start does not run it again.
         if let Some(i) = hook_before {
             self.line(1, format!("rt_hook(ctx, {i}u);"));
@@ -186,13 +187,18 @@ impl FunctionWriter<'_> {
     fn jump_register(&mut self, addr: u32, rs: usize, link: Option<usize>) {
         self.count(true);
         if rs == RA && link.is_none() {
-            self.delay_slot(addr, 1);
+            if !(addr == self.f.start
+                && self.f.end == addr + 4
+                && self.program.code.get(addr + 4).is_some_and(|i| matches!(i.flow(addr + 4), Flow::Branch { .. })))
+            {
+                self.delay_slot(addr, 1);
+            }
             self.line(1, "return;");
             return;
         }
         self.line(1, "{");
         // Read the target before the delay slot, which may overwrite `rs`.
-        self.line(2, format!("const uint32_t target = GPR32(ctx, {rs});"));
+        self.line(2, format!("const uint32_t target = {};", insn::word(rs)));
         if let Some(rd) = link {
             self.set_return_address(2, rd, addr);
         }
@@ -315,8 +321,8 @@ fn label(addr: u32) -> String {
 
 /// `None` for conditions not supported yet.
 fn condition(cond: Cond) -> Option<String> {
-    let reg = |r: usize| format!("GPR64(ctx, {r})");
-    let signed = |r: usize| format!("(int64_t)GPR64(ctx, {r})");
+    let reg = insn::dword;
+    let signed = |r: usize| format!("(int64_t){}", reg(r));
     Some(match cond {
         Cond::Eq(a, 0) | Cond::Eq(0, a) => format!("{} == 0", reg(a)),
         Cond::Eq(a, b) => format!("{} == {}", reg(a), reg(b)),

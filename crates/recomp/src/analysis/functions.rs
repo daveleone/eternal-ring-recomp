@@ -183,7 +183,17 @@ fn sweep(code: &Code, start: u32, bound: u32, can_end_early: bool, manual_tables
         }
         // Execution goes on after the delay slot if anything jumps to it.
         if can_end_early && exits && reach <= addr && s.unresolved_jumps.is_empty() {
-            s.end = addr + 8;
+            // A one-word return stub can abut another function's branch.
+            // That branch cannot be a legal delay instruction.
+            s.end = if addr == start
+                && bound == addr + 4
+                && matches!(flow, Flow::JumpRegister { rs: RA, link: None })
+                && code.get(bound).is_some_and(|i| matches!(i.flow(bound), Flow::Branch { .. }))
+            {
+                bound
+            } else {
+                addr + 8
+            };
             let mut next = s.end;
             while next < bound && code.insn(next).0 == 0 {
                 next += 4;
