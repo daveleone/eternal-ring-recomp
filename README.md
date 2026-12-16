@@ -1,168 +1,219 @@
+<div align="center">
+
 # eternal-ring-recomp
 
-A static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC program.
+Static recompilation of *Eternal Ring* (PS2, USA, `SLUS_200.15`) into a native PC port.
 
-> **Status:** playable work in progress. The recompiler translates all but five
-> of the instructions in the game's functions, and the result compiles and runs
-> natively. Startup gets through the IOP and CD/DVD setup, reads `ERDATA.BIN`,
-> initialises VU0/VU1 and the graphics library, finds the memory card (`saves/mc0/`),
-> and plays the `.PSS` cutscenes out of the box with a built-in MPEG-2 decoder
-> (or `ffmpeg` if installed). A `wgpu` hardware GS renderer
-> draws at integer-scaled resolution (`ER_RES_SCALE=1..=4`, default `2`, with
-> `ER_SW_GS=1` software fallback) and progressive output (interlace half-offset
-> disabled), offloading VU1 vertex batches to a native GPU vertex shader and
-> supporting high-FPS interpolated rendering (up to 240 Hz / uncapped over the
-> 60 Hz simulation). Widescreen (16:9 Hor+, with aspect-correct 2D and HUD), anisotropic
-> filtering, an FOV slider, modern controls (WASD + mouse look,
-> dual-stick gamepad), and an in-game PC Options overlay (`Esc` / `F9`) with
-> persistent settings (`settings.toml`) are included, and music, sound effects,
-> voice streaming, and hardware reverb are synthesised by an emulated IOP + SPU2
-> through `cpal`. See [docs/progress.md](docs/progress.md).
+[![CI](https://img.shields.io/github/actions/workflow/status/daveleone/eternal-ring-recomp/ci.yml?branch=main&label=CI)](https://github.com/daveleone/eternal-ring-recomp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/daveleone/eternal-ring-recomp?label=release)](https://github.com/daveleone/eternal-ring-recomp/releases)
+[![Target](https://img.shields.io/badge/PS2-SLUS__200.15-003791?logo=playstation&logoColor=white)](#legal)
+[![Rust](https://img.shields.io/badge/rust-1.100.0-dea584?logo=rust&logoColor=white)](https://github.com/daveleone/eternal-ring-recomp/blob/main/rust-toolchain.toml)
+[![License](https://img.shields.io/github/license/daveleone/eternal-ring-recomp)](https://github.com/daveleone/eternal-ring-recomp/blob/main/LICENSE)
 
-This repository contains **no game code or data**. You build the port from your own
-copy of the game: the tools read your disc image, translate the game's code locally,
-and compile it into a native executable on your machine.
+[Quick Setup](#quick-setup) · [Current State](#current-state) · [Controls](#controls) · [Modding & HD Textures](#modding--hd-textures) · [Build from Source](#building-from-source)
 
-## Quick Setup (Prebuilt Release)
+</div>
+
+---
+
+**No game code or assets live in this repository.** You provide your own USA disc image of *Eternal Ring*. The tools verify the disc, extract its files, translate the PS2 binary into C and native VU1 code, and compile a native executable locally on your machine.
+
+```text
+  Your PS2 disc (.iso / .bin / .cue)
+          │
+          ▼  eternal-ring-setup  (or cargo xtask)
+   verify SHA-256 & extract game files
+          │
+          ▼  recompiler (EE R5900 → C, VU1 → native)
+   compile gamecode.dll / libgamecode.so  (clang or zig)
+          │
+          ▼
+   eternal-ring  (wgpu renderer · SPU2 audio · modern input)
+```
+
+## Current State
+
+Playable natively from start to finish. Every instruction in `SLUS_200.15`'s functions translates cleanly (0 untranslated instructions left), and both EE and VU1 microprograms compile to native code, including in prebuilt `dist` installs. See [docs/progress.md](docs/progress.md) for the milestone history.
+
+- **Graphics (`wgpu`)**
+  - Hardware GS renderer with 1×–4× internal resolution scaling, progressive output (interlace half-offset disabled), and a software fallback (`ER_SW_GS=1`).
+  - GPU VU1 vertex shader offloading, compute-shader mipmap generation, MSAA 4× / FXAA / MSAA 4× + FXAA, and anisotropic filtering up to 16×.
+  - High-FPS interpolated presentation (60 / 120 / 144 / 165 / 240 FPS or uncapped) on top of the original 60 Hz simulation.
+  - Hor+ widescreen (`16:9`, `16:10`, `21:9`, `4:3`, or `Auto` to match the window), configurable HUD layout (`Anchored`, `4:3 Safe`, `Stretched`), and an FOV slider (`75%–135%`).
+- **Controls & UI**
+  - Modern controls on by default (WASD + mouse look, dual-stick gamepad with rumble), plus a toggleable Classic PS2 scheme (`F2`).
+  - Dynamic PlayStation / Keyboard & Mouse button prompts in both the PC Options overlay and the game's original menus, updated to match your bindings.
+  - In-game PC Options menu (`Esc` / `F9`) rendered with the game's own font and art, with persistent `settings.toml`, full keyboard/mouse and gamepad button remapping, and Quit to Desktop.
+- **Audio & Cutscenes**
+  - Emulated IOP + SPU2 handling music, sound effects, voice streaming, and hardware reverb through `cpal`, with selectable audio output devices.
+  - `.PSS` cutscenes play out of the box using a built-in pure-Rust MPEG-2 decoder and GPU YCbCr→RGB conversion (or `ffmpeg` if installed).
+- **Saves & Modding**
+  - Folder-based memory card in `saves/mc0/` with full save, load, delete, and rename support.
+  - HD texture pack dumping and async replacement (up to 16× / 8192 px, with automatic mipmaps and preserved high alpha), `ERDATA.BIN` unpacking, and loose-file disc overrides via `mods/`.
+
+## Quick Setup
 
 If you just want to play without installing Rust or Visual Studio:
 
-1. Download **`eternal-ring-setup`** for your OS from the [Releases](https://github.com/daveleone/eternal-ring-recomp/releases) page.
-2. Open it and drop your dumped *Eternal Ring* (USA) disc image (`.iso`, `.bin`, or `.cue`) into the window, or click **Browse…**.
-3. Pick an output folder and click **Install**. Setup verifies the disc, extracts the game files, recompiles the PS2 code locally into `gamecode.dll` / `libgamecode.so` (using an installed `clang`/`zig`, or automatically downloading portable Zig on first run), and places a ready-to-play `eternal-ring` executable in your chosen folder.
-4. Click **Play** (or run `eternal-ring` directly from that folder later).
+1. Download **`eternal-ring-setup`** for Windows or Linux from the [Releases](https://github.com/daveleone/eternal-ring-recomp/releases) page.
+2. Open it and drop your dumped *Eternal Ring* (USA) disc image (`.iso`, `.bin`, or `.cue`) onto the window, or click **Browse…**.
+3. Pick an install folder and click **Install**. Setup verifies the disc, extracts the game data, compiles `gamecode.dll` / `libgamecode.so` locally (using an installed `clang` or `zig`, a compiler path you point it to, or an automatically downloaded portable Zig), and writes a standalone `eternal-ring` executable.
+4. Click **Play**, or launch `eternal-ring` directly from that folder later.
 
-A headless CLI mode is also available: `eternal-ring-setup --iso path/to/game.iso --out <output-dir>`.
+A headless CLI mode is also included:
+
+```sh
+eternal-ring-setup --iso path/to/game.iso --out <output-dir> [--compiler <path>] [--keep-build]
+```
+
+## Controls
+
+Any gamepad supported by [gilrs](https://crates.io/crates/gilrs) works as a DualShock 2 in port 1, including rumble (toggleable in Options). Prompt icons switch automatically between Keyboard & Mouse and PlayStation buttons based on whichever device you used last.
+
+In **Modern** mode (default), WASD or the left stick moves and strafes, and the mouse or right stick looks around. Click the window during gameplay to capture the mouse. Keys bind by physical position so non-QWERTY layouts keep the same shape:
+
+| Action (PS2) | Modern | Classic |
+|---|---|---|
+| Move / Menu D-pad | `WASD`, Arrow keys | Arrow keys |
+| Attack (Triangle) | Left Click | `S` |
+| Cast Magic (Square) | Right Click | `A` |
+| Interact / Confirm / Slow Walk (Cross) | `E` (`Enter` / `Space` / `Z` in menus) | `Z` |
+| Cycle Magic Ring / Cancel (Circle) | `Q`, Mouse Wheel (`Backspace` / `X` in menus) | `X` |
+| Use Quick Item (Select) | `F` | `Backspace` |
+| Inventory / Camp Menu (Start) | `Tab`, `I` | `Enter` |
+| Prev / Next Tab (L1 / R1) | `1` / `2` | `Q` / `W` |
+| Look Up / Down (L2 / R2) | `3` / `4` | `1` / `2` |
+
+### Hotkeys
+
+| Key | Action |
+|---|---|
+| `Esc` / `F9` | Open or close the PC Options menu |
+| `F1` | Release mouse capture without opening the menu |
+| `F2` | Switch between Modern and Classic controls |
+| `F11` / `Alt+Enter` | Toggle borderless fullscreen |
+| `F8` | Toggle GS VRAM debug view |
+
+<details>
+<summary><strong>What's in the PC Options menu</strong></summary>
+
+- **Display:** Window mode, window resolution, aspect ratio (`Auto`, `16:9`, `16:10`, `21:9`, `4:3`), widescreen HUD (`Anchored`, `4:3 Safe`, `Stretched`), field of view (`75%–135%`), internal scale (`1×–4×`), anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`), anisotropic filtering (`Off`–`16×`), custom textures toggle (rescans on enable), scaling filter, VSync, frame rate limit (`60`–`240` / `Uncapped`), FPS counter, reset defaults, Quit to Desktop.
+- **Controls:** Control scheme (`Modern` / `Classic`), button prompts (`Auto`, `KB & Mouse`, `Controller`), mouse & stick sensitivity, invert Y (mouse and stick separately), stick deadzone, rumble, full keyboard/mouse & gamepad button remapping.
+- **Audio:** Master volume, mute when unfocused, output device selection, reset defaults.
+
+Settings live in `settings.toml` next to the game (or wherever `ER_CONFIG` points). Any `ER_*` environment variables apply to a single run only and will not overwrite `settings.toml`.
+
+</details>
+
+## Modding & HD Textures
+
+### HD Texture Packs
+
+The hardware renderer names each texture by a 64-bit hash of its decoded pixels and size, so hashes stay stable wherever the game places them in GS memory.
+
+- **Dump textures:** run with `ER_DUMP_TEXTURES=1` (or `ER_DUMP_TEXTURES=<folder>`). Each unique texture is written once on a background thread to `textures/dump/<hash>_<w>x<h>.png`.
+- **Install replacements:** drop `<hash>.png` or `<hash>_<anything>.png` anywhere under `textures/` (or `ER_TEXTURE_DIR`). Subfolders are searched recursively (`dump/` is skipped), and packs decode asynchronously into an LRU cache.
+- **Format & limits:** replacements must be a whole multiple of the original size (2×, 4×, 8×, up to 16× and 8192 px per side). Mipmaps are generated automatically even with anisotropic filtering off. Standard GS alpha (`0x00–0x80`) maps to PNG `0–255`; textures with alpha above `0x80` are tagged with an `er-alpha=raw` PNG text chunk so dumps round-trip losslessly.
+- **Reload in-game:** toggle **PC Options → Display → Custom Textures** off and back on to rescan `textures/` without restarting. Packs are used by the hardware renderer only (`ER_SW_GS=1` ignores them).
+
+### Loose-File Disc Overrides & Unpacking
+
+- Drop replacement disc files into a `mods/` folder next to `game/` (or set `ER_MODS_DIR`) matching the disc's relative paths (case-insensitive) to override files without touching your extracted data.
+- Run `cargo xtask unpack [dir]` to unpack `game/ERDATA.BIN` into individual `NNNN.bin` slot files (default `unpacked/`).
+
+### Saves
+
+Memory card slot 0 is stored in `saves/mc0/` (override with `ER_SAVE_DIR`). Each save is a subdirectory inside `saves/mc0/`, matching the real PS2 memory card layout.
 
 ## Building from Source
 
 ### Requirements
 
-- Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it automatically)
-- **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload
-- **Linux:** libudev's development files (`libudev-dev` on Debian and Ubuntu), for gamepads
-- **clang** (LLVM), used to compile the generated C code
-- **ffmpeg** on `PATH` (optional), accelerates `.PSS` cutscene decoding; built-in pure-Rust MPEG-2 decoding is used automatically if absent
-- A disc image of *Eternal Ring* (USA) dumped from your own disc
+- **Rust:** pinned in [rust-toolchain.toml](rust-toolchain.toml) (`rustup` installs it automatically)
+- **clang (LLVM):** compiles the generated C code
+- **Windows:** Visual Studio Build Tools with the *Desktop development with C++* workload
+- **Linux:** `libudev-dev` and `libasound2-dev` (Debian/Ubuntu) for gamepads and audio
+- **macOS:** Xcode Command Line Tools (`libgamecode.dylib` and Apple Silicon/ARM64 builds are supported)
+- **ffmpeg** *(optional):* accelerates `.PSS` decoding, though not required since a built-in Rust MPEG-2 decoder is used automatically
+- Your own dumped USA disc image of *Eternal Ring*
 
 ### Commands
 
 ```sh
-# 1. Copy the game files out of your disc image (checks it is the supported version)
+# 1. Verify your disc image and extract game files into game/
 cargo xtask extract path/to/game.iso
 
-# 2. Translate the game's code into C, and its VU1 programs into Rust (written to generated/)
+# 2. Recompile SLUS_200.15 into C and VU1 code (written to generated/)
 cargo xtask recomp
 
-# 3. Build and run
+# 3. Build (release) and run
 cargo xtask run
 
-# Or build the standalone distributable setup executable (no game code embedded)
+# Run headless (no window, log output only)
+cargo xtask run --headless
+
+# Build the standalone eternal-ring-setup executable (no game code embedded)
 cargo xtask dist
 
-# Optional: unpack game/ERDATA.BIN into unpacked/ (or a folder you name), one NNNN.bin per slot
+# Optional: unpack game/ERDATA.BIN into unpacked/
 cargo xtask unpack
 ```
 
-`cargo xtask run --headless` runs without a window, logging only. Useful environment variables: `ER_RES_SCALE=1..4` (default `2`) sets the hardware GS internal resolution multiplier, `ER_SW_GS=1` forces the software GS renderer, `ER_GPU_VU1=0` disables the GPU VU1 vertex shader, `ER_FPS_LIMIT=60|120|144|165|240|uncapped` sets the presentation frame-rate cap, `ER_ANISOTROPY=off|2x|4x|8x|16x` sets anisotropic filtering, `ER_FOV=0.75..1.35` scales the field of view, `ER_HUD_ASPECT=anchored|centered|stretched` picks how 2D UI fits a wide screen, `ER_VSYNC=0` turns VSync off, and `ER_SKIP_FMV=1` skips `.PSS` cutscenes.
+<details>
+<summary><strong>Environment variables reference</strong></summary>
 
-## Controls
+Overrides apply for the current run only and do not modify `settings.toml`.
 
-A DualShock 2 in the first controller port. Any gamepad works through [gilrs](https://crates.io/crates/gilrs);
-the last one used drives the controller, its buttons as on a DualShock 2. When the game
-rumbles the DualShock 2, that gamepad rumbles too, if it can (the Rumble setting turns it off).
-
-Modern controls are on by default. The left stick, or WASD, walks and strafes in 3D
-gameplay (and navigates in-game menus); the right stick, or the mouse, looks around
-smoothly. Click the window during gameplay to capture the mouse; Esc or F1 lets it go.
-Button prompt icons in both the PC Options overlay and Eternal Ring's in-game menus
-automatically switch between Keyboard & Mouse icons (matching your bindings) and
-PlayStation controller icons based on the last device used (configurable via Controls
--> Button Prompts). Keys go by position, so other layouts get the same shape:
-
-| Action (PS2) | Modern | Classic |
-|---|---|---|
-| Move / Menu D-pad | WASD, arrow keys | arrow keys |
-| Attack (Triangle) | Left Click | S |
-| Cast Magic (Square) | Right Click | A |
-| Interact / Confirm / Slow Walk (Cross) | E (plus Enter / Space / Z in menus) | Z |
-| Cycle Magic Ring / Cancel (Circle) | Q, Mouse Wheel (plus Backspace / X in menus) | X |
-| Use Quick Item (Select) | F | Backspace |
-| Inventory / Camp Menu (Start) | Tab, I | Enter |
-| Prev / Next Tab (L1 / R1) | 1 / 2 | Q / W |
-| Look Up / Down (L2 / R2) | 3 / 4 | 1 / 2 |
-
-F2 switches between modern and classic controls; `ER_CLASSIC_CONTROLS=1` starts with
-classic ones. `ER_MOUSE_SENSITIVITY` scales mouse look (default `1`).
-
-Press Esc or F9 to open the in-game PC Options menu (Display: fullscreen, window
-resolution, aspect ratio, widescreen HUD (Anchored / 4:3 Safe / Stretched),
-field of view 75%–135%, internal scaling 1×–4×, FXAA / MSAA 4× anti-aliasing,
-anisotropic filtering up to 16×, scaling filter, frame rate (60–240 / Uncapped),
-VSync, FPS counter; Controls: scheme,
-button prompts (Auto / KB & Mouse / Controller), mouse/stick sensitivity, invert Y,
-deadzone, rumble, keyboard & mouse remapping; Audio: master volume, mute in background).
-The menu draws with the game's own font and menu art once the game has loaded them. F1
-releases mouse capture without opening the menu, and F11 or Alt+Enter toggles
-borderless fullscreen.
-
-Settings live in `settings.toml` at the top of the checkout, or wherever `ER_CONFIG`
-points, and are saved whenever they change. The environment variables above override
-it for one run.
-
-F8 switches the window between the picture and all of GS memory.
-
-### HD texture packs
-
-The hardware renderer can dump the game's textures and replace them with
-higher-resolution PNGs. Each texture is named by a 64-bit hash of its decoded
-pixels and size, so a name stays the same wherever the game puts it in GS memory.
-
-- **Dump:** run with `ER_DUMP_TEXTURES=1` and every new texture is written once as
-  `textures/dump/<hash>_<w>x<h>.png` (or set `ER_DUMP_TEXTURES=<folder>`).
-  Writing happens on a background thread.
-- **Replace:** put `<hash>.png` or `<hash>_<anything>.png` anywhere under
-  `textures/` (next to `game/`, or in `ER_TEXTURE_DIR`). Subfolders are searched,
-  so each pack can keep its own folder; `dump/` folders are skipped, and when two
-  files share a hash the first in name order wins. A replacement must be a whole
-  multiple of the original size (for example 2×, 4× or 8×, up to 16× and
-  8192 px per side). It is drawn at its full resolution with every PS2 filter
-  and wrap mode, mipmaps and anisotropic filtering.
-- PNG alpha 255 is the PS2's fully opaque (`0x80`); dumps are written that way.
-- PC Options → Display → **Custom Textures** (default On, `custom_textures` in
-  `settings.toml`, `ER_CUSTOM_TEXTURES=0|1`) turns replacements off and on; turning
-  it on again rescans `textures/`, so you can add packs while playing. The
-  software renderer (`ER_SW_GS=1`) does not use packs.
-
-The memory card in port 0 is the folder `saves/mc0/` (set `ER_SAVE_DIR` to keep it
-elsewhere): each save is a directory in it, as on a real card.
-
-## Layout
-
-| Path | What it is |
+| Variable | Values / Purpose |
 |---|---|
-| `crates/r5900` | R5900 (PS2 main CPU) instruction decoder and disassembler |
-| `crates/formats` | Readers for ISO 9660, ELF, VU overlay sections, IRX modules, `ERDATA.BIN`, `.PSS` movies |
-| `crates/recomp` | The recompiler: finds functions and emits C, and turns the VU1 programs into Rust |
-| `crates/vu1-check` | Random VU1 programs, compiled and checked against the interpreter |
-| `crates/runtime` | The PS2 environment the translated code runs in (memory, kernel, graphics, audio, I/O) |
-| `crates/game` | The final executable: links the runtime with generated code (or loads `gamecode.dll` / `libgamecode.so` in `--features dist` builds) |
-| `crates/setup` | Standalone drag-and-drop GUI & CLI setup app (`eternal-ring-setup`) that recompiles a user's disc image locally |
-| `crates/xtask` | Project commands (`extract`, `recomp`, `run`, `dist`) |
-| `include/` | C headers shared by the generated code and the runtime |
-| `config/` | Per-game configuration (hashes, function overrides, jump tables, hooks) |
-| `docs/` | Architecture notes, disc analysis findings, progress log |
+| `ER_RES_SCALE` | `1`–`4` (default `2`), hardware GS internal resolution multiplier |
+| `ER_FPS_LIMIT` | `60`, `120`, `144`, `165`, `240`, `uncapped`, presentation frame cap |
+| `ER_ASPECT` | `16:9`, `16:10`, `21:9`, `4:3`, or custom ratio (e.g. `32:9`), aspect ratio |
+| `ER_HUD_ASPECT` | `anchored`, `centered`, `stretched`, widescreen 2D HUD mode |
+| `ER_FOV` | `0.75`–`1.35`, field of view scale |
+| `ER_ANISOTROPY` | `off`, `2x`, `4x`, `8x`, `16x`, anisotropic filtering |
+| `ER_VSYNC` | `0` / `1`, toggle VSync |
+| `ER_CLASSIC_CONTROLS` | `0` / `1`, start with classic PS2 keyboard controls |
+| `ER_MOUSE_SENSITIVITY` | float (default `1.0`), mouse look sensitivity |
+| `ER_CUSTOM_TEXTURES` | `0` / `1`, enable or disable HD texture packs |
+| `ER_TEXTURE_DIR` | path, custom HD texture pack directory (default `textures/`) |
+| `ER_DUMP_TEXTURES` | `1` or path, dump decoded textures as PNGs |
+| `ER_MODS_DIR` | path, loose-file disc override folder (default `mods/`) |
+| `ER_SAVE_DIR` | path, memory card directory (default `saves/mc0/`) |
+| `ER_CONFIG` | path, custom `settings.toml` path |
+| `ER_SW_GS` | `1`, force the software GS renderer |
+| `ER_GPU_VU1` | `0`, disable GPU VU1 vertex shader offloading |
+| `ER_SKIP_FMV` | `1`, skip `.PSS` cutscenes |
+| `ER_GS_STATS` | `1`, print periodic renderer and VU1 stats |
 
-`game/` (your extracted files) and `generated/` (recompiler output) are created locally
-and are ignored by git.
+</details>
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `crates/r5900` | R5900 (PS2 EE CPU) instruction decoder and disassembler |
+| `crates/formats` | Parsers for ISO 9660, ELF, VU overlays, IRX modules, `ERDATA.BIN`, `.PSS` movies, and game manifests |
+| `crates/recomp` | Static recompiler: function discovery, EE → C codegen, and VU1 → native compilation |
+| `crates/vu1-check` | Differential test harness comparing compiled VU1 against the interpreter |
+| `crates/runtime` | PS2 runtime environment: memory, EE kernel/fibers, IOP, SPU2 + reverb, SIF/MC, VIF/GIF, VU, `wgpu` + software GS, interpolation |
+| `crates/game` | Native game frontend: window/presentation, FXAA, FMV playback, input/gamepad, audio, PC Options overlay, dynamic `gamecode` loader (`--features dist`) |
+| `crates/setup` | Standalone drag-and-drop GUI & CLI installer (`eternal-ring-setup`) |
+| `crates/xtask` | Workspace developer commands (`extract`, `unpack`, `recomp`, `run`, `dist`) |
+| `include/` | C headers (`ps2ctx.h`, `ps2recomp.h`) shared between generated code and the runtime |
+| `config/` | Game manifest (`slus_200.15.toml`: hashes, overrides, jump tables, hooks) |
+| `docs/` | Architecture notes ([architecture.md](docs/architecture.md)), disc analysis ([findings.md](docs/findings.md)), progress log ([progress.md](docs/progress.md)) |
+
+`game/` (extracted disc files) and `generated/` (recompiler output) are created locally and ignored by git.
 
 ## Tests
 
-`cargo test` needs no game data: the recompiler tests assemble small instruction
-sequences, translate them, and compile and run the generated C with clang.
+```sh
+cargo test --workspace
+```
+
+No game files are needed to run the test suite. The recompiler tests assemble small MIPS/VU0/VU1 instruction sequences, translate them, compile the generated C with `clang`, and execute them. The runtime and game crates also validate WGSL shaders with `naga` and exercise the GS, audio, input, and setup code directly.
 
 ## Legal
 
-This project is not affiliated with or endorsed by FromSoftware or Sony. Do not commit
-or distribute game files, extracted data, or generated code: all of these are derived
-from copyrighted material.
+This project is an independent work and is not affiliated with or endorsed by FromSoftware or Sony. Do not commit, upload, or distribute game discs, extracted data, or generated C/binary gamecode, as all of those are derived from copyrighted material.
