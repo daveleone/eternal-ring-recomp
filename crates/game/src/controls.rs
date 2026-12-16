@@ -358,10 +358,10 @@ impl Keyboard {
                 Ok(())
             }
             Err(_) => {
+                window.set_cursor_grab(CursorGrabMode::Confined)?;
                 self.confined = true;
-                let res = window.set_cursor_grab(CursorGrabMode::Confined);
                 self.center_cursor_now(window);
-                res
+                Ok(())
             }
         }
     }
@@ -379,8 +379,11 @@ impl Keyboard {
     /// on Windows (fullscreen toggle, resize, window move, focus regain, cursor escape).
     pub fn reassert_capture(&mut self, window: &Window) {
         if self.captured && window.has_focus() {
-            let _ = self.apply_grab(window);
-            window.set_cursor_visible(false);
+            if self.apply_grab(window).is_err() {
+                self.set_captured(window, false);
+            } else {
+                window.set_cursor_visible(false);
+            }
         }
     }
 
@@ -422,6 +425,10 @@ impl Keyboard {
         };
         if let Err(e) = grabbed {
             eprintln!("[window] mouse capture: {e}");
+            if captured {
+                window.set_cursor_visible(true);
+                return;
+            }
         }
         window.set_cursor_visible(!captured);
         self.captured = captured;

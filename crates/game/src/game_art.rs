@@ -111,12 +111,15 @@ impl GameArt {
 
 /// An 8-bit image's 256-colour CLUT, stored in the GS's CSM1 order, as RGBA
 /// with the PS2's 0x80 = opaque alpha widened.
+fn csm1_index(i: usize) -> usize {
+    (i & !0x18) | ((i & 8) << 1) | ((i & 0x10) >> 1)
+}
 fn clut(mem: &Memory, at: u32) -> Option<Vec<[u8; 4]>> {
     let data = mem.slice(at, 1024)?;
     Some(
         (0..256)
             .map(|i| {
-                let j = (i & !0x18) | ((i & 8) << 1) | ((i & 0x10) >> 1);
+                let j = csm1_index(i);
                 let [r, g, b, a] = data[j * 4..j * 4 + 4].try_into().unwrap();
                 [r, g, b, (u16::from(a) * 2).min(255) as u8]
             })

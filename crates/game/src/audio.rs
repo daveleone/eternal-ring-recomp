@@ -1,7 +1,7 @@
 //! Host audio output through cpal, draining stereo samples from the runtime's
 //! [`AudioBuffer`].
 
-use crate::config::{AudioConfig, SharedConfig};
+use crate::config::SharedConfig;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use runtime::audio::buffer::AudioBuffer;
@@ -25,59 +25,87 @@ impl Level {
     }
 }
 
-/// The audio thread's view of a [`Level`]: it reads the settings only when
-/// they change.
-struct Gain {
-    level: Arc<Level>,
-    seen: Option<u64>,
-    audio: AudioConfig,
-}
-
+struct Gain(Arc<Level>);
 impl Gain {
     fn new(level: Arc<Level>) -> Self {
-        Gain { level, seen: None, audio: AudioConfig::default() }
+        Self(level)
     }
-
-    fn current(&mut self) -> f32 {
-        let generation = self.level.config.generation();
-        if self.seen != Some(generation) {
-            self.seen = Some(generation);
-            self.audio = self.level.config.snapshot().audio;
-        }
-        if self.audio.mute_in_background && !self.level.focused.load(Ordering::Relaxed) {
-            0.0
-        } else {
-            self.audio.gain()
-        }
+    fn current(&self) -> f32 {
+        self.0.config.gain(self.0.focused.load(Ordering::Relaxed))
     }
 }
 
-pub struct Output {
-    _stream: Stream,
+pub fn devices() -> Vec<String> {
+    cpal::default_host().output_devices().into_iter().flatten().filter_map(|d| d.name().ok()).collect()
 }
 
-/// Starts playback on the default audio output device, returning `None` if no
-/// device is available or opening the stream fails.
-pub fn open(buffer: Arc<AudioBuffer>, level: Arc<Level>) -> Option<Output> {
-    match start(buffer, level) {
-        Ok(output) => Some(output),
-        Err(e) => {
-            eprintln!("[audio] no audio output: {e}");
-            None
-        }
+pub struct Output(std::thread::JoinHandle<()>, Arc<AtomicBool>);
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+        self.0.thread().unpark();
     }
 }
 
-fn start(buffer: Arc<AudioBuffer>, level: Arc<Level>) -> anyhow::Result<Output> {
+// Keep device enumeration and stream reconstruction off the callback thread.
+pub fn open(buffer: Arc<AudioBuffer>, level: Arc<Level>) -> Output {
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let worker = std::thread::spawn(move || {
+        let mut stream = None;
+        let mut selected = None;
+        let mut seen = None;
+        let failed = Arc::new(AtomicBool::new(false));
+        while !done.load(Ordering::Acquire) {
+            let generation = level.config.generation();
+            if seen != Some(generation) {
+                seen = Some(generation);
+                let device = level.config.snapshot().audio.device;
+                if device != selected {
+                    stream = None;
+                    selected = device;
+                }
+            }
+            if failed.swap(false, Ordering::AcqRel) {
+                stream = None;
+            }
+            if stream.is_none() {
+                match start(buffer.clone(), level.clone(), selected.as_deref(), failed.clone()) {
+                    Ok(s) => stream = Some(s),
+                    Err(e) => {
+                        eprintln!("[audio] {e}");
+                        std::thread::park_timeout(std::time::Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(250));
+        }
+    });
+    Output(worker, stop)
+}
+
+fn start(
+    buffer: Arc<AudioBuffer>,
+    level: Arc<Level>,
+    name: Option<&str>,
+    failed: Arc<AtomicBool>,
+) -> anyhow::Result<Stream> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no default output device"))?;
+    let device = match name {
+        Some(name) => host
+            .output_devices()?
+            .find(|d| d.name().ok().as_deref() == Some(name))
+            .ok_or_else(|| anyhow::anyhow!("output unavailable: {name}"))?,
+        None => host.default_output_device().ok_or_else(|| anyhow::anyhow!("no default output device"))?,
+    };
     let supported = device.default_output_config()?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let channels = usize::from(config.channels);
     let sample_rate = config.sample_rate.0;
-    let err_fn = |err| eprintln!("[audio] stream error: {err}");
-    let mut gain = Gain::new(level);
+    let err_fn = move |_| failed.store(true, Ordering::Release);
+    let gain = Gain::new(level);
 
     let stream = match format {
         SampleFormat::F32 => device.build_output_stream(
@@ -112,7 +140,7 @@ fn start(buffer: Arc<AudioBuffer>, level: Arc<Level>) -> anyhow::Result<Output> 
     stream.play()?;
     let name = device.name().unwrap_or_else(|_| "default".into());
     eprintln!("[audio] output: {name} ({sample_rate} Hz, {channels} ch, {format:?})");
-    Ok(Output { _stream: stream })
+    Ok(stream)
 }
 
 fn scale<T: Copy>(data: &mut [T], gain: f32, apply: impl Fn(T, f32) -> T) {
@@ -130,7 +158,7 @@ mod tests {
     fn gain_follows_the_settings_and_the_focus() {
         let config = SharedConfig::new(Config::default());
         let level = Level::new(config.clone());
-        let mut gain = Gain::new(level.clone());
+        let gain = Gain::new(level.clone());
         assert_eq!(gain.current(), 1.0);
 
         config.update(|c| c.audio.volume = 50);

@@ -31,6 +31,32 @@ use std::sync::{Arc, OnceLock};
 use window::FrameSender;
 
 fn main() -> Result<()> {
+    let result = start();
+    #[cfg(windows)]
+    if let Err(err) = &result {
+        let msg = format!("Eternal Ring could not start or continue.\n\n{err:#}");
+        for dir in
+            [paths::exe_dir(), config::default_path().parent().map(std::path::Path::to_owned)].into_iter().flatten()
+        {
+            if std::fs::write(dir.join("eternal-ring-crash.log"), &msg).is_ok() {
+                break;
+            }
+        }
+        if cfg!(feature = "dist") && !cfg!(debug_assertions) {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
+            }
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+            // SAFETY: Both UTF-16 buffers are terminated and live through the synchronous call.
+            unsafe {
+                MessageBoxW(std::ptr::null_mut(), wide(&msg).as_ptr(), wide("Eternal Ring").as_ptr(), 0x10);
+            }
+        }
+    }
+    result
+}
+fn start() -> Result<()> {
     let code = gamecode::load()?;
     if std::env::args().skip(1).any(|a| a == "--check") {
         return check(&code);
@@ -62,14 +88,16 @@ fn main() -> Result<()> {
     let rt_interp = interp.clone();
     let steering_sources = vec![mouse.clone(), sticks.clone()];
     let outcome = window::run(
-        controls,
-        config.clone(),
-        gamepads.clone(),
-        pause_menu,
-        art,
-        level,
-        interp,
-        steering_sources,
+        window::WindowOptions {
+            controls,
+            config: config.clone(),
+            gamepads: gamepads.clone(),
+            pause_menu,
+            art,
+            level,
+            interp,
+            steering: steering_sources,
+        },
         move |on_vblank, frames, gpu| {
             let frontend = Frontend {
                 on_vblank,
@@ -189,21 +217,6 @@ fn run(
     rumble: Arc<Rumble>,
     config: Arc<SharedConfig>,
 ) -> Result<()> {
-    let (on_vblank, frames, gpu, pause_menu, art, art_slot, active_input, in_gameplay, level, interp) = match frontend {
-        Some(f) => (
-            Some(f.on_vblank),
-            Some(f.frames),
-            Some(f.gpu),
-            Some(f.pause_menu),
-            Some(f.art),
-            Some(f.art_slot),
-            Some(f.active_input),
-            Some(f.in_gameplay),
-            Some(f.level),
-            Some(f.interp),
-        ),
-        None => (None, None, None, None, None, None, None, None, None, None),
-    };
     let game_dir = paths::game_dir();
     let elf_path = game_dir.join("SLUS_200.15");
     let file = std::fs::read(&elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
@@ -219,23 +232,19 @@ fn run(
     rt.set_aspect_source(config.aspect_source());
     rt.set_fov_source(config.fov_source());
     rt.set_hud_aspect_source(config.hud_aspect_source());
-    if let Some(pause_menu) = pause_menu {
-        rt.set_pause_menu(pause_menu);
-    }
-    if let Some(in_gameplay) = in_gameplay {
-        rt.player.set_in_gameplay(in_gameplay);
-    }
-    if let Some(interp) = interp {
-        rt.interp = interp;
+    if let Some(Frontend { pause_menu, in_gameplay, interp, .. }) = &frontend {
+        rt.set_pause_menu(pause_menu.clone());
+        rt.player.set_in_gameplay(in_gameplay.clone());
+        rt.interp = interp.clone();
     }
     if !code.vu1.is_empty() && std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(code.vu1);
     }
-    if let Some(gpu) = gpu
+    if let Some(gpu) = frontend.as_ref().map(|f| &f.gpu)
         && std::env::var_os("ER_SW_GS").is_none()
     {
         let display = config.snapshot().display;
-        rt.gs.attach_gpu(gpu.device, gpu.queue, display.res_scale);
+        rt.gs.attach_gpu(gpu.device.clone(), gpu.queue.clone(), display.res_scale);
         rt.gs.set_gpu_msaa(display.anti_aliasing.msaa_samples());
         rt.gs.set_gpu_anisotropy(display.anisotropy.level());
         rt.gs.set_gpu_record_replay(display.fps_limit.allows_high_fps());
@@ -262,21 +271,16 @@ fn run(
         rt.player.connect(s);
     }
     rt.sif.pad.set_rumble(rumble);
-    let (audio_buffer, _audio) = if let Some(level) = level {
+    let _audio = if let Some(Frontend { level, frames, on_vblank, art, art_slot, active_input, .. }) = frontend {
         let buffer = Arc::new(AudioBuffer::default());
         let output = audio::open(buffer.clone(), level);
-        if output.is_some() {
-            rt.sif.set_audio_buffer(buffer.clone());
-            (Some(buffer), output)
-        } else {
-            (None, None)
-        }
+        rt.sif.set_audio_buffer(buffer.clone());
+        rt.on_fmv(fmv::player(game_dir, frames, Some(buffer), inputs));
+        rt.on_vblank(live_display(config, Some(on_vblank), Some(art), Some(art_slot), Some(active_input)));
+        Some(output)
     } else {
-        (None, None)
+        rt.on_vblank(live_display(config, None, None, None, None));
+        None
     };
-    if let Some(frames) = frames {
-        rt.on_fmv(fmv::player(game_dir, frames, audio_buffer, inputs));
-    }
-    rt.on_vblank(live_display(config, on_vblank, art, art_slot, active_input));
     rt.run(elf.entry)
 }

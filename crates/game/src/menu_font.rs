@@ -7,6 +7,11 @@ pub const GLYPH_H: u32 = 12;
 /// Returns the 12-row 1-bit bitmap for printable ASCII `ch` (MSB = leftmost pixel).
 pub fn glyph(ch: char) -> &'static [u8; 12] {
     match ch {
+        '=' => &[0, 0, 0, 0, 126, 0, 0, 126, 0, 0, 0, 0],
+        '\\' => &[0, 128, 64, 32, 16, 8, 4, 2, 1, 0, 0, 0],
+        ';' => &[0, 0, 0, 24, 24, 0, 0, 24, 24, 16, 32, 0],
+        '`' => &[0, 48, 24, 12, 0, 0, 0, 0, 0, 0, 0, 0],
+        '*' => &[0, 0, 24, 90, 60, 126, 60, 90, 24, 0, 0, 0],
         'A' => &[0x00, 0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0xE7, 0x00, 0x00],
         'B' => &[0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x66, 0xFC, 0x00, 0x00],
         'C' => &[0x00, 0x3C, 0x66, 0xC2, 0xC0, 0xC0, 0xC0, 0xC2, 0x66, 0x3C, 0x00, 0x00],
@@ -90,5 +95,16 @@ pub fn glyph(ch: char) -> &'static [u8; 12] {
         '—' => &[0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '|' => &[0x00, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x00],
         _ => &[0x00; 12],
+    }
+}
+
+#[test]
+fn bindable_labels_have_ink() {
+    for &(code, _, label) in crate::config::KEYS {
+        if crate::config::bindable(code) {
+            for ch in label.chars().filter(|ch| !ch.is_whitespace()) {
+                assert!(glyph(ch).iter().any(|&v| v != 0), "{label}: {ch}");
+            }
+        }
     }
 }
