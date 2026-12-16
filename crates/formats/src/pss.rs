@@ -1,7 +1,7 @@
 //! Reader for PlayStation 2 `.PSS` cutscene files (MPEG-2 Program Stream with
 //! Sony `SShd`/`SSbd` PCM audio inside `private_stream_1` packets).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::io::Read;
 
 const SUBSTREAM_PCM: [u8; 4] = [0xFF, 0xA0, 0x00, 0x00];
@@ -33,7 +33,7 @@ pub struct PssInfo {
 /// Scans the beginning of a `.PSS` stream for its MPEG-2 video header and
 /// optional Sony `SShd`/`SSbd` audio header without reading the whole file.
 pub fn probe<R: Read>(reader: R) -> Result<PssInfo> {
-    let mut scanner = PesScanner::new(reader);
+    let mut scanner = PesScanner::new(reader.take(MAX_PROBE_BYTES as u64));
     let mut video_es = Vec::new();
     let mut audio_es = Vec::new();
     let mut video = None;
@@ -63,6 +63,7 @@ pub fn probe<R: Read>(reader: R) -> Result<PssInfo> {
         }
     }
 
+    ensure!(audio.is_some() || audio_es.is_empty(), "truncated SShd/SSbd audio header");
     let video = video.context("no MPEG-2 video sequence header found in PSS stream")?;
     Ok(PssInfo { video, audio })
 }
@@ -169,53 +170,15 @@ impl<R: Read> AudioStream<R> {
             return Ok(false);
         }
 
-        let block_bytes = match self.info.channels {
-            1 => self.remaining.min(1024),
-            2 => self.remaining.min(self.info.interleave * 2),
-            _ => unreachable!(),
-        };
-
+        let block_bytes = self.info.block_bytes(self.remaining)?;
         while self.raw_avail() < block_bytes && !self.eof {
             self.pull_audio_packet()?;
         }
-
-        let avail = self.raw_avail().min(block_bytes);
-        if avail < 2 {
-            self.remaining = 0;
-            return Ok(false);
-        }
-
-        let start = self.raw_pos;
-        match self.info.channels {
-            1 => {
-                let even = avail & !1;
-                for &px in self.raw[start..start + even].as_chunks::<2>().0 {
-                    let s = i16::from_le_bytes(px);
-                    self.decoded.push([s, s]);
-                }
-                self.consume_raw(even);
-                self.remaining = self.remaining.saturating_sub(even);
-            }
-            2 => {
-                let half = (avail / 2) & !1;
-                if half == 0 {
-                    self.remaining = 0;
-                    return Ok(false);
-                }
-                let used = half * 2;
-                let left = &self.raw[start..start + half];
-                let right = &self.raw[start + half..start + used];
-                self.decoded.reserve(half / 2);
-                for (&l, &r) in left.as_chunks::<2>().0.iter().zip(right.as_chunks::<2>().0) {
-                    self.decoded.push([i16::from_le_bytes(l), i16::from_le_bytes(r)]);
-                }
-                self.consume_raw(used);
-                self.remaining = self.remaining.saturating_sub(used);
-            }
-            _ => unreachable!(),
-        }
-
-        Ok(!self.decoded.is_empty())
+        ensure!(self.raw_avail() >= block_bytes, "truncated SSbd block");
+        self.info.decode(&self.raw[self.raw_pos..][..block_bytes], &mut self.decoded);
+        self.consume_raw(block_bytes);
+        self.remaining -= block_bytes;
+        Ok(true)
     }
 
     fn raw_avail(&self) -> usize {
@@ -243,6 +206,78 @@ impl<R: Read> AudioStream<R> {
         self.eof = true;
         Ok(())
     }
+}
+
+impl AudioInfo {
+    fn block_bytes(&self, remaining: usize) -> Result<usize> {
+        let block =
+            if self.channels == 1 { 1024 } else { self.interleave.checked_mul(2).context("PCM block overflow")? };
+        Ok(remaining.min(block))
+    }
+
+    fn decode(&self, block: &[u8], frames: &mut Vec<[i16; 2]>) {
+        let (left, right) = if self.channels == 1 { (block, block) } else { block.split_at(block.len() / 2) };
+        frames.clear();
+        frames.extend(
+            left.as_chunks::<2>()
+                .0
+                .iter()
+                .zip(right.as_chunks::<2>().0)
+                .map(|(&l, &r)| [i16::from_le_bytes(l), i16::from_le_bytes(r)]),
+        );
+    }
+}
+
+/// Read once, delivering MPEG video payloads and complete stereo PCM blocks
+/// as they become available. Either callback may return an error to stop.
+pub fn demux(
+    reader: impl Read,
+    mut video: impl FnMut(&[u8]) -> Result<()>,
+    mut audio: impl FnMut(AudioInfo, &[[i16; 2]]) -> Result<()>,
+) -> Result<Option<AudioInfo>> {
+    let mut scanner = PesScanner::new(reader);
+    let mut pending = Vec::new();
+    let mut frames = Vec::new();
+    let mut track = None;
+    let mut remaining = 0;
+    while let Some(pkt) = scanner.next_packet()? {
+        if matches!(pkt.stream_id, 0xE0..=0xEF) && !pkt.payload.is_empty() {
+            video(&pkt.payload)?;
+        }
+        if pkt.stream_id != 0xBD || !pkt.payload.starts_with(&SUBSTREAM_PCM) {
+            continue;
+        }
+        pending.extend_from_slice(&pkt.payload[SUBSTREAM_PCM.len()..]);
+        let mut pos = 0;
+        let info = if let Some(info) = track {
+            info
+        } else {
+            let Some((info, end)) = try_parse_sshd(&pending)? else {
+                continue;
+            };
+            pos = end;
+            remaining = info.data_size;
+            track = Some(info);
+            info
+        };
+        while remaining > 0 {
+            let n = info.block_bytes(remaining)?;
+            let Some(block) = pending[pos..].get(..n) else {
+                break;
+            };
+            info.decode(block, &mut frames);
+            audio(info, &frames)?;
+            pos += n;
+            remaining -= n;
+        }
+        if remaining == 0 {
+            pending.clear();
+        } else {
+            pending.drain(..pos);
+        }
+    }
+    ensure!(pending.is_empty() && remaining == 0, "truncated Sony PCM stream");
+    Ok(track)
 }
 
 fn parse_mpeg2_sequence_header(data: &[u8]) -> Result<Option<VideoInfo>> {
@@ -294,12 +329,13 @@ fn try_parse_sshd(data: &[u8]) -> Result<Option<(AudioInfo, usize)>> {
     let sample_rate = u32::from_le_bytes(data[12..16].try_into().unwrap());
     let channels = u32::from_le_bytes(data[16..20].try_into().unwrap());
     let interleave = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
-    if sample_rate == 0 {
-        bail!("SShd audio header has zero sample rate");
+    if !(1..=192_000).contains(&sample_rate) {
+        bail!("SShd audio header has invalid sample rate {sample_rate}");
     }
     if channels != 1 && channels != 2 {
         bail!("unsupported SShd channel count {channels}");
     }
+    ensure!(interleave <= 1024 * 1024, "oversized SShd interleave");
     if channels == 2 && (interleave == 0 || !interleave.is_multiple_of(2)) {
         bail!("invalid stereo SShd interleave {interleave}");
     }
@@ -307,6 +343,8 @@ fn try_parse_sshd(data: &[u8]) -> Result<Option<(AudioInfo, usize)>> {
         bail!("expected SSbd chunk after SShd, found {:?}", &data[ssbd_at..ssbd_at + 4]);
     }
     let data_size = u32::from_le_bytes(data[ssbd_at + 4..ssbd_at + 8].try_into().unwrap()) as usize;
+    let frame_bytes = (channels as usize).checked_mul(2).context("PCM frame size overflow")?;
+    ensure!(data_size.is_multiple_of(frame_bytes), "partial SSbd frame");
     Ok(Some((AudioInfo { sample_rate, channels, interleave, data_size }, ssbd_at + 8)))
 }
 
@@ -467,7 +505,7 @@ impl<R: Read> PesScanner<R> {
         self.buf.resize(start + READ_CHUNK, 0);
         let n = self.reader.read(&mut self.buf[start..]).context("reading PSS stream")?;
         self.buf.truncate(start + n);
-        self.bytes_read += n;
+        self.bytes_read = self.bytes_read.saturating_add(n);
         if n == 0 {
             self.eof = true;
             return Ok(false);
@@ -604,5 +642,47 @@ mod tests {
         assert!(probe(Cursor::new(b"not a pss file")).is_err());
         let bad_audio = audio_pes(b"BAD!000000000000");
         assert!(AudioStream::open(Cursor::new(bad_audio)).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_audio_sizes_and_truncated_headers() {
+        for (at, value) in [(4, u32::MAX), (12, u32::MAX), (16, 3), (20, u32::MAX - 1), (20, 1), (36, u32::MAX)] {
+            let mut data = sshd_stream(48000, 2, 4, &[0; 8]);
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(AudioStream::open(audio_pes(&data).as_slice()).is_err());
+        }
+        let mut data = pes(0xe0, &mpeg2_seq(320, 240, 4));
+        data.extend(audio_pes(b"SShd"));
+        assert!(probe(data.as_slice()).is_err());
+    }
+
+    #[test]
+    fn demux_preserves_video_around_split_headers_and_samples() {
+        let stream = sshd_stream(48000, 2, 4, &[1, 0, 2, 0, 3, 0, 4, 0]);
+        let mut data = Vec::new();
+        for (i, chunk) in stream.chunks(7).enumerate() {
+            data.extend(pes(0xe0, &[i as u8]));
+            data.extend(audio_pes(chunk));
+        }
+        data.extend(pes(0xe0, &[7]));
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        let info = demux(
+            data.as_slice(),
+            |v| {
+                video.extend_from_slice(v);
+                Ok(())
+            },
+            |_, a| {
+                audio.extend_from_slice(a);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(info.sample_rate, 48000);
+        assert_eq!(video, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(audio, [[1, 3], [2, 4]]);
+        assert!(demux(audio_pes(&stream[..45]).as_slice(), |_| Ok(()), |_, _| Ok(())).is_err());
     }
 }

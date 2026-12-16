@@ -7,5 +7,6 @@ pub mod elf;
 pub mod erdata;
 pub mod irx;
 pub mod iso;
+pub mod manifest;
 pub mod pss;
 pub mod system_cnf;
