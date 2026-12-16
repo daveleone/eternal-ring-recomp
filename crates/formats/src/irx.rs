@@ -6,7 +6,7 @@
 //! name, then `jr ra; addiu zero, zero, index` per function, which the
 //! loader replaces with jumps once it knows where each function is.
 
-use crate::elf::Elf;
+use crate::elf::{Elf, program_headers, slice, u16_at, u32_at};
 use anyhow::{Context, Result, bail, ensure};
 
 const PT_IOPMOD: u32 = 0x7000_0080;
@@ -43,30 +43,26 @@ pub struct Import {
     pub stubs: Vec<(u32, u16)>,
 }
 
-fn u32_at(d: &[u8], o: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(d.get(o..o + 4).context("IRX truncated")?.try_into()?))
-}
-
 impl Irx {
     pub fn parse(d: &[u8]) -> Result<Irx> {
         let elf = Elf::parse(d)?;
-        ensure!(u16::from_le_bytes([d[16], d[17]]) == 0xFF80, "not an IRX module");
+        ensure!(u16_at(d, 16)? == 0xFF80, "not an IRX module");
         ensure!(elf.segments.len() == 1 && elf.segments[0].vaddr == 0, "expected one segment, linked at 0");
         let segment = &elf.segments[0];
 
-        let phoff = u32_at(d, 28)? as usize;
-        let phnum = u16::from_le_bytes([d[44], d[45]]) as usize;
-        let info = (0..phnum)
-            .map(|k| phoff + 32 * k)
-            .find(|&b| u32_at(d, b).is_ok_and(|t| t == PT_IOPMOD))
-            .context("no .iopmod header")?;
-        let at = u32_at(d, info + 4)? as usize;
-        let header = d.get(at..at + 26).context("IRX truncated")?;
-        let name = d[at + 26..].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+        ensure!(segment.mem_size <= 2 * 1024 * 1024, "module exceeds IOP RAM");
+        let info = program_headers(d)?.find(|ph| u32_at(ph, 0).ok() == Some(PT_IOPMOD)).context("no .iopmod header")?;
+        let header = slice(d, u32_at(info, 4)?, u32_at(info, 16)?).context("invalid .iopmod extent")?;
+        let tail = header.get(26..).context("truncated .iopmod header")?;
+        let end = tail.iter().take(1024).position(|&b| b == 0).context("unterminated .iopmod name")?;
+        let name = String::from_utf8_lossy(&tail[..end]).into_owned();
 
+        let mut relocation_budget = 2 * 1024 * 1024usize / 4;
         let mut relocations = Vec::new();
         for s in elf.sections.iter().filter(|s| s.kind == SHT_REL) {
-            let table = d.get(s.offset as usize..(s.offset + s.size) as usize).context("IRX truncated")?;
+            let table = slice(d, s.offset, s.size)?;
+            ensure!(table.len().is_multiple_of(8), "partial IRX relocation");
+            relocation_budget = relocation_budget.checked_sub(table.len() / 8).context("too many IRX relocations")?;
             for r in table.as_chunks::<8>().0 {
                 let (offset, info) = (u32_at(r, 0)?, u32_at(r, 4)?);
                 let kind = match info & 0xFF {
@@ -77,13 +73,17 @@ impl Irx {
                     0 => continue,
                     t => bail!("relocation type {t} at 0x{offset:X}"),
                 };
-                ensure!(offset as usize + 4 <= segment.data.len(), "relocation at 0x{offset:X} is outside the module");
+                ensure!(
+                    offset.is_multiple_of(4)
+                        && offset.checked_add(4).is_some_and(|end| end as usize <= segment.data.len()),
+                    "relocation at 0x{offset:X} is outside the module"
+                );
                 relocations.push((offset, kind));
             }
         }
         Ok(Irx {
             name,
-            version: u16::from_le_bytes([header[24], header[25]]),
+            version: u16_at(header, 24)?,
             entry: u32_at(header, 4)?,
             gp: u32_at(header, 8)?,
             image: segment.data.clone(),
@@ -171,11 +171,13 @@ pub mod testing {
         put(16, 0x0008_FF80);
         put(28, ph as u32);
         put(32, sh as u32);
+        put(40, 52);
         put(42, 32 | 2 << 16);
         put(46, 40 | 4 << 16);
         put(50, 3);
         put(ph, PT_IOPMOD);
         put(ph + 4, iopmod_at as u32);
+        put(ph + 16, iopmod.len() as u32);
         put(ph + 32, 1);
         put(ph + 36, text_at as u32);
         put(ph + 48, text.len() as u32);
@@ -254,5 +256,19 @@ mod tests {
         let mut d = build("m", &[0], 0, &[]);
         d[16] = 2;
         assert!(Irx::parse(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_module_ranges_and_relocations() {
+        let d = build("m", &[0], 0, &[(0, 2)]);
+        let sh = u32_at(&d, 32).unwrap() as usize;
+        for (at, value) in [(56, u32::MAX), (68, 25), (68, 27), (104, 0x200001), (sh + 96, u32::MAX), (sh + 100, 7)] {
+            let mut bad = d.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(Irx::parse(&bad).is_err(), "offset {at}");
+        }
+        for offset in [1, 8, u32::MAX - 3, u32::MAX] {
+            assert!(Irx::parse(&build("m", &[0, 0], 0, &[(offset, 2)])).is_err());
+        }
     }
 }
