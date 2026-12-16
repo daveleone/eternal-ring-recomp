@@ -13,19 +13,41 @@ use std::time::Duration;
 
 const ZIG_VERSION: &str = "0.14.1";
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_URL: &str = "https://ziglang.org/download/0.14.1/zig-x86_64-windows-0.14.1.zip";
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_SHA256: &str = "554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c";
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_SIZE: u64 = 82_229_343;
+struct ZigArchive {
+    target: &'static str,
+    sha256: &'static str,
+    size: u64,
+}
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_URL: &str = "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz";
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_SHA256: &str = "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c";
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ZIG_ARCHIVE_SIZE: u64 = 49_086_504;
+fn zig_archive(arch: &str, os: &str) -> Option<ZigArchive> {
+    let (target, sha256, size) = match (arch, os) {
+        ("x86_64", "windows") => {
+            ("x86_64-windows", "554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c", 82_229_343)
+        }
+        ("x86_64", "linux") => {
+            ("x86_64-linux", "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c", 49_086_504)
+        }
+        ("aarch64", "linux") => {
+            ("aarch64-linux", "f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b", 44_954_692)
+        }
+        ("x86_64", "macos") => {
+            ("x86_64-macos", "b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43", 51_044_512)
+        }
+        ("aarch64", "macos") => {
+            ("aarch64-macos", "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa", 45_903_552)
+        }
+        _ => return None,
+    };
+    Some(ZigArchive { target, sha256, size })
+}
+
+fn zig_target(arch: &str, os: &str) -> Option<String> {
+    match os {
+        "linux" | "windows" => Some(format!("{arch}-{os}-gnu")),
+        "macos" => Some(format!("{arch}-macos")),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum CompilerKind {
@@ -52,6 +74,9 @@ impl Compiler {
         let mut cmd = Command::new(&self.path);
         if matches!(self.kind, CompilerKind::Zig) {
             cmd.arg("cc");
+            if let Some(target) = zig_target(std::env::consts::ARCH, std::env::consts::OS) {
+                cmd.arg("-target").arg(target);
+            }
             let global = self.cache_dir.join("zig-global-cache");
             let local = self.cache_dir.join("zig-local-cache");
             let _ = fs::create_dir_all(&global);
@@ -130,7 +155,7 @@ pub fn ensure_compiler(
     }
 
     // 4. System zig on PATH (self-contained on both Windows and Linux).
-    if let Some(sys_zig) = probe_command(zig_exe_name(), &["version"]) {
+    if let Some(sys_zig) = probe_command(zig_exe_name(), &["version"], cancel) {
         on_log(format!("Using system Zig: {}", sys_zig.display()));
         return Ok(Compiler { path: sys_zig, kind: CompilerKind::Zig, cache_dir });
     }
@@ -138,7 +163,7 @@ pub fn ensure_compiler(
     // 5. System clang (PATH, or LLVM's default Windows install path), verified with
     //    a quick shared-library link probe so a clang without a Windows SDK/linker
     //    falls through cleanly to portable Zig.
-    if let Some(sys_clang) = find_working_clang(&cache_dir) {
+    if let Some(sys_clang) = find_working_clang(&cache_dir, cancel) {
         on_log(format!("Using system clang: {}", sys_clang.display()));
         return Ok(Compiler { path: sys_clang, kind: CompilerKind::Clang, cache_dir });
     }
@@ -158,7 +183,7 @@ pub fn ensure_compiler(
     Ok(Compiler { path: found, kind: CompilerKind::Zig, cache_dir })
 }
 
-fn find_working_clang(cache_dir: &Path) -> Option<PathBuf> {
+fn find_working_clang(cache_dir: &Path, cancel: &AtomicBool) -> Option<PathBuf> {
     #[allow(unused_mut)]
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from("clang")];
     #[cfg(windows)]
@@ -169,16 +194,16 @@ fn find_working_clang(cache_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    candidates.into_iter().find(|candidate| probe_clang_shared_link(candidate, cache_dir))
+    candidates.into_iter().find(|candidate| probe_clang_shared_link(candidate, cache_dir, cancel))
 }
 
-fn probe_clang_shared_link(clang: &Path, cache_dir: &Path) -> bool {
+fn probe_clang_shared_link(clang: &Path, cache_dir: &Path, cancel: &AtomicBool) -> bool {
     let probe_dir = cache_dir.join(format!("clang-probe-{}", std::process::id()));
     if fs::create_dir_all(&probe_dir).is_err() {
         return false;
     }
     let src = probe_dir.join("probe.c");
-    let out = probe_dir.join(if cfg!(windows) { "probe.dll" } else { "libprobe.so" });
+    let out = probe_dir.join(format!("{}probe{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
     let code = if cfg!(windows) {
         "__declspec(dllexport) int er_probe(void) { return 1; }\n"
     } else {
@@ -190,19 +215,18 @@ fn probe_clang_shared_link(clang: &Path, cache_dir: &Path) -> bool {
         #[cfg(not(windows))]
         cmd.arg("-fPIC");
         cmd.arg(&src).arg("-o").arg(&out);
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
         hide_console(&mut cmd);
-        cmd.status().is_ok_and(|s| s.success()) && out.exists()
+        run_cancellable(cmd, cancel).is_ok() && out.exists()
     };
     let _ = fs::remove_dir_all(&probe_dir);
     ok
 }
 
-fn probe_command(program: &str, args: &[&str]) -> Option<PathBuf> {
+fn probe_command(program: &str, args: &[&str], cancel: &AtomicBool) -> Option<PathBuf> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args);
     hide_console(&mut cmd);
-    if cmd.status().is_ok_and(|s| s.success()) { Some(PathBuf::from(program)) } else { None }
+    if run_cancellable(cmd, cancel).is_ok() { Some(PathBuf::from(program)) } else { None }
 }
 
 fn find_zig_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -220,40 +244,19 @@ fn find_zig_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))]
-fn download_and_extract_zig(
-    cache_dir: &Path,
-    zig_dir: &Path,
+fn copy_archive(
+    mut reader: impl Read,
+    mut out: impl Write,
+    total: u64,
     cancel: &AtomicBool,
-    on_log: &mut impl FnMut(String),
     on_progress: &mut impl FnMut(u64, u64),
-) -> Result<()> {
-    on_log(format!("Downloading portable C compiler (Zig {ZIG_VERSION})..."));
-    let part = cache_dir.join(format!("zig-{ZIG_VERSION}.part"));
-    let response = ureq::get(ZIG_ARCHIVE_URL).call().with_context(|| {
-        format!(
-            "could not download Zig {ZIG_VERSION} from {ZIG_ARCHIVE_URL} (are you offline?). \
-             You can place Zig in tools/zig/ or use 'Locate compiler...' to pick a local zig or clang."
-        )
-    })?;
-
-    let total = response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(ZIG_ARCHIVE_SIZE);
-
-    let mut reader = response.into_body().into_reader();
-    let mut out = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut downloaded = 0u64;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = fs::remove_file(&part);
             bail!("Cancelled by user");
         }
         let n = reader.read(&mut buf).context("reading Zig download stream")?;
@@ -265,12 +268,53 @@ fn download_and_extract_zig(
         downloaded += n as u64;
         on_progress(downloaded, total.max(downloaded));
     }
-    drop(out);
 
-    let actual_sha = format!("{:x}", hasher.finalize());
-    if actual_sha != ZIG_ARCHIVE_SHA256 {
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn download_and_extract_zig(
+    cache_dir: &Path,
+    zig_dir: &Path,
+    cancel: &AtomicBool,
+    on_log: &mut impl FnMut(String),
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled by user");
+    let archive = zig_archive(std::env::consts::ARCH, std::env::consts::OS)
+        .context("No portable Zig for this platform. Use 'Locate compiler...' to select zig or clang.")?;
+    let ext = if cfg!(windows) { "zip" } else { "tar.xz" };
+    let url = format!("https://ziglang.org/download/{ZIG_VERSION}/zig-{}-{ZIG_VERSION}.{ext}", archive.target);
+    on_log(format!("Downloading portable C compiler (Zig {ZIG_VERSION})..."));
+    let part = cache_dir.join(format!("zig-{ZIG_VERSION}.part"));
+    let response = ureq::get(&url)
+        .config()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .build()
+        .call()
+        .with_context(|| {
+            format!(
+                "could not download Zig {ZIG_VERSION} from {url} (are you offline?). \
+             You can place Zig in tools/zig/ or use 'Locate compiler...' to pick a local zig or clang."
+            )
+        })?;
+
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(archive.size);
+
+    let out = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    let actual_sha =
+        copy_archive(response.into_body().into_reader(), out, total, cancel, on_progress).inspect_err(|_| {
+            let _ = fs::remove_file(&part);
+        })?;
+    if actual_sha != archive.sha256 {
         let _ = fs::remove_file(&part);
-        bail!("SHA-256 mismatch for downloaded Zig {ZIG_VERSION}: expected {ZIG_ARCHIVE_SHA256}, got {actual_sha}");
+        bail!("SHA-256 mismatch for downloaded Zig {ZIG_VERSION}: expected {}, got {actual_sha}", archive.sha256);
     }
     on_log(format!("Verified Zig {ZIG_VERSION} SHA-256; extracting..."));
 
@@ -280,7 +324,7 @@ fn download_and_extract_zig(
 
     #[cfg(target_os = "windows")]
     extract_zip(&part, &staging, cancel)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     extract_tar_xz(&part, &staging, cancel)?;
 
     let _ = fs::remove_file(&part);
@@ -288,19 +332,6 @@ fn download_and_extract_zig(
     fs::rename(&staging, zig_dir).with_context(|| format!("moving extracted Zig into {}", zig_dir.display()))?;
     on_log(format!("Zig {ZIG_VERSION} ready."));
     Ok(())
-}
-
-#[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64"))))]
-fn download_and_extract_zig(
-    _cache_dir: &Path,
-    _zig_dir: &Path,
-    _cancel: &AtomicBool,
-    _on_log: &mut impl FnMut(String),
-    _on_progress: &mut impl FnMut(u64, u64),
-) -> Result<()> {
-    bail!(
-        "Automatic Zig download is only configured for x86_64 Windows and Linux. Use 'Locate compiler...' to select zig or clang."
-    );
 }
 
 #[cfg(target_os = "windows")]
@@ -329,7 +360,7 @@ fn extract_zip(archive_path: &Path, dest: &Path, cancel: &AtomicBool) -> Result<
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn extract_tar_xz(archive_path: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()> {
     let file = File::open(archive_path)?;
     let dec = xz2::read::XzDecoder::new(file);
@@ -428,12 +459,6 @@ pub fn compile_and_link(
 
 fn compile_one(compiler: &Compiler, src: &Path, include_dir: &Path, obj: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = compiler.base_cmd();
-    if matches!(compiler.kind, CompilerKind::Zig) {
-        #[cfg(target_os = "windows")]
-        cmd.args(["-target", "x86_64-windows-gnu"]);
-        #[cfg(target_os = "linux")]
-        cmd.args(["-target", "x86_64-linux-gnu"]);
-    }
     cmd.args(["-c", "-O2", "-std=c11", "-fno-strict-aliasing", "-fno-math-errno", "-DPS2RECOMP_DYNAMIC", "-w"]);
     #[cfg(not(windows))]
     cmd.args(["-fPIC", "-fvisibility=hidden"]);
@@ -445,12 +470,6 @@ fn compile_one(compiler: &Compiler, src: &Path, include_dir: &Path, obj: &Path, 
 
 fn link_shared(compiler: &Compiler, objs: &[PathBuf], output_lib: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = compiler.base_cmd();
-    if matches!(compiler.kind, CompilerKind::Zig) {
-        #[cfg(target_os = "windows")]
-        cmd.args(["-target", "x86_64-windows-gnu"]);
-        #[cfg(target_os = "linux")]
-        cmd.args(["-target", "x86_64-linux-gnu"]);
-    }
     cmd.arg("-shared");
     for o in objs {
         cmd.arg(o);
@@ -461,27 +480,47 @@ fn link_shared(compiler: &Compiler, objs: &[PathBuf], output_lib: &Path, cancel:
     run_cancellable(cmd, cancel).with_context(|| format!("linking {}", output_lib.display()))
 }
 
-fn run_cancellable(mut cmd: Command, cancel: &AtomicBool) -> Result<()> {
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+pub(crate) fn run_cancellable(mut cmd: Command, cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled by user");
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("spawning compiler process")?;
-    loop {
+    let mut child = cmd.spawn().with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let status: Result<_> = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Cancelled by user");
+            break Err(anyhow::anyhow!("Cancelled by user"));
         }
-        if let Some(status) = child.try_wait()? {
-            let output = child.wait_with_output()?;
-            if !status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let detail = if !stderr.trim().is_empty() { stderr } else { stdout };
-                bail!("compiler exited with {status}:\n{}", detail.trim());
-            }
-            return Ok(());
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => break Err(e.into()),
         }
-        std::thread::sleep(Duration::from_millis(25));
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    let stdout = stdout.join();
+    let stderr = stderr.join();
+    let status = status?;
+    let stdout = stdout.map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
+    let stderr = stderr.map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    ensure!(
+        status.success(),
+        "{:?} exited with {status}:\n{}\n{}",
+        cmd.get_program(),
+        String::from_utf8_lossy(&stdout).trim(),
+        String::from_utf8_lossy(&stderr).trim()
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -493,3 +532,89 @@ fn hide_console(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_zig_targets_and_archives() {
+        for (arch, os, target) in [
+            ("x86_64", "windows", "x86_64-windows-gnu"),
+            ("x86_64", "linux", "x86_64-linux-gnu"),
+            ("aarch64", "linux", "aarch64-linux-gnu"),
+            ("aarch64", "macos", "aarch64-macos"),
+            ("x86_64", "macos", "x86_64-macos"),
+        ] {
+            assert_eq!(zig_target(arch, os).as_deref(), Some(target));
+            let archive = zig_archive(arch, os).unwrap();
+            assert_eq!(archive.target, format!("{arch}-{os}"));
+            assert_eq!(archive.sha256.len(), 64);
+        }
+        assert!(zig_archive("unknown", "linux").is_none());
+    }
+
+    #[test]
+    fn only_zig_uses_cc_driver() {
+        let cache_dir = std::env::temp_dir().join(format!("er-command-{}", std::process::id()));
+        for name in ["ZIG.exe", "zig-14", "clang-18"] {
+            let path = PathBuf::from(name);
+            let compiler = Compiler { kind: classify_compiler(&path), path, cache_dir: cache_dir.clone() };
+            let cmd = compiler.base_cmd();
+            if name.starts_with("clang") {
+                assert_eq!(cmd.get_args().count(), 0);
+            } else {
+                assert_eq!(cmd.get_args().next().unwrap(), "cc");
+                assert_eq!(cmd.get_envs().count(), 2);
+            }
+        }
+        fs::remove_dir_all(cache_dir).unwrap();
+    }
+
+    #[test]
+    fn probe_rejects_missing_or_unsuccessful_program() {
+        let cancel = AtomicBool::new(false);
+        assert!(probe_command("missing-er-probe-compiler", &[], &cancel).is_none());
+        let exe = std::env::current_exe().unwrap();
+        let program = exe.to_str().unwrap();
+        assert!(probe_command(program, &["--list"], &cancel).is_some());
+        assert!(probe_command(program, &["--invalid-flag"], &cancel).is_none());
+    }
+
+    #[test]
+    fn download_cancels_between_chunks() {
+        let data = vec![42; 256 * 1024];
+        let mut out = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let result = copy_archive(data.as_slice(), &mut out, data.len() as u64, &cancel, &mut |_, _| {
+            cancel.store(true, Ordering::Relaxed)
+        });
+        assert!(result.unwrap_err().to_string().contains("Cancelled"));
+        assert_eq!(out.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn pipe_writer() {
+        if std::env::var_os("ER_TEST_PIPE_WRITER").is_some() {
+            std::io::stdout().write_all(&vec![b'a'; 131072]).unwrap();
+            std::io::stderr().write_all(&vec![b'b'; 131072]).unwrap();
+            std::process::exit(7);
+        }
+    }
+
+    #[test]
+    fn drains_both_pipes_before_exit() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "toolchain::tests::pipe_writer", "--nocapture"]).env("ER_TEST_PIPE_WRITER", "1");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(run_cancellable(cmd, &flag)).unwrap());
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        let message = result.unwrap().unwrap_err().to_string();
+        assert!(message.contains(&"a".repeat(131072)));
+        assert!(message.contains(&"b".repeat(131072)));
+    }
+}
