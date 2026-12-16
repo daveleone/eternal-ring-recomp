@@ -357,9 +357,11 @@ impl Stream {
         if u.vn == 3 && u.vl == 0 && !u.masked && self.mode == 0 && cl == wl {
             // Whole quadwords as they are: nearly all the data a game sends.
             let quads = &words.as_chunks::<4>().0[..(words.len() / 4).min((u.num - u.written) as usize)];
-            for (i, &q) in quads.iter().enumerate() {
-                vu1.data[(addr as usize + i) % vu::DATA_SIZE] = q;
-            }
+            // NUM is at most 256, so a transfer can wrap VU memory only once.
+            let start = addr as usize % vu::DATA_SIZE;
+            let first = quads.len().min(vu::DATA_SIZE - start);
+            vu1.data[start..start + first].copy_from_slice(&quads[..first]);
+            vu1.data[..quads.len() - first].copy_from_slice(&quads[first..]);
             u.written += quads.len() as u32;
             return quads.len() * 16;
         }
@@ -512,6 +514,14 @@ mod tests {
         r.send(&[5, 0, u32::from(reg::FOG), 0]);
         assert_eq!(r.gs.reg(reg::FOG), 5);
         assert_eq!(r.vif.read(CYCLE), 0x0404);
+    }
+
+    #[test]
+    fn v4_32_wraps_at_end_of_vu_memory() {
+        let mut r = Rig::default();
+        r.send(&[0x0100_0101, 0x6C02_03FF, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(r.vu1.data[1023], [1, 2, 3, 4]);
+        assert_eq!(r.vu1.data[0], [5, 6, 7, 8]);
     }
 
     #[test]

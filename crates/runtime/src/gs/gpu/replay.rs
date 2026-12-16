@@ -556,7 +556,7 @@ impl SceneReplayer {
                         }
                         if draw.pipeline.vu1 {
                             let inst = b_base + draw.vertex_start;
-                            pass.draw(0..draw.vertex_end, inst..(inst + 1));
+                            pass.draw(0..draw.vertex_end, inst..(inst + u32::from(draw.instances)));
                         } else {
                             pass.draw((v_base + draw.vertex_start)..(v_base + draw.vertex_end), 0..1);
                         }

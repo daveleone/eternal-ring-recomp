@@ -226,6 +226,36 @@ fn run_native<const SLOT: usize>(vu: &mut Vu1, pc: usize, left: &mut u32, gif: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(has_vu1_code)]
+    #[test]
+    fn native_gpu_setup_stops_at_batch_and_matches_interpreter() {
+        let mut gif = Gif::default();
+        let mut gs = Gs::default();
+        let mut seed = 42u32;
+        for (start, end) in [(0, 0x22), (0x200, 0x228), (0x400, 0x444)] {
+            let program = vu1::PROGRAMS.iter().find(|p| p.addr == start).unwrap();
+            let mut reference = Vu1::default();
+            let mut native = Vu1::default();
+            for _ in 0..16 {
+                let mut state = reference.state();
+                for word in state.data.iter_mut().flatten() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *word = seed;
+                }
+                reference.set_state(&state);
+                native.set_state(&state);
+                for pc in start..end {
+                    reference.exec(Pair::decode(program.code[pc - start], pc), &mut gif, &mut gs);
+                }
+                let mut left = (end - start) as u32;
+                let exit = program.run.unwrap()(&mut native, start, &mut left, &mut gif, &mut gs);
+                assert!(matches!(exit, Exit::Interpret(at) if at == end));
+                assert_eq!(left, 0);
+                assert_eq!(native.state(), reference.state());
+            }
+        }
+    }
+
     #[test]
     fn rejects_invalid_tables_and_accepts_empty_ones() {
         unsafe {

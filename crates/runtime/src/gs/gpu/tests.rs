@@ -1507,7 +1507,7 @@ fn vs_vu1_renders_unlit_lit_point_lit_and_reprojects_cleanly() {
             n_verts: 5,
             fan_flag: false,
             q_last: 1.0 / 500.0,
-            raw_verts: &unlit_raw,
+            raw_verts: bytemuck::cast_slice(&unlit_raw),
         },
         (0.0, 0.0, 1.0 / 500.0),
         0x8014_28C8,
@@ -1535,7 +1535,7 @@ fn vs_vu1_renders_unlit_lit_point_lit_and_reprojects_cleanly() {
             n_verts: 4,
             fan_flag: false,
             q_last: 1.0 / 500.0,
-            raw_verts: &lit_raw,
+            raw_verts: bytemuck::cast_slice(&lit_raw),
         },
         (0.0, 0.0, 1.0 / 500.0),
         0x8064_7800,
@@ -1578,11 +1578,16 @@ fn vs_vu1_renders_unlit_lit_point_lit_and_reprojects_cleanly() {
             n_verts: 4,
             fan_flag: false,
             q_last: 1.0 / 500.0,
-            raw_verts: &view_verts,
+            raw_verts: bytemuck::cast_slice(&view_verts),
         },
         (0.0, 0.0, 1.0 / 500.0),
         0x80F0_DC00,
     ));
+
+    // The two four-vertex strips share a draw, but each retains its
+    // own lighting and provenance in both authoritative and replay passes.
+    let gpu = gs.gpu.as_ref().unwrap();
+    assert_eq!(gpu.pending.last().unwrap().instances, 2);
 
     // 4. Draw a 2D HUD sprite at top-left (x in [2..8], y in [2..8], white) via regular `vs_main`.
     gs.set_gpu_provenance(PROV_2D);
@@ -1884,4 +1889,45 @@ fn tex_pool_evicts_cold_buckets_so_hot_sizes_keep_recycling() {
     assert_eq!(gpu.acquire_texture(64, 64, 1).id, warm_id);
     assert_eq!(gpu.tex_pool_count, MAX_TEX_POOL - 2);
     assert_eq!(gpu.stats.tex_allocs, allocs_before);
+}
+
+#[test]
+fn vu1_instancing_respects_state_changes_and_batch_lengths() {
+    let Some((device, queue)) = test_device() else { return };
+    let mut gs = Gs::default();
+    gs.attach_gpu(device, queue, 1);
+    setup_64x64(&mut gs);
+    gs.write(reg::TEX0_1, 0x1000 | 1 << 14 | 4 << 26 | 4 << 30);
+    let raw = [[0; 4]; 18];
+    let send = |gs: &mut Gs, n: usize| {
+        let desc = Vu1BatchDesc {
+            variant: Vu1Variant::Unlit000,
+            c_mat: [[0.0; 4]; 4],
+            n_mat: [[0.0; 4]; 3],
+            light_col: [[0.0; 4]; 3],
+            ambient: [0.0; 4],
+            point_pos: [0.0; 4],
+            point_col: [0.0; 4],
+            fog_zw: [0.0; 2],
+            n_verts: n as u32,
+            fan_flag: false,
+            q_last: 1.0,
+            raw_verts: &raw[..n * 3],
+        };
+        assert!(gs.draw_vu1_batch(4 | 16, desc, (0.0, 0.0, 1.0), 0));
+    };
+    send(&mut gs, 5);
+    send(&mut gs, 6);
+    gs.write(reg::SCISSOR_1, (31u64 << 16) | (63u64 << 48));
+    send(&mut gs, 5);
+    send(&mut gs, 4);
+    let gpu = gs.gpu.as_ref().unwrap();
+    let [.., merged, clipped, short] = gpu.pending.as_slice() else { panic!("missing draws") };
+    assert_eq!((merged.instances, merged.vertex_end), (2, 12));
+    assert_ne!(merged.scissor, clipped.scissor);
+    assert_eq!((clipped.instances, clipped.vertex_end), (1, 9));
+    assert_eq!((short.instances, short.vertex_end), (1, 6));
+    assert_eq!(gpu.vu1_batches[0].meta[3], 5);
+    assert_eq!(gpu.vu1_batches[1].meta[3], 6);
+    gs.display_texture().unwrap();
 }

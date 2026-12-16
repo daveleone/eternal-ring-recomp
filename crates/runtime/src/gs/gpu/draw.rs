@@ -633,6 +633,7 @@ impl GpuGs {
                         uniform_offset: u_off,
                         vertex_start: v_start,
                         vertex_end: v_end,
+                        instances: 1,
                         sampler_idx: sampler_index(&p_params) as u8,
                     });
                 }
@@ -780,6 +781,39 @@ impl GpuGs {
         }
     }
 
+    fn append_vu1(&mut self, desc: &Vu1BatchDesc<'_>, prim: u64, ztest: u8, tw_f: f32, th_f: f32) -> u32 {
+        let kind = prim & 7;
+        let gouraud = prim & 8 != 0;
+        let textured = prim & 16 != 0;
+        let raw_base = self.vu1_raw_verts.len() as u32;
+        self.vu1_raw_verts.extend(desc.raw_verts.iter().copied().map(crate::vu::gpu_quad));
+        let batch_idx = self.vu1_batches.len() as u32;
+        let prov = if self.provenance != 0 {
+            self.provenance
+        } else if ztest != 1 {
+            1
+        } else {
+            0
+        };
+        let meta_y = (desc.variant as u32)
+            | ((kind as u32) << 2)
+            | (u32::from(desc.fan_flag) << 5)
+            | (u32::from(gouraud) << 6)
+            | (u32::from(textured) << 7);
+        self.vu1_batches.push(Vu1BatchUniform {
+            c_mat: desc.c_mat,
+            n_mat: desc.n_mat,
+            light_col: desc.light_col,
+            ambient: desc.ambient,
+            point_pos: desc.point_pos,
+            point_col: desc.point_col,
+            fog_tex: [desc.fog_zw[0], desc.fog_zw[1], tw_f, th_f],
+            meta: [raw_base, meta_y, prov, desc.n_verts],
+        });
+
+        batch_idx
+    }
+
     /// Queues a raw VU1 geometry batch (`CODE_000`/`CODE_200`/`CODE_400`) for native
     /// GPU vertex transformation, lighting, fog, and culling in `vs_vu1`.
     /// Returns `false` if this batch requires CPU fallback (e.g. self-sampling RT feedback).
@@ -805,6 +839,32 @@ impl GpuGs {
         if uv_mode {
             return false;
         }
+        // A GS state write invalidates reusable_prim. Uploads change
+        // gen_clock, and flushes and ordinary draws clear last_vu1_tex.
+        // On a hit only per-instance data (including provenance) changes.
+        if let Some(tex) = &mut self.last_vu1_tex
+            && tex.reusable_prim.take() == Some(prim)
+            && tex.gen_clock == self.gen_clock
+            && self.vu1_batches.len() < MAX_VU1_BATCHES
+            && self.vu1_raw_verts.len() + desc.raw_verts.len() <= MAX_VU1_RAW_VERTS
+            && let Some(last) = self.pending.last_mut()
+            && last.pipeline.vu1
+            && last.vertex_start + u32::from(last.instances) == self.vu1_batches.len() as u32
+            && last.vertex_end.next_power_of_two() == (num_tris * 3).next_power_of_two()
+        {
+            tex.reusable_prim = Some(prim);
+            let ztest = last.pipeline.ztest;
+            let [_, _, tw, th] = self.vu1_batches.last().unwrap().fog_tex;
+            last.instances += 1;
+            last.vertex_end = last.vertex_end.max(num_tris * 3);
+            self.append_vu1(&desc, prim, ztest, tw, th);
+            self.stats.verts += u64::from(num_tris * 3);
+            if kind == 4 {
+                self.stats.strip_verts += u64::from(num_tris * 3);
+            }
+            return true;
+        }
+
         let ctxt = ((attributes >> 9) & 1) as usize;
         let r = |base: u8| regs[usize::from(base) + ctxt];
 
@@ -889,7 +949,6 @@ impl GpuGs {
         };
 
         let textured = attributes & (1 << 4) != 0;
-        let gouraud = attributes & (1 << 3) != 0;
         let fog_en = attributes & (1 << 5) != 0;
         let blend_en = attributes & (1 << 6) != 0;
         let fba = r(reg::FBA_1) & 1 != 0;
@@ -1040,6 +1099,7 @@ impl GpuGs {
                     let src = TexSource::Bound(tex_id, tex_bg);
                     if mag == min_f {
                         self.last_vu1_tex = Some(LastVu1Tex {
+                            reusable_prim: None,
                             tex0,
                             tex1,
                             clamp,
@@ -1079,35 +1139,28 @@ impl GpuGs {
             tex_hd: [tex_dim[2].max(1), tex_dim[3].max(1), 0, 0],
         };
 
-        let raw_base = self.vu1_raw_verts.len() as u32;
-        self.vu1_raw_verts.extend_from_slice(desc.raw_verts);
-        let batch_idx = self.vu1_batches.len() as u32;
-        let prov = if self.provenance != 0 {
-            self.provenance
-        } else if ztest != 1 {
-            1
-        } else {
-            0
-        };
-        let meta_y = (desc.variant as u32)
-            | ((kind as u32) << 2)
-            | (u32::from(desc.fan_flag) << 5)
-            | (u32::from(gouraud) << 6)
-            | (u32::from(textured) << 7);
-        self.vu1_batches.push(Vu1BatchUniform {
-            c_mat: desc.c_mat,
-            n_mat: desc.n_mat,
-            light_col: desc.light_col,
-            ambient: desc.ambient,
-            point_pos: desc.point_pos,
-            point_col: desc.point_col,
-            fog_tex: [desc.fog_zw[0], desc.fog_zw[1], tw_f, th_f],
-            meta: [raw_base, meta_y, prov, desc.n_verts],
-        });
-
+        let batch_idx = self.append_vu1(&desc, prim, ztest, tw_f, th_f);
         let vert_count = num_tris * 3;
         let emit_vu1_raw = |this: &mut Self, p_key: PipelineKey, p_params: DrawParams, tex: TexSource| {
             let u_off = this.uniform_offset(p_params);
+            // Instance IDs address consecutive batch uniforms. Never cross
+            // a split pass, a state change or a gap in the batch array.
+            if let Some(last) = this.pending.last_mut()
+                && last.pipeline == p_key
+                && last.vertex_start + u32::from(last.instances) == batch_idx
+                && last.vertex_end.next_power_of_two() == vert_count.next_power_of_two()
+                && last.uniform_offset == u_off
+                && last.rt == rt_key
+                && last.depth == depth_key
+                && last.scissor == scissor_rect
+                && last.blend_const.to_bits() == blend_const.to_bits()
+                && tex_source_eq(&last.tex, &tex)
+            {
+                // Bound padding to less than 2x even over a long run.
+                last.vertex_end = last.vertex_end.max(vert_count);
+                last.instances += 1;
+                return;
+            }
             this.pending.push(PendingDraw {
                 rt: rt_key,
                 depth: depth_key,
@@ -1119,6 +1172,7 @@ impl GpuGs {
                 uniform_offset: u_off,
                 vertex_start: batch_idx,
                 vertex_end: vert_count,
+                instances: 1,
                 sampler_idx: sampler_index(&p_params) as u8,
             });
         };
@@ -1228,6 +1282,15 @@ impl GpuGs {
             }
         }
         self.fast_draw = None;
+        if textured
+            && !pabe
+            && !fba
+            && !alpha_always_fail
+            && (alpha_always_pass || afail == 0)
+            && let Some(tex) = &mut self.last_vu1_tex
+        {
+            tex.reusable_prim = Some(prim);
+        }
         self.stats.verts += u64::from(vert_count);
         if kind == 4 {
             self.stats.strip_verts += u64::from(vert_count);
@@ -1480,7 +1543,10 @@ impl GpuGs {
                         cur_sampler = Some(si);
                     }
                     if draw.pipeline.vu1 {
-                        pass.draw(0..draw.vertex_end, draw.vertex_start..(draw.vertex_start + 1));
+                        pass.draw(
+                            0..draw.vertex_end,
+                            draw.vertex_start..(draw.vertex_start + u32::from(draw.instances)),
+                        );
                     } else {
                         pass.draw(draw.vertex_start..draw.vertex_end, 0..1);
                     }

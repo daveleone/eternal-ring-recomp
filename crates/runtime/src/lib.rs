@@ -467,7 +467,7 @@ impl Runtime {
         let timed = gs::stats_enabled();
         let cycles = self.iop_cycles(now);
         let t_iop = timed.then(Instant::now);
-        self.sif.iop.run(cycles);
+        self.sif.iop.run_vblank(cycles);
         self.sif.copy_to_ee(&mut self.mem);
         if let Some(t0) = t_iop {
             fibers::add_iop_ns(t0.elapsed().as_nanos() as u64);
@@ -481,7 +481,7 @@ impl Runtime {
     /// IOP cycles elapsed since the previous blank, clamped to absorb stalls
     /// without losing fractional precision.
     fn iop_cycles(&mut self, now: Duration) -> u64 {
-        const MAX_DT: Duration = Duration::from_millis(60);
+        const MAX_DT: Duration = Duration::from_millis(100);
         let Some(last) = self.last_iop_sync.replace(now) else {
             return iop::CLOCK_HZ / 60;
         };

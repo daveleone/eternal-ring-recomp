@@ -25,13 +25,45 @@ impl Level {
     }
 }
 
-struct Gain(Arc<Level>);
+struct Gain {
+    level: Arc<Level>,
+    smoothed: f32,
+}
 impl Gain {
     fn new(level: Arc<Level>) -> Self {
-        Self(level)
+        let smoothed = level.config.gain(level.focused.load(Ordering::Relaxed));
+        Self { level, smoothed }
     }
     fn current(&self) -> f32 {
-        self.0.config.gain(self.0.focused.load(Ordering::Relaxed))
+        self.level.config.gain(self.level.focused.load(Ordering::Relaxed))
+    }
+    /// Ramps gain per frame over ~5 ms so volume or focus-mute changes never click.
+    fn apply<T: Copy>(
+        &mut self,
+        data: &mut [T],
+        channels: usize,
+        sample_rate: u32,
+        scale_sample: impl Fn(T, f32) -> T,
+    ) {
+        let target = self.current();
+        if (self.smoothed - target).abs() < 1e-6 {
+            self.smoothed = target;
+            scale(data, target, scale_sample);
+            return;
+        }
+        let ramp_frames = (sample_rate as usize / 200).max(1);
+        let max_step = 1.0 / ramp_frames as f32;
+        for frame in data.chunks_mut(channels.max(1)) {
+            let delta = (target - self.smoothed).clamp(-max_step, max_step);
+            self.smoothed += delta;
+            let g = self.smoothed;
+            for sample in frame {
+                *sample = scale_sample(*sample, g);
+            }
+        }
+        if (self.smoothed - target).abs() < 1e-6 {
+            self.smoothed = target;
+        }
     }
 }
 
@@ -105,14 +137,14 @@ fn start(
     let channels = usize::from(config.channels);
     let sample_rate = config.sample_rate.0;
     let err_fn = move |_| failed.store(true, Ordering::Release);
-    let gain = Gain::new(level);
+    let mut gain = Gain::new(level);
 
     let stream = match format {
         SampleFormat::F32 => device.build_output_stream(
             &config,
             move |data: &mut [f32], _| {
                 buffer.fill_f32(data, channels, sample_rate);
-                scale(data, gain.current(), |s, g| s * g);
+                gain.apply(data, channels, sample_rate, |s, g| s * g);
             },
             err_fn,
             None,
@@ -121,7 +153,7 @@ fn start(
             &config,
             move |data: &mut [i16], _| {
                 buffer.fill_i16(data, channels, sample_rate);
-                scale(data, gain.current(), |s, g| (f32::from(s) * g).round() as i16);
+                gain.apply(data, channels, sample_rate, |s, g| (f32::from(s) * g).round() as i16);
             },
             err_fn,
             None,
@@ -130,7 +162,7 @@ fn start(
             &config,
             move |data: &mut [u16], _| {
                 buffer.fill_u16(data, channels, sample_rate);
-                scale(data, gain.current(), |s, g| ((f32::from(s) - 32768.0) * g + 32768.0).round() as u16);
+                gain.apply(data, channels, sample_rate, |s, g| ((f32::from(s) - 32768.0) * g + 32768.0).round() as u16);
             },
             err_fn,
             None,
@@ -170,6 +202,24 @@ mod tests {
         assert_eq!(gain.current(), 0.0);
         level.set_focused(true);
         assert_eq!(gain.current(), 0.25);
+    }
+
+    #[test]
+    fn gain_ramps_smoothly_without_step_clicks() {
+        let config = SharedConfig::new(Config::default());
+        let level = Level::new(config.clone());
+        let mut gain = Gain::new(level.clone());
+        config.update(|c| c.audio.mute_in_background = true);
+        level.set_focused(false);
+
+        let mut buf = [1.0f32; 480];
+        gain.apply(&mut buf, 1, 48_000, |s, g| s * g);
+        let mut prev = 1.0f32;
+        for &v in &buf {
+            assert!((prev - v).abs() <= 0.01, "abrupt gain jump: {prev} -> {v}");
+            prev = v;
+        }
+        assert_eq!(prev, 0.0, "muted by the end of the 10 ms buffer");
     }
 
     #[test]

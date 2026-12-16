@@ -297,8 +297,16 @@ impl Spu2 {
                 }
             }
             REVERB_START..=REVERB_END => self.cores[core].reverb.write_addr_reg(at, value),
-            KON | KON_HIGH => self.cores[core].kon |= half(value, at == KON_HIGH),
-            KOFF | KOFF_HIGH => self.cores[core].koff |= half(value, at == KOFF_HIGH),
+            KON | KON_HIGH => {
+                let mask = half(value, at == KON_HIGH);
+                self.cores[core].kon |= mask;
+                self.cores[core].koff &= !mask;
+            }
+            KOFF | KOFF_HIGH => {
+                let mask = half(value, at == KOFF_HIGH);
+                self.cores[core].koff |= mask;
+                self.cores[core].kon &= !mask;
+            }
             TSA | TSA_LOW => self.cores[core].transfer = self.addr(base + TSA),
             DATA => self.transfer_write(core, value),
             ADMA => {
@@ -1018,6 +1026,21 @@ mod tests {
         assert_eq!(spu2.read16(globals + MVOLXR), 0x7FFE, "where it was");
         steps(&mut spu2, 2);
         assert_eq!(spu2.read16(globals + MVOLXR), 0x7FFF, "swept to the top");
+    }
+
+    #[test]
+    fn key_on_after_key_off_in_the_same_sample_restarts_the_voice() {
+        let mut spu2 = Spu2::default();
+        let flags = adpcm::LOOP_START | adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+        store(&mut spu2, 1, 0x1000, &block(flags, 4));
+        mix(&mut spu2, 1);
+        play(&mut spu2, 1, 0, 0x1000);
+        steps(&mut spu2, 16);
+        // Voice stealing within a single sample: KOFF followed immediately by KON.
+        spu2.write16(CORE + KOFF, 1);
+        spu2.write16(CORE + KON, 1);
+        let out = steps(&mut spu2, 16);
+        assert!(out[0] > 0x3000, "voice should keep playing after KOFF+KON: {out:?}");
     }
 
     #[test]

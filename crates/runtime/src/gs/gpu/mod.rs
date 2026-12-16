@@ -339,6 +339,9 @@ impl GpuGs {
     /// the CLUT change.
     #[inline(always)]
     pub fn invalidate_state(&mut self) {
+        if let Some(tex) = &mut self.last_vu1_tex {
+            tex.reusable_prim = None;
+        }
         self.fast_draw = None;
     }
 
