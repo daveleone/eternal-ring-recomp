@@ -1,8 +1,10 @@
 //! Stereo audio ring buffer between the emulated SPU2 (48 kHz) and the host
 //! audio callback (any sample rate, channel count, or sample format).
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{
+    AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 
 pub const INPUT_RATE: u32 = 48_000;
 /// About 100 ms at 48 kHz: enough to absorb frame-time jitter without building
@@ -11,14 +13,23 @@ const MAX_FRAMES: usize = 4_800;
 /// Gentle fade factor per output frame on underrun to avoid clicks.
 const UNDERRUN_DECAY: f32 = 0.99;
 
+/// One producer and one callback. Packed stereo frames remain atomic even
+/// when the producer evicts old audio while the callback is reading it.
 #[derive(Debug)]
 pub struct AudioBuffer {
-    state: Mutex<State>,
+    ring: Box<[AtomicU32]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    reset: AtomicUsize,
+    // Only the callback uses the resampler. Atomic storage keeps the safe
+    // shared API sound even if a host accidentally overlaps callbacks.
+    history: [AtomicU32; 4],
+    phase: AtomicU64,
+    seen: AtomicUsize,
 }
 
-#[derive(Debug)]
+#[derive(Default)]
 struct State {
-    ring: VecDeque<[i16; 2]>,
     prev: [f32; 2],
     curr: [f32; 2],
     frac: f64,
@@ -27,50 +38,56 @@ struct State {
 
 impl Default for AudioBuffer {
     fn default() -> Self {
-        AudioBuffer {
-            state: Mutex::new(State {
-                ring: VecDeque::with_capacity(MAX_FRAMES),
-                prev: [0.0; 2],
-                curr: [0.0; 2],
-                frac: 0.0,
-                primed: false,
-            }),
+        Self {
+            ring: (0..MAX_FRAMES).map(|_| AtomicU32::new(0)).collect(),
+            head: 0.into(),
+            tail: 0.into(),
+            reset: 0.into(),
+            seen: 0.into(),
+            history: Default::default(),
+            phase: f64::NAN.to_bits().into(),
         }
     }
 }
 
 impl AudioBuffer {
     pub fn push(&self, samples: &[[i16; 2]]) {
-        if samples.is_empty() {
-            return;
+        let samples = &samples[samples.len().saturating_sub(MAX_FRAMES)..];
+        let tail = self.tail.load(Relaxed);
+        let end = tail.wrapping_add(samples.len());
+        // Claim discarded frames before reusing their slots. A racing reader
+        // validates its speculative load by advancing head with compare_exchange.
+        let _ = self.head.try_update(AcqRel, Acquire, |head| {
+            (end.wrapping_sub(head) > MAX_FRAMES).then_some(end.wrapping_sub(MAX_FRAMES))
+        });
+        for (i, &[l, r]) in samples.iter().enumerate() {
+            self.ring[tail.wrapping_add(i) % MAX_FRAMES].store(l as u16 as u32 | ((r as u32) << 16), Relaxed);
         }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let total = s.ring.len() + samples.len();
-        if total > MAX_FRAMES {
-            let drop = (total - MAX_FRAMES).min(s.ring.len());
-            s.ring.drain(..drop);
-        }
-        let skip = samples.len().saturating_sub(MAX_FRAMES);
-        s.ring.extend(&samples[skip..]);
+        self.tail.store(end, Release);
     }
-
+    fn pop(&self) -> Option<[i16; 2]> {
+        let head = self.head.load(Acquire);
+        if head == self.tail.load(Acquire) {
+            return None;
+        }
+        let pair = self.ring[head % MAX_FRAMES].load(Relaxed);
+        self.head.compare_exchange(head, head.wrapping_add(1), AcqRel, Acquire).ok()?;
+        Some([pair as i16, (pair >> 16) as i16])
+    }
     pub fn len(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).ring.len()
+        self.tail.load(Acquire).wrapping_sub(self.head.load(Acquire)).min(MAX_FRAMES)
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     pub fn clear(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.ring.clear();
-        s.prev = [0.0; 2];
-        s.curr = [0.0; 2];
-        s.frac = 0.0;
-        s.primed = false;
+        let head = self.head.load(Acquire);
+        let tail = self.tail.load(Acquire);
+        let _ =
+            self.head.try_update(AcqRel, Acquire, |h| (h.wrapping_sub(head) < tail.wrapping_sub(head)).then_some(tail));
+        self.reset.fetch_add(1, Release);
     }
-
     pub fn fill_f32(&self, out: &mut [f32], channels: usize, sample_rate: u32) {
         self.fill(out, channels, sample_rate, |sample| sample);
     }
@@ -89,13 +106,20 @@ impl AudioBuffer {
         if channels == 0 || sample_rate == 0 || out.is_empty() {
             return;
         }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = self.reset.load(Acquire);
+        let mut s = if reset == self.seen.load(Relaxed) {
+            let [a, b, c, d] = self.history.each_ref().map(|v| f32::from_bits(v.load(Relaxed)));
+            let frac = f64::from_bits(self.phase.load(Relaxed));
+            State { prev: [a, b], curr: [c, d], frac: frac.max(0.0), primed: !frac.is_nan() }
+        } else {
+            State::default()
+        };
         let step = f64::from(INPUT_RATE) / f64::from(sample_rate);
         let direct = sample_rate == INPUT_RATE;
 
         for frame in out.chunks_mut(channels) {
-            let [l, r] = if direct { s.next_direct() } else { s.next_resampled(step) };
-            match channels {
+            let [l, r] = if direct { s.next_direct(self) } else { s.next_resampled(self, step) };
+            match frame.len() {
                 1 => frame[0] = convert((l + r) * 0.5),
                 _ => {
                     frame[0] = convert(l);
@@ -106,12 +130,17 @@ impl AudioBuffer {
                 }
             }
         }
+        for (dst, value) in self.history.iter().zip(s.prev.into_iter().chain(s.curr)) {
+            dst.store(value.to_bits(), Relaxed);
+        }
+        self.phase.store(if s.primed { s.frac } else { f64::NAN }.to_bits(), Relaxed);
+        self.seen.store(reset, Relaxed);
     }
 }
 
 impl State {
-    fn next_direct(&mut self) -> [f32; 2] {
-        if let Some(sample) = self.ring.pop_front() {
+    fn next_direct(&mut self, buffer: &AudioBuffer) -> [f32; 2] {
+        if let Some(sample) = buffer.pop() {
             let pair = to_f32(sample);
             self.curr = pair;
             self.prev = pair;
@@ -122,18 +151,18 @@ impl State {
         }
     }
 
-    fn next_resampled(&mut self, step: f64) -> [f32; 2] {
+    fn next_resampled(&mut self, buffer: &AudioBuffer, step: f64) -> [f32; 2] {
         if !self.primed {
-            let Some(first) = self.ring.pop_front() else { return self.fade_underrun() };
+            let Some(first) = buffer.pop() else { return self.fade_underrun() };
             let pair = to_f32(first);
             self.prev = pair;
-            self.curr = self.ring.pop_front().map_or(pair, to_f32);
+            self.curr = buffer.pop().map_or(pair, to_f32);
             self.frac = 0.0;
             self.primed = true;
         }
 
         while self.frac >= 1.0 {
-            let Some(next) = self.ring.pop_front() else {
+            let Some(next) = buffer.pop() else {
                 self.primed = false;
                 self.frac = 0.0;
                 return self.fade_underrun();
@@ -204,6 +233,21 @@ mod tests {
         assert!((out[5] + 0.5).abs() < 1e-5);
     }
 
+    #[test]
+    fn overflow_wrap_and_clear_reset_history() {
+        let b = AudioBuffer::default();
+        b.push(&[[1, -1]; MAX_FRAMES]);
+        b.push(&[[2, -2]; 3]);
+        for _ in 3..MAX_FRAMES {
+            assert_eq!(b.pop(), Some([1, -1]));
+        }
+        assert_eq!(b.pop(), Some([2, -2]));
+        let mut frame = [0.; 2];
+        b.fill_f32(&mut frame, 2, 96000);
+        b.clear();
+        b.fill_f32(&mut frame, 2, 96000);
+        assert_eq!(frame, [0.; 2]);
+    }
     #[test]
     fn overflow_keeps_newest_frames() {
         let buf = AudioBuffer::default();

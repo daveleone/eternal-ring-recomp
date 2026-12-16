@@ -131,14 +131,14 @@ pub struct Fibers {
     /// What the threads share (VU0, most of COP0), between two of them.
     shared: Box<Ctx>,
     /// Runs interrupt handlers while every thread waits.
-    idle: Box<Ctx>,
+    idle: Option<Box<Ctx>>,
 }
 
 impl Default for Fibers {
     fn default() -> Self {
         let mut idle = Box::new(Ctx::new());
         idle.cop0[COP0_STATUS] |= STATUS_EIE;
-        Fibers { by_thread: BTreeMap::new(), yielder: std::ptr::null(), shared: Box::new(Ctx::new()), idle }
+        Fibers { by_thread: BTreeMap::new(), yielder: std::ptr::null(), shared: Box::new(Ctx::new()), idle: Some(idle) }
     }
 }
 
@@ -147,7 +147,7 @@ struct Fiber {
     run: u32,
     /// Owned; the coroutine's code holds it.
     ctx: *mut Ctx,
-    /// Boxed: [`run`] resumes it through a pointer while the map may change.
+    /// Kept stable while ownership moves between the scheduler and the map.
     co: Box<Co>,
 }
 
@@ -173,11 +173,12 @@ pub(crate) unsafe fn run(rt: *mut Runtime) -> Result<()> {
             unsafe { idle(rt) }?;
             continue;
         };
-        let (co, ctx) = unsafe { prepare(rt, id) }?;
-        // SAFETY: the coroutine stays boxed and in the map while it runs: only
-        // this loop removes fibers, after it returns.
-        let result = unsafe { (*co).resume(()) };
+        let mut fiber = unsafe { prepare(rt, id) }?;
+        // Guest callbacks may borrow all of Runtime. Keep the active stack outside it.
+        let result = fiber.co.resume(());
+        let ctx = fiber.ctx;
         let rt = unsafe { &mut *rt };
+        rt.fibers.by_thread.insert(id, fiber);
         rt.kernel.threads.set_current(None);
         rt.fibers.shared.copy_shared_state(unsafe { &*ctx });
         if let CoroutineResult::Return(()) = result {
@@ -192,7 +193,7 @@ pub(crate) unsafe fn run(rt: *mut Runtime) -> Result<()> {
 }
 
 /// Makes `id` the running thread, starting its coroutine if this run has none.
-unsafe fn prepare(rt: *mut Runtime, id: u32) -> Result<(*mut Co, *mut Ctx)> {
+unsafe fn prepare(rt: *mut Runtime, id: u32) -> Result<Fiber> {
     let r = unsafe { &mut *rt };
     let thread = r.kernel.threads.get(id).context("the kernel picked a thread that does not exist")?.clone();
     if r.fibers.by_thread.get(&id).is_none_or(|f| f.run != thread.run) {
@@ -222,14 +223,14 @@ unsafe fn prepare(rt: *mut Runtime, id: u32) -> Result<(*mut Co, *mut Ctx)> {
         });
         r.fibers.by_thread.insert(id, Fiber { run: thread.run, ctx, co: Box::new(co) });
     }
-    let fiber = &mut r.fibers.by_thread.get_mut(&id).expect("just made");
+    let fiber = r.fibers.by_thread.remove(&id).expect("just made");
     let ctx = unsafe { &mut *fiber.ctx };
     if let Some(result) = r.kernel.threads.take_result(id) {
         ctx.set_return(result);
     }
     ctx.copy_shared_state(&r.fibers.shared);
     r.kernel.threads.set_current(Some(id));
-    Ok((&mut *fiber.co, fiber.ctx))
+    Ok(fiber)
 }
 
 /// Every thread waits, so only an interrupt handler can wake one: runs those
@@ -240,7 +241,8 @@ unsafe fn idle(rt: *mut Runtime) -> Result<()> {
     if !handlers.list.iter().any(|h| handlers.is_enabled(h.source)) {
         bail!("every thread waits ({}), and no interrupt handler is enabled to wake one", r.kernel.threads.waits());
     }
-    let idle: *mut Ctx = &mut *r.fibers.idle;
+    let mut context = r.fibers.idle.take().expect("non-recursive idle");
+    let idle: *mut Ctx = &mut *context;
     unsafe {
         (*idle).ram = r.mem.ram_ptr();
         (*idle).scratchpad = r.mem.scratchpad_ptr();
@@ -249,7 +251,8 @@ unsafe fn idle(rt: *mut Runtime) -> Result<()> {
         take_interrupts(idle);
     }
     let r = unsafe { &mut *rt };
-    r.fibers.shared.copy_shared_state(&r.fibers.idle);
+    r.fibers.shared.copy_shared_state(&context);
+    r.fibers.idle = Some(context);
     if r.kernel.threads.next().is_none() {
         sleep_until_recorded(&r.started, r.video.next_change());
     }

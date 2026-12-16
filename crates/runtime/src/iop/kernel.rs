@@ -378,3 +378,21 @@ impl Iop {
         if was { 0 } else { KE_CPUDI }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arguments_cross_into_stack() {
+        let mut iop = Iop::default();
+        iop.cpu.r[reg::SP] = 0x1000;
+        iop.cpu.r[reg::A0 + 3] = 41;
+        iop.mem.write32(0x1010, 42);
+        assert_eq!((iop.arg(3), iop.arg(4)), (41, 42));
+    }
+    #[test]
+    fn resolve_kernel_imports() {
+        assert_eq!(name(library("cdvdman"), 6), "sceCdRead");
+        assert_eq!(name(library("ioman"), u16::MAX), "?");
+    }
+}

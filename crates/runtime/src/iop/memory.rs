@@ -31,7 +31,7 @@ pub struct Memory {
     /// Hardware registers by the physical address of their word.
     registers: BTreeMap<u32, u32>,
     /// DMA channels started, as bits.
-    dma_started: u32,
+    pub(super) dma_started: u32,
     logged: BTreeSet<u32>,
 }
 

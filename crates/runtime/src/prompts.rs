@@ -2,14 +2,12 @@
 //! 24×24 Keyboard/Mouse icon rendering, and live EE RAM sprite swapping for
 //! Eternal Ring's in-game button prompt sheet (`Sprite::Buttons`, index 41).
 
+use crate::symbols::prompts::*;
+
 use crate::mem::Memory;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Where the game keeps the base address for menu sprite pixel/CLUT offsets.
-const SPRITE_BASE_PTR: u32 = 0x0035_C500;
-/// Pointers to the menu sprites' headers (`width`, `height`, `pixels`, `clut`).
-const SPRITE_TABLE: u32 = 0x01AD_E610;
 /// Index of the button-icon sheet (`○ × △ □`, D-pad, `SELECT`) in `SPRITE_TABLE`.
 const BUTTONS_SPRITE_INDEX: u32 = 41;
 const SHEET_W: usize = 128;
@@ -379,8 +377,7 @@ impl PromptSpriteSwapper {
                 }
             }
             InputDevice::KeyboardMouse => {
-                let wanted = AppliedState::KeyboardMouse(bindings.clone());
-                if self.applied.as_ref() != Some(&wanted) {
+                if !matches!(&self.applied,Some(AppliedState::KeyboardMouse(b)) if b==bindings) {
                     let rebuild = self.kbm_cache.as_ref().is_none_or(|(b, _, _)| b != bindings);
                     if rebuild {
                         let (pixels, clut) = build_kbm_button_sheet(bindings);
@@ -389,7 +386,7 @@ impl PromptSpriteSwapper {
                     if let Some((_, pixels, clut)) = &self.kbm_cache {
                         mem.write_bytes(pix_addr, pixels);
                         mem.write_bytes(clut_addr, clut);
-                        self.applied = Some(wanted);
+                        self.applied = Some(AppliedState::KeyboardMouse(bindings.clone()));
                     }
                 }
             }
@@ -597,6 +594,7 @@ fn glyph_6x8(ch: char) -> [u8; 8] {
         '^' => [0x0C, 0x1E, 0x33, 0x21, 0x00, 0x00, 0x00, 0x00],
         'v' => [0x00, 0x00, 0x21, 0x33, 0x1E, 0x0C, 0x00, 0x00],
         '-' => [0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00],
+        '*' => [0, 33, 18, 63, 18, 33, 0, 0],
         '=' => [0x00, 0x00, 0x3F, 0x00, 0x3F, 0x00, 0x00, 0x00],
         '[' => [0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00],
         ']' => [0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00],
@@ -654,6 +652,11 @@ fn glyph_4x5(ch: char) -> [u8; 5] {
             '<' => [0x02, 0x04, 0x08, 0x04, 0x02],
             '>' => [0x08, 0x04, 0x02, 0x04, 0x08],
             '^' => [0x00, 0x06, 0x0F, 0x09, 0x00],
+            '=' => [0, 15, 0, 15, 0],
+            '\\' => [8, 4, 2, 1, 0],
+            ';' => [0, 4, 0, 4, 8],
+            '`' => [8, 4, 0, 0, 0],
+            '*' => [0, 9, 6, 9, 0],
             '+' => [0x00, 0x04, 0x0E, 0x04, 0x00],
             '-' => [0x00, 0x00, 0x0E, 0x00, 0x00],
             '.' => [0x00, 0x00, 0x00, 0x00, 0x04],

@@ -70,8 +70,9 @@ impl Memory {
 
     fn bytes<const N: usize>(&self, addr: u32) -> [u8; N] {
         match Self::region(addr) {
-            Region::Ram(o) => self.ram[o..o + N].try_into().unwrap(),
-            Region::Scratchpad(o) => self.scratchpad[o..o + N].try_into().unwrap(),
+            Region::Ram(o) if N <= RAM_SIZE - o => self.ram[o..o + N].try_into().unwrap(),
+            Region::Scratchpad(o) if N <= SCRATCHPAD_SIZE - o => self.scratchpad[o..o + N].try_into().unwrap(),
+            Region::Ram(_) | Region::Scratchpad(_) => [0; N],
             Region::Hardware(p) => {
                 // TODO: route to dmac/vif/gif/timers/intc/gs.
                 eprintln!("[mem] unhandled {N}-byte hardware read at 0x{p:08X}");
@@ -82,8 +83,9 @@ impl Memory {
 
     fn store<const N: usize>(&mut self, addr: u32, v: [u8; N]) {
         match Self::region(addr) {
-            Region::Ram(o) => self.ram[o..o + N].copy_from_slice(&v),
-            Region::Scratchpad(o) => self.scratchpad[o..o + N].copy_from_slice(&v),
+            Region::Ram(o) if N <= RAM_SIZE - o => self.ram[o..o + N].copy_from_slice(&v),
+            Region::Scratchpad(o) if N <= SCRATCHPAD_SIZE - o => self.scratchpad[o..o + N].copy_from_slice(&v),
+            Region::Ram(_) | Region::Scratchpad(_) => {}
             Region::Hardware(p) => {
                 // TODO: route to dmac/vif/gif/timers/intc/gs.
                 eprintln!("[mem] unhandled {N}-byte hardware write at 0x{p:08X} = {v:02X?}");
@@ -94,8 +96,8 @@ impl Memory {
     /// Direct borrow of `len` bytes when the range lies wholly in RAM or scratchpad.
     pub fn slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
         match Self::region(addr) {
-            Region::Ram(o) if o + len <= RAM_SIZE => Some(&self.ram[o..o + len]),
-            Region::Scratchpad(o) if o + len <= SCRATCHPAD_SIZE => Some(&self.scratchpad[o..o + len]),
+            Region::Ram(o) if len <= RAM_SIZE - o => Some(&self.ram[o..o + len]),
+            Region::Scratchpad(o) if len <= SCRATCHPAD_SIZE - o => Some(&self.scratchpad[o..o + len]),
             _ => None,
         }
     }
@@ -103,7 +105,7 @@ impl Memory {
     /// `len` bytes from `addr` on.
     pub fn read_bytes(&self, addr: u32, len: usize) -> Vec<u8> {
         match Self::region(addr) {
-            Region::Ram(o) if o + len <= RAM_SIZE => self.ram[o..o + len].to_vec(),
+            Region::Ram(o) if len <= RAM_SIZE - o => self.ram[o..o + len].to_vec(),
             _ => (0..len as u32).map(|i| self.read8(addr.wrapping_add(i))).collect(),
         }
     }
@@ -111,7 +113,7 @@ impl Memory {
     /// Stores `data` from `addr` on, as DMA into RAM would.
     pub fn write_bytes(&mut self, addr: u32, data: &[u8]) {
         match Self::region(addr) {
-            Region::Ram(o) if o + data.len() <= RAM_SIZE => self.ram[o..o + data.len()].copy_from_slice(data),
+            Region::Ram(o) if data.len() <= RAM_SIZE - o => self.ram[o..o + data.len()].copy_from_slice(data),
             _ => {
                 for (i, &b) in data.iter().enumerate() {
                     self.write8(addr.wrapping_add(i as u32), b);
@@ -197,5 +199,17 @@ mod tests {
         m.load(0x0010_0000, &[1, 2, 3, 4], 8).unwrap();
         assert_eq!(m.read32(0x0010_0000), 0x0403_0201);
         assert_eq!(m.read8(0x0010_0004), 0);
+    }
+}
+
+#[test]
+fn crossing_memory_boundary_is_an_unmapped_access() {
+    let mut m = Memory::new();
+    for end in [RAM_SIZE as u32, 0x7000_4000, 0x8200_0000] {
+        m.write32(end - 4, 123);
+        m.write16(end - 1, 42);
+        assert_eq!(m.read16(end - 1), 0);
+        assert_eq!(m.read32(end - 4), 123);
+        assert!(m.slice(end - 1, usize::MAX).is_none());
     }
 }

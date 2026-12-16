@@ -86,6 +86,7 @@ pub struct Vu1 {
     programs: &'static [Program],
     /// By instruction: 1 + the index in `programs` of the program with a
     /// block starting there, if code memory holds that program.
+    gpu_programs: Vec<bool>,
     entries: Box<[u8; CODE_SIZE]>,
     /// Code was written since `entries` was worked out.
     stale: bool,
@@ -119,7 +120,7 @@ pub enum Exit {
 
 enum GpuVu1Outcome {
     Handled,
-    Fallback(usize),
+    Fallback(usize, usize),
 }
 
 impl Default for Vu1 {
@@ -144,6 +145,7 @@ impl Default for Vu1 {
             itop: 0,
             tpc: 0,
             programs: &[],
+            gpu_programs: Vec::new(),
             entries: Box::new([0; CODE_SIZE]),
             stale: false,
             logged: BTreeSet::new(),
@@ -184,6 +186,18 @@ impl Vu1 {
     /// Compiled programs, run where code memory holds them.
     pub fn set_programs(&mut self, programs: &'static [Program]) {
         assert!(programs.len() < usize::from(u8::MAX), "too many VU1 programs");
+        // Registered code is immutable. Hash it once, then find_programs
+        // verifies the entire live range after every MPG upload.
+        self.gpu_programs = programs
+            .iter()
+            .map(|p| {
+                let hash = p.code.iter().fold(0xcbf29ce484222325u64, |h, w| (h ^ w).wrapping_mul(0x100000001b3));
+                matches!(
+                    (p.addr, p.code.len(), hash),
+                    (0, 148, 0xc0e5b9d460707af9) | (0x200, 167, 0x6609f8bdc3651c87) | (0x400, 220, 0x7f79e815dd864a5c)
+                )
+            })
+            .collect();
         self.programs = programs;
         self.stale = true;
     }
@@ -213,7 +227,10 @@ impl Vu1 {
         if gs.has_gpu() && gpu_vu1_enabled() && !self.programs.is_empty() {
             match self.try_gpu_vu1(pc, gif, gs, stats) {
                 GpuVu1Outcome::Handled => return,
-                GpuVu1Outcome::Fallback(resume_pc) => pc = resume_pc,
+                GpuVu1Outcome::Fallback(resume_pc, reason) => {
+                    debug_assert!(reason <= 4);
+                    pc = resume_pc
+                }
             }
         }
         let mut branch = None;
@@ -275,14 +292,17 @@ impl Vu1 {
     /// Attempts to offload Eternal Ring's `CODE_000`, `CODE_200`, or `CODE_400`
     /// vertex batch directly to the GPU `vs_vu1` vertex shader.
     fn try_gpu_vu1(&mut self, pc: usize, gif: &mut Gif, gs: &mut Gs, stats: bool) -> GpuVu1Outcome {
+        if self.stale {
+            self.find_programs();
+        }
         let program = self.entries[pc];
         let fallback = |reason: usize, sample: u64, resume: usize| {
             if stats {
                 crate::fibers::add_vu1_gpu_fallback(reason, sample);
             }
-            GpuVu1Outcome::Fallback(resume)
+            GpuVu1Outcome::Fallback(resume, reason)
         };
-        if program == 0 {
+        if program == 0 || !self.gpu_programs[usize::from(program - 1)] {
             return fallback(0, 0xFFFF_0000_0000 | pc as u64, pc);
         }
         let p_addr = self.programs[usize::from(program - 1)].addr;
@@ -940,6 +960,56 @@ fn result(r: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires ER_SLUS pointing at the original SLUS_200.15 executable"]
+    fn gpu_matches_disc_programs() {
+        let elf = std::fs::read(std::env::var_os("ER_SLUS").unwrap()).unwrap();
+        let mut gif = Gif::default();
+        let mut gs = Gs::default();
+        for (addr, entry, offset, len) in
+            [(0, 0x22, 2442272, 148), (0x200, 0x228, 2440880, 167), (0x400, 0x444, 2439072, 220)]
+        {
+            let code: Vec<_> =
+                elf[offset..offset + len * 8].as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
+            let mut vu = Vu1::default();
+            for (i, &word) in code.iter().enumerate() {
+                vu.write_code(addr + i, word);
+            }
+            vu.set_programs(Box::leak(Box::new([Program {
+                addr,
+                code: code.leak(),
+                starts: Box::leak(Box::new([entry as u16])),
+                run: None,
+            }])));
+            assert!(matches!(vu.try_gpu_vu1(entry, &mut gif, &mut gs, false), GpuVu1Outcome::Fallback(_, 1)));
+            vu.write_code(addr + len - 1, vu.code[addr + len - 1] ^ 1);
+            assert!(matches!(vu.try_gpu_vu1(entry, &mut gif, &mut gs, false), GpuVu1Outcome::Fallback(_, 0)));
+        }
+    }
+    #[test]
+    fn gpu_requires_verified_code_and_valid_packets() {
+        static PROGRAMS: [Program; 1] = [Program { addr: 0, code: &[0; 148], starts: &[0x22], run: None }];
+        let mut vu = Vu1::default();
+        vu.set_programs(&PROGRAMS);
+        let mut gif = Gif::default();
+        let mut gs = Gs::default();
+        let mut reason = |vu: &mut Vu1| match vu.try_gpu_vu1(0x22, &mut gif, &mut gs, false) {
+            GpuVu1Outcome::Fallback(0x22, r) => r,
+            _ => panic!("expected batch fallback"),
+        };
+        assert_eq!(reason(&mut vu), 0);
+        // Stand in for a trusted registration without embedding game code.
+        vu.gpu_programs[0] = true;
+        assert_eq!(reason(&mut vu), 1);
+        vu.data[0] = [0x8000 | 100, 3 << 28 | 3 << 15 | 1 << 14, 0x412, 0];
+        assert_eq!(reason(&mut vu), 2);
+        vu.data[0][0] = 0x8003;
+        assert_eq!(reason(&mut vu), 3);
+        vu.write_code(100, 1);
+        assert_eq!(reason(&mut vu), 0);
+        vu.write_code(100, 0);
+        assert_eq!(reason(&mut vu), 3);
+    }
 
     /// Assembles instruction pairs at `at`, ending the last one.
     pub(super) fn program(vu: &mut Vu1, at: usize, pairs: &[(u32, u32)]) {

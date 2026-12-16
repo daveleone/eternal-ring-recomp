@@ -5,6 +5,8 @@
 //! hook runs before the update, so the game still moves the player, clamps
 //! the view and ignores all of it outside its own control (menus, events).
 
+use crate::symbols::player::*;
+
 use crate::mem::Memory;
 use crate::sif::pad::{PRESSURE_ORDER, button};
 use crate::{Ctx, Runtime};
@@ -13,43 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-mod character {
-    const BASE: u32 = 0x001F_F390;
-    /// Counted down at the update's start; the pad is read only at 0.
-    pub const BUSY: u32 = BASE + 364;
-    /// Non-zero: the update hands over to a scripted move (0x0011CB58).
-    pub const SCRIPTED: u32 = BASE + 368;
-    /// The key config's button masks (set by 0x00119C08), in [`super::Key`] order.
-    pub const KEYS: u32 = BASE + 372;
-    /// 2 when the pad reports pressures: then movement follows them.
-    pub const PAD_MODE: u32 = BASE + 424;
-}
-
-mod camera {
-    /// Radians, kept within ±[`super::PITCH_LIMIT`].
-    pub const PITCH: u32 = 0x001F_F350;
-    /// Radians, kept within ±π.
-    pub const YAW: u32 = 0x001F_F354;
-}
-
-/// Non-zero while a message or an event holds the player.
-const EVENT: u32 = 0x001F_FAA4;
-/// Non-zero while the in-game pause / inventory menu is open (`0x001F_F890 + 620`).
-const MENU_OPEN: u32 = 0x001F_FAFC;
-/// Non-zero while a subscreen (Magic Lab, Save/Load) is active (`0x001F_F890 + 621`).
-const SUBSCREEN: u32 = 0x001F_FAFD;
-/// Equipped Magic Ring slot index (`0..=4`, `0x001F_F890 + 609`).
-const RING_INDEX: u32 = 0x001F_FAF1;
-/// Five equipped Magic Ring slot IDs (`0x001F_F890 + 610..615`).
-const RING_SLOTS: u32 = 0x001F_FAF2;
-/// Pointer to the Magic Ring table (`gp - 21140`), 256 bytes per ring entry.
-const RING_TABLE_PTR: u32 = 0x0035_B8DC;
-/// The buttons held this frame (`gp - 21320`), as the update reads them.
-const HELD: u32 = 0x0035_B828;
-/// Newly pressed buttons this frame (`gp - 21316`).
-const PRESSED: u32 = 0x0035_B82C;
-/// The game's copy of the pad's pressure bytes, in [`PRESSURE_ORDER`].
-const PRESSURES: u32 = 0x001F_6598;
 const PRESSURE_MODE: u32 = 2;
 /// Vblanks without an active gameplay update before `in_gameplay` clears.
 const GAMEPLAY_STALE_VBLANKS: u8 = 3;

@@ -423,7 +423,7 @@ impl SharedInterpolator {
     /// The correction for a frame presented at `now`; `pending_look` is the
     /// summed [`crate::player::Steering::peek_look`] of every source.
     pub fn sample(&self, now: Instant, pending_look: (f32, f32)) -> FrameCorrection {
-        self.lock().sample(now, pending_look).0
+        Interpolator::sample(self.lock(), now, pending_look).0
     }
 
     /// Atomically reads `peek_look` and returns the matching `(FrameCorrection, frame)`
@@ -433,9 +433,9 @@ impl SharedInterpolator {
         now: Instant,
         peek_look: impl FnOnce() -> (f32, f32),
     ) -> (FrameCorrection, Option<(Arc<RecordedFrame>, f32)>) {
-        let mut inner = self.lock();
+        let inner = self.lock();
         let pending = peek_look();
-        inner.sample(now, pending)
+        Interpolator::sample(inner, now, pending)
     }
 
     /// Lock-free check for whether a replayable recorded frame is currently published.
@@ -561,10 +561,11 @@ impl LookCalibration {
 struct Slot {
     /// `M_N`.
     now: M4,
-    /// `M_N^-1`; `None` for degenerate matrices (camera-only correction).
-    inv: Option<M4>,
+    /// Inverse model, view and screen transforms for this tick.
+    suffix: M4,
+    rigid: Option<(Rigidish, Rigidish)>,
     /// `M_{N-1}` of the same object, if it can be interpolated from.
-    prev: Option<M4>,
+    prev: M4,
 }
 
 #[derive(Debug, Clone)]
@@ -574,7 +575,7 @@ struct Tick {
     pose: Option<Pose>,
     /// `WorldView_N` and its inverse.
     wv: M4,
-    wv_inv: M4,
+
     /// `ViewScreen_N` and its inverse.
     vs: M4,
     vs_inv: Option<M4>,
@@ -584,7 +585,7 @@ struct Tick {
     prev_pose: Option<Pose>,
     /// Tick N-1's `(yaw, pitch)` when its pose is `prev_pose`.
     prev_look: Option<(f64, f64)>,
-    slots: Vec<Slot>,
+    slots: Vec<Option<Slot>>,
     matrices: HashMap<ObjectKey, (u64, M4)>,
     gameplay: bool,
     sky_shift: Option<f32>,
@@ -593,7 +594,7 @@ struct Tick {
 
 #[derive(Default)]
 struct Interpolator {
-    cur: Option<Tick>,
+    cur: Option<Arc<Tick>>,
     /// EMA of the time between ticks, seconds.
     tick_dt: Option<f64>,
     calibration: LookCalibration,
@@ -699,6 +700,7 @@ impl Interpolator {
 
         let prev_matrices = usable_prev.filter(|_| prev_pose.is_some()).map(|p| &p.matrices);
         let mut matrices = HashMap::with_capacity(objects.len());
+        let suffix = mul4(&invert(&wv).unwrap_or(I4), &vs_inv.unwrap_or(I4));
         let slots = objects
             .iter()
             .map(|&(key, generation, ref m, _)| {
@@ -708,18 +710,20 @@ impl Interpolator {
                     .and_then(|pm| pm.get(&key))
                     .filter(|(g, _)| *g == generation)
                     .map(|&(_, m)| m)
-                    .filter(|p| !teleported(p, &now_m));
-                Slot { now: now_m, inv: invert(&now_m), prev }
+                    .filter(|p| *p != now_m)?;
+                let rigid = Rigidish::of(&prev).zip(Rigidish::of(&now_m));
+                if teleported(&prev, &now_m, rigid) {
+                    return None;
+                }
+                Some(Slot { now: now_m, prev, rigid, suffix: mul4(&invert(&now_m)?, &suffix) })
             })
             .collect();
 
-        let wv_inv = invert(&wv).unwrap_or(I4);
-        self.cur = Some(Tick {
+        self.cur = Some(Arc::new(Tick {
             at: now,
             cam,
             pose,
             wv,
-            wv_inv,
             vs,
             vs_inv,
             inactive,
@@ -730,16 +734,16 @@ impl Interpolator {
             gameplay: signals.gameplay,
             sky_shift: signals.sky_shift,
             frame,
-        });
+        }));
         self.last_lead = None;
     }
 
     fn sample(
-        &mut self,
+        mut inner: MutexGuard<'_, Self>,
         now: Instant,
         pending_look: (f32, f32),
     ) -> (FrameCorrection, Option<(Arc<RecordedFrame>, f32)>) {
-        let Some(tick) = &self.cur else {
+        let Some(tick) = inner.cur.clone() else {
             return (FrameCorrection::identity(0, 0.0, 0.0), None);
         };
         let frame = tick.frame.clone();
@@ -747,12 +751,12 @@ impl Interpolator {
         let (Some(pose), Some(vs_inv), None) = (tick.pose, tick.vs_inv, tick.inactive) else {
             return (FrameCorrection::identity(tick.slots.len(), az, cz), frame);
         };
-        let tick_dt = self.tick_dt.unwrap_or(DEFAULT_TICK);
+        let tick_dt = inner.tick_dt.unwrap_or(DEFAULT_TICK);
         let elapsed = now.saturating_duration_since(tick.at).as_secs_f64();
         let alpha = (elapsed / tick_dt).clamp(0.0, 1.0);
 
-        let lead_yaw = self.calibration.yaw_sign().filter(|_| tick.gameplay);
-        let lead_pitch = self.calibration.pitch_sign().filter(|_| tick.gameplay);
+        let lead_yaw = inner.calibration.yaw_sign().filter(|_| tick.gameplay);
+        let lead_pitch = inner.calibration.pitch_sign().filter(|_| tick.gameplay);
         let (mut dyaw, mut dpitch) = (f64::from(pending_look.0), f64::from(pending_look.1));
         if !dyaw.is_finite() || !dpitch.is_finite() {
             (dyaw, dpitch) = (0.0, 0.0);
@@ -765,6 +769,10 @@ impl Interpolator {
             }
             None => 0.0,
         };
+        // Publish the lead while synchronized with the tick. The immutable
+        // snapshot keeps the view, slots and recorded frame paired after unlock.
+        inner.last_lead = (lead_yaw.is_some() || lead_pitch.is_some()).then_some((dyaw, dpitch));
+        drop(inner);
         // The render camera relative to tick N's, in N's view space:
         // `view_render = turn * view_N + turn * R_N * (pos_N - pos_render)`.
         let (yaw, pitch) = (f64::from(tick.cam.yaw), f64::from(tick.cam.pitch));
@@ -779,10 +787,8 @@ impl Interpolator {
             .and_then(|shift| sky_correction(&tick.vs, f64::from(shift), pitch, sky_look.0, sky_look.1))
             .map_or(IDENTITY, |m| to_mat4(&m));
         let turn = if lead_yaw.is_some() || lead_pitch.is_some() {
-            self.last_lead = Some((dyaw, dpitch));
             look_delta(&pose.r, lead_yaw.unwrap_or(0.0) * dyaw, lead_pitch.unwrap_or(0.0) * dpitch)
         } else {
-            self.last_lead = None;
             match tick.prev_pose {
                 Some(p) => slerp3(&I3, &mul3(&p.r, &transpose3(&pose.r)), 1.0 - alpha),
                 None => I3,
@@ -801,23 +807,14 @@ impl Interpolator {
         matrices.push(camera);
         matrices.push(IDENTITY);
         matrices.push(sky);
+        let prefix = mul4(&mul4(&tick.vs, &delta), &tick.wv);
         for slot in &tick.slots {
-            let (Some(prev), Some(inv)) = (slot.prev, slot.inv) else {
+            let Some(slot) = slot.as_ref().filter(|_| alpha < 1.0) else {
                 matrices.push(camera);
                 continue;
             };
-            if alpha >= 1.0 || prev == slot.now {
-                matrices.push(camera);
-                continue;
-            }
-            let m_alpha = interp_matrix(&prev, &slot.now, alpha);
-            let local = mul4(&m_alpha, &inv);
-            if is_identity(&local) {
-                matrices.push(camera);
-                continue;
-            }
-            let inner = mul4(&delta, &mul4(&tick.wv, &mul4(&local, &tick.wv_inv)));
-            matrices.push(conj(&inner));
+            let m = interp_prepared(&slot.prev, &slot.now, alpha, slot.rigid);
+            matrices.push(to_mat4(&mul4(&mul4(&prefix, &m), &slot.suffix)));
         }
         (FrameCorrection { active: true, alpha: alpha as f32, az, cz, matrices }, frame)
     }
@@ -955,18 +952,19 @@ fn look_delta(r: &M3, dyaw: f64, dpitch: f64) -> M3 {
     mul3(&axis_angle([1.0, 0.0, 0.0], dpitch), &axis_angle(up, dyaw))
 }
 
-fn teleported(a: &M4, b: &M4) -> bool {
+fn teleported(a: &M4, b: &M4, rigid: Option<(Rigidish, Rigidish)>) -> bool {
     let moved = dist3([a[0][3], a[1][3], a[2][3]], [b[0][3], b[1][3], b[2][3]]);
     if moved > TELEPORT_DISTANCE {
         return true;
     }
-    match (Rigidish::of(a), Rigidish::of(b)) {
-        (Some(ra), Some(rb)) => rotation_angle(&mul3(&transpose3(&ra.r), &rb.r)) > TELEPORT_ANGLE,
+    match rigid {
+        Some((ra, rb)) => rotation_angle(&mul3(&transpose3(&ra.r), &rb.r)) > TELEPORT_ANGLE,
         _ => false,
     }
 }
 
 /// A 3x3 that is a rotation times a per-axis scale.
+#[derive(Debug, Clone, Copy)]
 struct Rigidish {
     r: M3,
     scale: V3,
@@ -992,14 +990,18 @@ impl Rigidish {
 }
 
 /// `M_alpha` between `a` (tick N-1) and `b` (tick N).
+#[cfg(test)]
 fn interp_matrix(a: &M4, b: &M4, alpha: f64) -> M4 {
+    interp_prepared(a, b, alpha, Rigidish::of(a).zip(Rigidish::of(b)))
+}
+fn interp_prepared(a: &M4, b: &M4, alpha: f64, rigid: Option<(Rigidish, Rigidish)>) -> M4 {
     if alpha >= 1.0 || a == b {
         return *b;
     }
     let t = lerp3([a[0][3], a[1][3], a[2][3]], [b[0][3], b[1][3], b[2][3]], alpha);
     let affine = |m: &M4| m[3] == [0.0, 0.0, 0.0, 1.0];
-    match (Rigidish::of(a), Rigidish::of(b)) {
-        (Some(ra), Some(rb)) if affine(a) && affine(b) => {
+    match rigid {
+        Some((ra, rb)) if affine(a) && affine(b) => {
             let mut r = slerp3(&ra.r, &rb.r, alpha);
             let scale = lerp3(ra.scale, rb.scale, alpha);
             for row in &mut r {
@@ -1645,5 +1647,23 @@ mod tests {
             assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{q:?}: {got:?} vs {want:?}");
         }
         assert!(sky_correction(&vs, shift, pitch, 0.0, 0.0).is_none());
+    }
+}
+
+#[test]
+fn prepared_correction_matches_original_product() {
+    let view = compose(&I3, [1., 2., 3.]);
+    let delta = compose(&I3, [2., 3., 5.]);
+    let model = compose(&I3, [4., 5., 6.]);
+    let inv = invert(&model).unwrap();
+    let screen = compose(&I3, [0., -2., 4.]);
+    let vi = invert(&view).unwrap();
+    let si = invert(&screen).unwrap();
+    let prefix = mul4(&mul4(&screen, &delta), &view);
+    let suffix = mul4(&inv, &mul4(&vi, &si));
+    for i in 0..=16 {
+        let m = interp_matrix(&I4, &model, i as f64 / 16.);
+        let inner = mul4(&delta, &mul4(&view, &mul4(&mul4(&m, &inv), &vi)));
+        assert_eq!(mul4(&mul4(&prefix, &m), &suffix), mul4(&mul4(&screen, &inner), &si));
     }
 }

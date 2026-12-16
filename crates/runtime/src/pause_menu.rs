@@ -9,12 +9,12 @@
 //! pointing it at `f_00166CD0` so the native ornate pillar frame stays live
 //! behind our overlay until the player closes it.
 
+use crate::symbols::pause_menu::*;
+
 use crate::{Ctx, Runtime};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Pause menu state struct (`0x01AE0000 - 6128`).
-const MENU_STATE_ADDR: u32 = 0x01AD_E810;
 const STATE_OFF: u32 = 0;
 const TIMER_OFF: u32 = 4;
 const SETTINGS_SEL_OFF: u32 = 20;
@@ -26,20 +26,11 @@ const STATE_SETTINGS_SUBMENU: u32 = 6;
 /// Unused slot in the pause-menu function table (`0x00348340`).
 const STATE_PC_OPTIONS: u32 = 16;
 
-/// Pause-menu state dispatcher table (24 × `u32` function pointers).
-const STATE_TABLE_ADDR: u32 = 0x0034_8340;
-/// `f_00166CD0`: renders the ornate bronze pillars and stone frame background.
-const DRAW_FRAME_BG_ADDR: u32 = 0x0016_6CD0;
-
-/// Widget 4 (`Settings` submenu: `Options`, `Sound`, `Controller`).
-const SETTINGS_WIDGET_ADDR: u32 = 0x0034_39A0;
 const SETTINGS_LABEL_OFFSET: u32 = 16;
 const SETTINGS_LABEL_STRIDE: u32 = 80;
 const PC_OPTIONS_INDEX: i16 = 3;
 const PC_OPTIONS_LABEL: &[u8] = b"PC Options\0";
 
-/// Animated menu cursor struct (`0x01AE0000 - 5816`).
-const CURSOR_STRUCT_ADDR: u32 = 0x01AD_E948;
 const CURSOR_TARGET_X_OFF: u32 = 8;
 const CURSOR_ANIM_OFF: u32 = 28;
 const GP_CURSOR_X_OFFSET: i32 = -18028;
@@ -132,7 +123,7 @@ fn hide_game_cursor(ctx: &Ctx, mem: &mut crate::mem::Memory) {
     mem.write32(CURSOR_STRUCT_ADDR + CURSOR_ANIM_OFF, 0);
     let gp = ctx.gpr[crate::ctx::reg::GP].lo as u32;
     let cursor_x_addr = gp.wrapping_add(GP_CURSOR_X_OFFSET as u32);
-    if cursor_x_addr >= 0x0010_0000 && cursor_x_addr < crate::mem::RAM_SIZE as u32 {
+    if cursor_x_addr >= IMAGE_BASE && cursor_x_addr < crate::mem::RAM_SIZE as u32 {
         mem.write32(cursor_x_addr, OFFSCREEN_X);
     }
 }

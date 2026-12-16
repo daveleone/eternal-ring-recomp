@@ -220,14 +220,24 @@ impl Stream {
             }
             Next::Direct { mut left, mut quad, mut have } => {
                 let used = words.len().min(left as usize * 4 - have);
+                let mut batch = [0u128; 64];
+                let mut count = 0;
                 for &w in &words[..used] {
                     quad[have] = w;
                     have += 1;
                     if have == 4 {
                         let q = quad.iter().rev().fold(0, |q, &w| q << 32 | u128::from(w));
-                        gif.write(Path::Two, gs, &[q]);
+                        batch[count] = q;
+                        count += 1;
+                        if count == batch.len() {
+                            gif.write(Path::Two, gs, &batch);
+                            count = 0;
+                        }
                         (left, have) = (left - 1, 0);
                     }
+                }
+                if count != 0 {
+                    gif.write(Path::Two, gs, &batch[..count]);
                 }
                 (if left == 0 { Next::Code } else { Next::Direct { left, quad, have } }, used)
             }
