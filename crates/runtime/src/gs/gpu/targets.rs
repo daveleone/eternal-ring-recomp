@@ -25,6 +25,7 @@ impl GpuGs {
         self.present_ring = [None, None, None];
         self.last_rt = None;
         self.last_tex = None;
+        self.last_vu1_tex = None;
         self.fast_draw = None;
         self.has_valid_feedback_snap = false;
     }

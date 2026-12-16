@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "game"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -2990,7 +2990,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r5900"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "rand"
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "recomp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "formats",
@@ -3159,7 +3159,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4023,7 +4023,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vu1-check"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "recomp",
  "runtime",
@@ -5134,7 +5134,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "formats",

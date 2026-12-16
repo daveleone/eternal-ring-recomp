@@ -368,6 +368,20 @@ pub(super) struct PendingCopy {
     pub(super) height: u32,
 }
 
+pub(super) struct LastVu1Tex {
+    pub(super) tex0: u64,
+    pub(super) tex1: u64,
+    pub(super) clamp: u64,
+    pub(super) texa: u64,
+    pub(super) clut_hash: u64,
+    pub(super) gen_clock: u64,
+    pub(super) flags_bits: u32,
+    pub(super) tex_source: TexSource,
+    pub(super) wrap_u: [i32; 4],
+    pub(super) wrap_v: [i32; 4],
+    pub(super) tex_dim: [i32; 4],
+}
+
 pub(super) struct FeedbackSnapshot {
     pub(super) id: u64,
     pub(super) texture: wgpu::Texture,

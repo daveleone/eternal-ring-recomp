@@ -21,6 +21,7 @@ impl GpuGs {
         }
         if upgraded {
             self.last_tex = None;
+            self.last_vu1_tex = None;
             self.fast_draw = None;
         }
     }
@@ -36,11 +37,15 @@ impl GpuGs {
 
     pub(super) fn acquire_texture(&mut self, width: u32, height: u32, mip_level_count: u32) -> PooledTexture {
         let pool_key = (width, height, mip_level_count);
-        if let Some(list) = self.tex_pool.get_mut(&pool_key)
+        if let Some((last_hit, list)) = self.tex_pool.get_mut(&pool_key)
             && let Some(res) = list.pop()
         {
+            *last_hit = self.frame_clock;
             self.tex_pool_count -= 1;
             self.stats.tex_pool_hits += 1;
+            if list.is_empty() {
+                self.tex_pool.remove(&pool_key);
+            }
             return res;
         }
         self.stats.tex_allocs += 1;
@@ -101,12 +106,26 @@ impl GpuGs {
     }
 
     pub(super) fn recycle_texture(&mut self, res: PooledTexture) {
-        if self.tex_pool_count >= MAX_TEX_POOL {
-            return;
-        }
         let sz = res.texture.size();
         let pool_key = (sz.width, sz.height, res.texture.mip_level_count());
-        self.tex_pool.entry(pool_key).or_default().push(res);
+        if self.tex_pool_count >= MAX_TEX_POOL {
+            // Make room for sizes used by the new area. Replacing an identical
+            // texture in the oldest bucket would leave the pool unchanged.
+            let Some((&victim, (_, list))) = self.tex_pool.iter_mut().min_by_key(|(_, (hit, _))| *hit) else {
+                return;
+            };
+            if victim == pool_key {
+                return;
+            }
+            list.pop();
+            self.tex_pool_count -= 1;
+            if list.is_empty() {
+                self.tex_pool.remove(&victim);
+            }
+        }
+        let entry = self.tex_pool.entry(pool_key).or_insert_with(|| (self.frame_clock, Vec::new()));
+        entry.0 = self.frame_clock;
+        entry.1.push(res);
         self.tex_pool_count += 1;
     }
 
@@ -159,6 +178,7 @@ impl GpuGs {
         self.flush();
         self.tex_cache.clear();
         self.last_tex = None;
+        self.last_vu1_tex = None;
         self.fast_draw = None;
     }
 
@@ -359,6 +379,7 @@ impl GpuGs {
                 }
             }
             self.last_tex = None;
+            self.last_vu1_tex = None;
         }
 
         let (hd, hd_pending) = self.prepare_texels(mem, clut, &key, csa);

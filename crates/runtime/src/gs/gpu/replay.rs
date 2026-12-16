@@ -496,6 +496,7 @@ impl SceneReplayer {
                     let mut cur_sampler: Option<usize> = None;
                     let mut cur_tex_id: Option<u64> = None;
                     let mut cur_date_rt: Option<RtKey> = None;
+                    let mut cur_uniform_off: Option<u32> = None;
 
                     for draw in &batch.draws[i..end] {
                         if cur_pipeline != Some(draw.pipeline) {
@@ -519,7 +520,11 @@ impl SceneReplayer {
                             }
                             cur_date_rt = draw.date_rt;
                         }
-                        pass.set_bind_group(0, &self.uniform_bg, &[u_base + draw.uniform_offset]);
+                        let u_off = u_base + draw.uniform_offset;
+                        if cur_uniform_off != Some(u_off) {
+                            pass.set_bind_group(0, &self.uniform_bg, &[u_off]);
+                            cur_uniform_off = Some(u_off);
+                        }
                         match &draw.tex {
                             TexSource::Dummy => {
                                 if cur_tex_id != Some(0) {
