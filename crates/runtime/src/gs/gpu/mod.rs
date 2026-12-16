@@ -74,8 +74,8 @@ pub struct GpuGs {
     rts: HashMap<RtKey, RenderTarget>,
     depths: HashMap<DepthKey, DepthTarget>,
     tex_cache: HashMap<TexCacheKey, CachedTexture>,
-    /// Reusable GPU textures keyed by `(width, height, mip_level_count)`.
-    tex_pool: HashMap<(u32, u32, u32), Vec<PooledTexture>>,
+    /// Reusable GPU textures keyed by `(width, height, mip_level_count)`, paired with last-hit `frame_clock`.
+    tex_pool: HashMap<(u32, u32, u32), (u64, Vec<PooledTexture>)>,
     tex_pool_count: usize,
     /// In-flight textures replaced mid-batch; recycled into `tex_pool` once safe.
     retired_textures: Vec<(u64, PooledTexture)>,
@@ -103,6 +103,7 @@ pub struct GpuGs {
     decode_buf: Vec<u8>,
     last_rt: Option<(RtKey, u32, u64)>,
     last_tex: Option<(TexCacheKey, u64, bool, u64, wgpu::BindGroup, [i32; 2])>,
+    last_vu1_tex: Option<LastVu1Tex>,
     /// Texture dumping and HD replacements, if set up.
     packs: Option<TexturePacks>,
     fast_draw: Option<FastDrawCache>,
@@ -240,6 +241,7 @@ impl GpuGs {
             decode_buf: Vec::new(),
             last_rt: None,
             last_tex: None,
+            last_vu1_tex: None,
             packs: None,
             fast_draw: None,
             has_valid_feedback_snap: false,
@@ -311,6 +313,7 @@ impl GpuGs {
             self.tex_pool.clear();
             self.tex_pool_count = 0;
             self.last_tex = None;
+            self.last_vu1_tex = None;
         }
         self.anisotropy = level;
         self.sampler_bgs = make_sampler_bgs(&self.device, &self.sampler_bgl, level);

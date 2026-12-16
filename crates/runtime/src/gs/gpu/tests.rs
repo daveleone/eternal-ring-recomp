@@ -1540,6 +1540,12 @@ fn vs_vu1_renders_unlit_lit_point_lit_and_reprojects_cleanly() {
         (0.0, 0.0, 1.0 / 500.0),
         0x8064_7800,
     ));
+    // Lighting lives in the VU1 batch. Both draws can share the same GS uniforms.
+    let gpu = gs.gpu.as_ref().unwrap();
+    let [.., clear, unlit, lit] = gpu.pending.as_slice() else { panic!("missing clear or VU1 draws") };
+    assert_eq!(clear.uniform_offset, unlit.uniform_offset);
+    assert_eq!(unlit.uniform_offset, lit.uniform_offset);
+    assert_eq!(gpu.uniforms.len(), UNIFORM_STRIDE);
 
     // 3. Draw a camera-locked viewmodel quad at bottom-left (x in [2..8], y in [54..60], cyan)
     // via `vs_vu1` with `PROV_VIEW` and depth test enabled: must NOT move during replay.
@@ -1844,4 +1850,38 @@ fn date_filters_fragments_by_destination_alpha() {
     let p_right = sw.read(&gs.mem, 40, 8);
     assert_eq!((p_left >> 8) & 0xFF, 0x10, "DATE/DATM=1 must reject dst alpha bit7=0");
     assert_eq!((p_right >> 8) & 0xFF, 0xE0, "DATE/DATM=1 must pass dst alpha bit7=1");
+}
+
+#[test]
+fn tex_pool_evicts_cold_buckets_so_hot_sizes_keep_recycling() {
+    let Some((device, queue)) = test_device() else { return };
+    let mut gpu = GpuGs::new(device, queue, 1);
+    gpu.frame_clock = 1;
+    // Fill the pool to capacity with cold 16x16 textures.
+    let cold: Vec<_> = (0..MAX_TEX_POOL).map(|_| gpu.acquire_texture(16, 16, 1)).collect();
+    for tex in cold {
+        gpu.recycle_texture(tex);
+    }
+    assert_eq!(gpu.tex_pool_count, MAX_TEX_POOL);
+
+    // Keep a second, more recently used bucket in the full pool.
+    gpu.frame_clock = 25;
+    let warm = gpu.acquire_texture(64, 64, 1);
+    let warm_id = warm.id;
+    gpu.recycle_texture(warm);
+
+    // Move to a later frame with a new hot 32x32 texture size.
+    gpu.frame_clock = 50;
+    let hot = gpu.acquire_texture(32, 32, 1);
+    let hot_id = hot.id;
+    let allocs_before = gpu.stats.tex_allocs;
+    gpu.recycle_texture(hot);
+    assert_eq!(gpu.tex_pool_count, MAX_TEX_POOL);
+
+    // Re-acquiring 32x32 must hit the pool (evicting a cold 16x16) with zero new allocations.
+    let reused = gpu.acquire_texture(32, 32, 1);
+    assert_eq!(reused.id, hot_id);
+    assert_eq!(gpu.acquire_texture(64, 64, 1).id, warm_id);
+    assert_eq!(gpu.tex_pool_count, MAX_TEX_POOL - 2);
+    assert_eq!(gpu.stats.tex_allocs, allocs_before);
 }

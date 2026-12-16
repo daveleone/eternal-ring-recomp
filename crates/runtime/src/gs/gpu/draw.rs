@@ -9,6 +9,19 @@ use super::types::*;
 use std::time::Instant;
 
 impl GpuGs {
+    fn uniform_offset(&mut self, params: DrawParams) -> u32 {
+        if self.last_draw_params.as_ref() == Some(&params)
+            && let Some(last) = self.pending.last()
+        {
+            return last.uniform_offset;
+        }
+        let offset = self.uniforms.len();
+        self.uniforms.extend_from_slice(bytemuck::bytes_of(&params));
+        self.uniforms.resize(offset + UNIFORM_STRIDE, 0);
+        self.last_draw_params = Some(params);
+        offset as u32
+    }
+
     pub fn push_packed_strip(
         &mut self,
         attributes: u64,
@@ -261,6 +274,7 @@ impl GpuGs {
         }
         // Any slow-path draw may push a new `PendingDraw` (or split passes), so the
         // previous `fast_draw` cache no longer corresponds to `self.pending.last()`.
+        self.last_vu1_tex = None;
         self.fast_draw = None;
         let context = ((attributes >> 9) & 1) as u8;
         let r = |base: u8| regs[usize::from(base + context)];
@@ -283,6 +297,7 @@ impl GpuGs {
         let need_h = (scissor[3] as u32 + 1).max(1);
         let rt_fast = self.last_rt.is_some_and(|(k, h, gc)| k == rt_key && need_h <= h && gc == self.gen_clock);
         if !rt_fast {
+            self.last_vu1_tex = None;
             self.ensure_rt(mem, rt_key, need_h);
             let h = self.rts[&rt_key].height;
             self.last_rt = Some((rt_key, h, self.gen_clock));
@@ -606,11 +621,7 @@ impl GpuGs {
                 if can_merge {
                     this.pending.last_mut().unwrap().vertex_end = v_end;
                 } else {
-                    let u_off = this.uniforms.len() as u32;
-                    this.uniforms.resize(this.uniforms.len() + UNIFORM_STRIDE, 0);
-                    this.uniforms[u_off as usize..u_off as usize + std::mem::size_of::<DrawParams>()]
-                        .copy_from_slice(bytemuck::bytes_of(&p_params));
-                    this.last_draw_params = Some(p_params);
+                    let u_off = this.uniform_offset(p_params);
                     this.pending.push(PendingDraw {
                         rt: rt_key,
                         depth: depth_key,
@@ -831,6 +842,7 @@ impl GpuGs {
         let need_h = (scissor[3].max(0) as u32 + 1).max(1);
         let rt_fast = self.last_rt.is_some_and(|(k, h, gc)| k == rt_key && need_h <= h && gc == self.gen_clock);
         if !rt_fast {
+            self.last_vu1_tex = None;
             self.ensure_rt(mem, rt_key, need_h);
             let h = self.rts[&rt_key].height;
             self.last_rt = Some((rt_key, h, self.gen_clock));
@@ -917,101 +929,132 @@ impl GpuGs {
 
         let (tex_source, wrap_u, wrap_v, tex_dim, tex_off, tex_scale) = if textured {
             let (tex1, clamp, texa) = (r(reg::TEX1_1), r(reg::CLAMP_1), regs[usize::from(reg::TEXA)]);
-            let mag = tex1 & (1 << 5) != 0;
-            let min_f = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
-            let bilinear = if mag == min_f {
-                mag
-            } else {
-                let k = f32::from(((tex1 >> 32) as i16) << 4 >> 4) / 16.0;
-                let lod = if tex1 & 1 != 0 {
-                    k
-                } else {
-                    (1.0 / desc.q_last.abs().max(1e-20)).log2() * (1 << ((tex1 >> 19) & 3)) as f32 + k
-                };
-                if lod > 0.0 { min_f } else { mag }
-            };
-            flags_bits |= FLAG_TEXTURED;
-            if bilinear {
-                flags_bits |= FLAG_BILINEAR;
-            }
-            if tex0 & (1 << 34) != 0 {
-                flags_bits |= FLAG_TCC;
-            }
-            let tfx = ((tex0 >> 35) as u32) & 3;
-            flags_bits |= tfx << FLAG_TFX_SHIFT;
-
-            let wrap_axis = |mode: u64, min: u64, max: u64, size: i32| -> [i32; 4] {
-                [mode as i32 & 3, size, min as i32 & 0x3FF, max as i32 & 0x3FF]
-            };
-            let mut wu = wrap_axis(clamp, clamp >> 4, clamp >> 14, tw);
-            let mut wv = wrap_axis(clamp >> 2, clamp >> 24, clamp >> 34, th);
-
-            let tbp = tex0 as u32 & 0x3FFF;
-            let tbw = ((tex0 >> 14) as u32 & 0x3F).max(1);
             let tpsm = (tex0 >> 20) as u32 & 0x3F;
-            let decode_w = match wu[0] {
-                2 => (wu[3] + 1).max(tw),
-                3 => ((wu[2] | wu[3]) + 1).max(tw),
-                _ => tw,
-            }
-            .min(1024) as u32;
-            let decode_h = match wv[0] {
-                2 => (wv[3] + 1).max(th),
-                3 => ((wv[2] | wv[3]) + 1).max(th),
-                _ => th,
-            }
-            .min(1024) as u32;
-            let tex_pages = memory::pages(tpsm, tbp, tbw, decode_w, decode_h);
-
-            let matching_rt = self.find_matching_rt(tbp, tbw, tpsm, decode_w, decode_h);
-
-            if let Some((src_rt_key, x_off, y_off)) = matching_rt {
-                if src_rt_key == rt_key {
-                    // Self-sampling feedback requires screen-space dirty-rect tracking: fall back to CPU VU1.
-                    return false;
-                }
-                if self.rts.get(&src_rt_key).is_some_and(|rt| !rt.pending_blits.is_empty()) {
-                    self.flush_rt_blits(mem, src_rt_key);
-                }
-                if self.pending.iter().any(|d| d.rt == src_rt_key) {
-                    self.flush();
-                }
-                let s = self.scale;
-                let si = s as i32;
-                wu = [wu[0], wu[1] * si, wu[2] * si, wu[3] * si];
-                wv = [wv[0], wv[1] * si, wv[2] * si, wv[3] * si];
-                let src_rt = &self.rts[&src_rt_key];
-                let (rt_phys_w, rt_phys_h) = ((src_rt.width * s) as i32, (src_rt.height * s) as i32);
-                (
-                    TexSource::Rt(src_rt_key),
-                    wu,
-                    wv,
-                    [rt_phys_w, rt_phys_h, 0, 0],
-                    [(x_off * s) as i32, (y_off * s) as i32, 0, 0],
-                    s as f32,
-                )
+            let is_indexed = tpsm & 7 >= 3;
+            let is_8bit = tpsm & 7 == 3;
+            let cpsm = if is_indexed { (tex0 >> 51) as u32 & 0xF } else { 0 };
+            let csa_blocks = if is_indexed { (tex0 >> 56) as u32 & 0x1F } else { 0 };
+            let clut_hash = if is_indexed { clut.content_hash(cpsm, csa_blocks, is_8bit) } else { 0 };
+            if let Some(c) = &self.last_vu1_tex
+                && c.tex0 == tex0
+                && c.tex1 == tex1
+                && c.clamp == clamp
+                && c.texa == texa
+                && c.clut_hash == clut_hash
+                && c.gen_clock == self.gen_clock
+            {
+                flags_bits |= c.flags_bits;
+                (c.tex_source.clone(), c.wrap_u, c.wrap_v, c.tex_dim, [0, 0, 0, 0], 1.0)
             } else {
-                if self.rts.values().any(|rt| rt.gpu_dirty && pages_overlap(rt.pages, tex_pages)) {
-                    self.sync_to_mem(mem, tex_pages);
+                self.last_vu1_tex = None;
+                let mag = tex1 & (1 << 5) != 0;
+                let min_f = matches!((tex1 >> 6) & 7, 1 | 3 | 5);
+                let bilinear = if mag == min_f {
+                    mag
+                } else {
+                    let k = f32::from(((tex1 >> 32) as i16) << 4 >> 4) / 16.0;
+                    let lod = if tex1 & 1 != 0 {
+                        k
+                    } else {
+                        (1.0 / desc.q_last.abs().max(1e-20)).log2() * (1 << ((tex1 >> 19) & 3)) as f32 + k
+                    };
+                    if lod > 0.0 { min_f } else { mag }
+                };
+                let mut tex_flags = FLAG_TEXTURED;
+                if bilinear {
+                    tex_flags |= FLAG_BILINEAR;
                 }
-                let is_indexed = tpsm & 7 >= 3;
-                let is_8bit = tpsm & 7 == 3;
-                let cpsm = if is_indexed { (tex0 >> 51) as u32 & 0xF } else { 0 };
-                let csa_blocks = if is_indexed { (tex0 >> 56) as u32 & 0x1F } else { 0 };
-                let clut_hash = if is_indexed { clut.content_hash(cpsm, csa_blocks, is_8bit) } else { 0 };
-                let texa_key = if is_indexed && cpsm == psm::CT32 || tpsm == psm::CT32 { 0 } else { texa };
-                let cache_key =
-                    TexCacheKey { tbp, tbw, psm: tpsm, decode_w, decode_h, clut_hash, cpsm, texa: texa_key };
+                if tex0 & (1 << 34) != 0 {
+                    tex_flags |= FLAG_TCC;
+                }
+                let tfx = ((tex0 >> 35) as u32) & 3;
+                tex_flags |= tfx << FLAG_TFX_SHIFT;
 
-                let can_hw_filter = bilinear && wu[0] < 2 && wv[0] < 2;
-                let want_hw_sample = self.anisotropy > 1 && can_hw_filter;
-                let (tex_id, tex_bg, hd, has_mips) =
-                    self.bind_texture(mem, clut, cache_key, csa_blocks, tex_pages, want_hw_sample, can_hw_filter);
-                if want_hw_sample || (can_hw_filter && (hd[0] > 1 || hd[1] > 1) && has_mips) {
-                    flags_bits |= FLAG_HW_SAMPLE;
+                let wrap_axis = |mode: u64, min: u64, max: u64, size: i32| -> [i32; 4] {
+                    [mode as i32 & 3, size, min as i32 & 0x3FF, max as i32 & 0x3FF]
+                };
+                let mut wu = wrap_axis(clamp, clamp >> 4, clamp >> 14, tw);
+                let mut wv = wrap_axis(clamp >> 2, clamp >> 24, clamp >> 34, th);
+
+                let tbp = tex0 as u32 & 0x3FFF;
+                let tbw = ((tex0 >> 14) as u32 & 0x3F).max(1);
+                let decode_w = match wu[0] {
+                    2 => (wu[3] + 1).max(tw),
+                    3 => ((wu[2] | wu[3]) + 1).max(tw),
+                    _ => tw,
                 }
-                let dim = [decode_w as i32 * hd[0], decode_h as i32 * hd[1], hd[0], hd[1]];
-                (TexSource::Bound(tex_id, tex_bg), wu, wv, dim, [0, 0, 0, 0], 1.0)
+                .min(1024) as u32;
+                let decode_h = match wv[0] {
+                    2 => (wv[3] + 1).max(th),
+                    3 => ((wv[2] | wv[3]) + 1).max(th),
+                    _ => th,
+                }
+                .min(1024) as u32;
+                let tex_pages = memory::pages(tpsm, tbp, tbw, decode_w, decode_h);
+
+                let matching_rt = self.find_matching_rt(tbp, tbw, tpsm, decode_w, decode_h);
+
+                if let Some((src_rt_key, x_off, y_off)) = matching_rt {
+                    if src_rt_key == rt_key {
+                        // Self-sampling feedback requires screen-space dirty-rect tracking: fall back to CPU VU1.
+                        return false;
+                    }
+                    if self.rts.get(&src_rt_key).is_some_and(|rt| !rt.pending_blits.is_empty()) {
+                        self.flush_rt_blits(mem, src_rt_key);
+                    }
+                    if self.pending.iter().any(|d| d.rt == src_rt_key) {
+                        self.flush();
+                    }
+                    flags_bits |= tex_flags;
+                    let s = self.scale;
+                    let si = s as i32;
+                    wu = [wu[0], wu[1] * si, wu[2] * si, wu[3] * si];
+                    wv = [wv[0], wv[1] * si, wv[2] * si, wv[3] * si];
+                    let src_rt = &self.rts[&src_rt_key];
+                    let (rt_phys_w, rt_phys_h) = ((src_rt.width * s) as i32, (src_rt.height * s) as i32);
+                    (
+                        TexSource::Rt(src_rt_key),
+                        wu,
+                        wv,
+                        [rt_phys_w, rt_phys_h, 0, 0],
+                        [(x_off * s) as i32, (y_off * s) as i32, 0, 0],
+                        s as f32,
+                    )
+                } else {
+                    if self.rts.values().any(|rt| rt.gpu_dirty && pages_overlap(rt.pages, tex_pages)) {
+                        self.sync_to_mem(mem, tex_pages);
+                    }
+                    let texa_key = if is_indexed && cpsm == psm::CT32 || tpsm == psm::CT32 { 0 } else { texa };
+                    let cache_key =
+                        TexCacheKey { tbp, tbw, psm: tpsm, decode_w, decode_h, clut_hash, cpsm, texa: texa_key };
+
+                    let can_hw_filter = bilinear && wu[0] < 2 && wv[0] < 2;
+                    let want_hw_sample = self.anisotropy > 1 && can_hw_filter;
+                    let (tex_id, tex_bg, hd, has_mips) =
+                        self.bind_texture(mem, clut, cache_key, csa_blocks, tex_pages, want_hw_sample, can_hw_filter);
+                    if want_hw_sample || (can_hw_filter && (hd[0] > 1 || hd[1] > 1) && has_mips) {
+                        tex_flags |= FLAG_HW_SAMPLE;
+                    }
+                    flags_bits |= tex_flags;
+                    let dim = [decode_w as i32 * hd[0], decode_h as i32 * hd[1], hd[0], hd[1]];
+                    let src = TexSource::Bound(tex_id, tex_bg);
+                    if mag == min_f {
+                        self.last_vu1_tex = Some(LastVu1Tex {
+                            tex0,
+                            tex1,
+                            clamp,
+                            texa,
+                            clut_hash,
+                            gen_clock: self.gen_clock,
+                            flags_bits: tex_flags,
+                            tex_source: src.clone(),
+                            wrap_u: wu,
+                            wrap_v: wv,
+                            tex_dim: dim,
+                        });
+                    }
+                    (src, wu, wv, dim, [0, 0, 0, 0], 1.0)
+                }
             }
         } else {
             (TexSource::Dummy, [0; 4], [0; 4], [1, 1, 0, 0], [0, 0, 0, 0], 1.0)
@@ -1064,11 +1107,7 @@ impl GpuGs {
 
         let vert_count = num_tris * 3;
         let emit_vu1_raw = |this: &mut Self, p_key: PipelineKey, p_params: DrawParams, tex: TexSource| {
-            let u_off = this.uniforms.len() as u32;
-            this.uniforms.resize(this.uniforms.len() + UNIFORM_STRIDE, 0);
-            this.uniforms[u_off as usize..u_off as usize + std::mem::size_of::<DrawParams>()]
-                .copy_from_slice(bytemuck::bytes_of(&p_params));
-            this.last_draw_params = Some(p_params);
+            let u_off = this.uniform_offset(p_params);
             this.pending.push(PendingDraw {
                 rt: rt_key,
                 depth: depth_key,
@@ -1376,6 +1415,7 @@ impl GpuGs {
                 let mut cur_sampler: Option<usize> = None;
                 let mut cur_tex_id: Option<u64> = None;
                 let mut cur_reproj_id: u64 = 0;
+                let mut cur_uniform_off: Option<u32> = None;
 
                 for draw in &self.pending[i..end] {
                     if cur_pipeline != Some(draw.pipeline) {
@@ -1405,7 +1445,10 @@ impl GpuGs {
                         }
                         cur_reproj_id = want_reproj_id;
                     }
-                    pass.set_bind_group(0, &self.uniform_bg, &[draw.uniform_offset]);
+                    if cur_uniform_off != Some(draw.uniform_offset) {
+                        pass.set_bind_group(0, &self.uniform_bg, &[draw.uniform_offset]);
+                        cur_uniform_off = Some(draw.uniform_offset);
+                    }
                     match &draw.tex {
                         TexSource::Dummy => {
                             if cur_tex_id != Some(0) {
@@ -1468,13 +1511,18 @@ impl GpuGs {
             self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         }
         if rec_this_batch {
+            let draws_cap = self.pending.len().max(64);
+            let verts_cap = self.vertices.len().max(256);
+            let uniforms_cap = self.uniforms.len().max(16 * UNIFORM_STRIDE);
+            let vu1_b_cap = self.vu1_batches.len().max(64);
+            let vu1_r_cap = self.vu1_raw_verts.len().max(1024);
             self.rec_batches.push(RecordedBatch {
                 copies: rec_copies,
-                draws: std::mem::take(&mut self.pending),
-                vertices: std::mem::take(&mut self.vertices),
-                uniforms: std::mem::take(&mut self.uniforms),
-                vu1_batches: std::mem::take(&mut self.vu1_batches),
-                vu1_raw_verts: std::mem::take(&mut self.vu1_raw_verts),
+                draws: std::mem::replace(&mut self.pending, Vec::with_capacity(draws_cap)),
+                vertices: std::mem::replace(&mut self.vertices, Vec::with_capacity(verts_cap)),
+                uniforms: std::mem::replace(&mut self.uniforms, Vec::with_capacity(uniforms_cap)),
+                vu1_batches: std::mem::replace(&mut self.vu1_batches, Vec::with_capacity(vu1_b_cap)),
+                vu1_raw_verts: std::mem::replace(&mut self.vu1_raw_verts, Vec::with_capacity(vu1_r_cap)),
             });
         } else {
             self.pending.clear();
@@ -1487,6 +1535,7 @@ impl GpuGs {
         self.flush_serial += 1;
         self.fast_draw = None;
         self.last_tex = None;
+        self.last_vu1_tex = None;
 
         // Recycle retired textures once safe: when recording for cross-thread replay,
         // wait 2 frames so any in-flight `RecordedFrame` on the window thread finishes.
