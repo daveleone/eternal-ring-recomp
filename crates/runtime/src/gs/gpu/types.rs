@@ -5,6 +5,7 @@ use std::time::Instant;
 pub(super) const UNIFORM_STRIDE: usize = 256;
 pub(super) const MAX_BATCH_VERTICES: usize = 262_144;
 pub(super) const MAX_VU1_BATCHES: usize = 8192;
+const _: () = assert!(MAX_VU1_BATCHES <= u16::MAX as usize);
 pub(super) const MAX_VU1_RAW_VERTS: usize = 262_144;
 pub(super) const MAX_TEX_CACHE: usize = 1024;
 pub(super) const MAX_TEX_POOL: usize = 256;
@@ -274,8 +275,8 @@ pub struct Vu1BatchDesc<'a> {
     pub fan_flag: bool,
     /// `q = 1 / clip.w` of the last vertex, for Q-dependent `TEX1` LOD selection.
     pub q_last: f32,
-    /// Raw VU1 input quadwords (`n_verts * stride`, bit-exact `f32` lanes).
-    pub raw_verts: &'a [[f32; 4]],
+    /// Raw VU1 input quadwords (`n_verts * stride`, unconverted VU float bits).
+    pub raw_verts: &'a [[u32; 4]],
 }
 
 /// GPU storage layout for one `vs_vu1` batch (240 bytes, matches WGSL `Vu1Batch`).
@@ -369,6 +370,8 @@ pub(super) struct PendingCopy {
 }
 
 pub(super) struct LastVu1Tex {
+    /// Set only for a single-pass draw with Q-independent texture state.
+    pub(super) reusable_prim: Option<u64>,
     pub(super) tex0: u64,
     pub(super) tex1: u64,
     pub(super) clamp: u64,
@@ -461,6 +464,8 @@ pub(super) struct PendingDraw {
     pub(super) uniform_offset: u32,
     pub(super) vertex_start: u32,
     pub(super) vertex_end: u32,
+    /// Consecutive VU1 batches sharing a draw. Ordinary draws use one.
+    pub(super) instances: u16,
     pub(super) sampler_idx: u8,
 }
 

@@ -169,24 +169,40 @@ static inline int ps2_crosses_region(uint32_t a, size_t width) {
     return p < PS2_RAM_SIZE && p > PS2_RAM_SIZE - width;
 }
 
-#define DEFINE_MEM(bits, type, slow_read, slow_write)                         \
-    static inline type MEM_READ##bits(Ctx *ctx, uint32_t a) {                 \
-        type v;                                                               \
-        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                          \
-        if (ptr) memcpy(&v, ptr, sizeof v);                                   \
-        else if (ps2_crosses_region(a, sizeof v)) {                           \
-            for (unsigned i = 0; i < sizeof v; ++i)                           \
-                ((uint8_t *)&v)[i] = rt_read8(ctx, a + i);                    \
-        } else { slow_read; }                                                 \
-        return v;                                                             \
-    }                                                                         \
-    static inline void MEM_WRITE##bits(Ctx *ctx, uint32_t a, type v) {        \
-        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                          \
-        if (ptr) memcpy(ptr, &v, sizeof v);                                   \
-        else if (ps2_crosses_region(a, sizeof v)) {                           \
-            for (unsigned i = 0; i < sizeof v; ++i)                           \
-                rt_write8(ctx, a + i, ((const uint8_t *)&v)[i]);              \
-        } else { slow_write; }                                                \
+/* Keep the ordinary RAM check small enough to inline at every translated
+ * load/store. Aliases, scratchpad, VU memory, boundary splits and device
+ * accesses still go through the full address decoder. */
+#define DEFINE_MEM(bits, type, slow_read, slow_write)                               \
+    static inline type ps2_read_other##bits(Ctx *ctx, uint32_t a) {                 \
+        type v;                                                                     \
+        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                                \
+        if (ptr) memcpy(&v, ptr, sizeof v);                                         \
+        else if (ps2_crosses_region(a, sizeof v)) {                                 \
+            for (unsigned i = 0; i < sizeof v; ++i)                                 \
+                ((uint8_t *)&v)[i] = rt_read8(ctx, a + i);                          \
+        } else { slow_read; }                                                       \
+        return v;                                                                   \
+    }                                                                               \
+    static inline void ps2_write_other##bits(Ctx *ctx, uint32_t a, type v) {        \
+        uint8_t *ptr = ps2_direct(ctx, a, sizeof v);                                \
+        if (ptr) memcpy(ptr, &v, sizeof v);                                         \
+        else if (ps2_crosses_region(a, sizeof v)) {                                 \
+            for (unsigned i = 0; i < sizeof v; ++i)                                 \
+                rt_write8(ctx, a + i, ((const uint8_t *)&v)[i]);                    \
+        } else { slow_write; }                                                      \
+    }                                                                               \
+    static inline type MEM_READ##bits(Ctx *ctx, uint32_t a) {                       \
+        if (a > PS2_RAM_SIZE - sizeof(type)) return ps2_read_other##bits(ctx, a);   \
+        type v;                                                                     \
+        memcpy(&v, ctx->ram + a, sizeof v);                                         \
+        return v;                                                                   \
+    }                                                                               \
+    static inline void MEM_WRITE##bits(Ctx *ctx, uint32_t a, type v) {              \
+        if (a > PS2_RAM_SIZE - sizeof v) {                                          \
+            ps2_write_other##bits(ctx, a, v);                                       \
+            return;                                                                 \
+        }                                                                           \
+        memcpy(ctx->ram + a, &v, sizeof v);                                         \
     }
 #define DEFINE_SCALAR(bits) DEFINE_MEM(bits, uint##bits##_t, v = rt_read##bits(ctx, a), rt_write##bits(ctx, a, v))
 DEFINE_SCALAR(8)
@@ -1053,29 +1069,51 @@ static inline void ps2_vu_set_mac(Ctx *ctx, uint32_t mac) {
     ctx->vu_status = (ctx->vu_status & 0xFF0u) | flags | flags << 6;
 }
 
+#if PS2_SIMD
+/* Clamp all four operands by exponent bits. Keep the sign of flushed
+ * subnormals and saturate both infinities and NaNs before arithmetic. */
+static inline PS2_F4 ps2_vu_operand4(const float *src) {
+    PS2_UW u;
+    memcpy(&u, src, sizeof u);
+    PS2_UW exp = u & FPU_EXPONENT;
+    PS2_UW zero = (PS2_UW)(exp == 0);
+    PS2_UW huge = (PS2_UW)(exp == FPU_EXPONENT);
+    PS2_UW bits = (u & (~(zero | huge) | FPU_SIGN)) | (huge & FPU_MAX);
+    return (PS2_F4)bits;
+}
+#endif
+
 /* dest = s op t; for MADD and MSUB, dest = ACC + s * t or ACC - s * t. */
 static inline void ps2_vu_fmac(Ctx *ctx, float *dest, unsigned mask, int op, PS2Vec s, PS2Vec t) {
     PS2Vec r = {{0}};
     uint32_t mac = 0;
 #if PS2_SIMD
-    PS2_F4 a, b, acc, result;
-    for (unsigned i = 0; i < 4; ++i) {
-        a[i] = ps2_fpu_operand(s.f[i]);
-        b[i] = ps2_fpu_operand(t.f[i]);
-        acc[i] = ps2_fpu_operand(ctx->vu_acc[i]);
-    }
+    PS2_F4 a = ps2_vu_operand4(s.f), b = ps2_vu_operand4(t.f), result;
     switch (op) {
     case PS2_VU_ADD: result = a + b; break;
     case PS2_VU_SUB: result = a - b; break;
     case PS2_VU_MUL: result = a * b; break;
     default: {
+        PS2_F4 acc = ps2_vu_operand4(ctx->vu_acc);
         PS2_F4 product = a * b;
         result = op == PS2_VU_MADD ? acc + product : acc - product;
     }
     }
-    for (unsigned i = 0; i < 4; ++i) {
-        if (!(mask & (8u >> i))) continue;
-        float f = result[i];
+    PS2_UW u = (PS2_UW)result;
+    PS2_UW exp = u & FPU_EXPONENT;
+    PS2_UW zero = (PS2_UW)(exp == 0);
+    PS2_UW huge = (PS2_UW)(exp == FPU_EXPONENT);
+    PS2_UW under = zero & (PS2_UW)((u & ~FPU_SIGN) != 0);
+    PS2_UW sign = (PS2_UW)((PS2_SW)u < 0);
+    /* Each lane owns one bit in each nibble of MAC. Mask before
+     * deriving status so inactive lanes never raise sticky flags. */
+    PS2_UW flags = (zero & (PS2_UW){8, 4, 2, 1})
+                 | (sign & (PS2_UW){128, 64, 32, 16})
+                 | (under & (PS2_UW){2048, 1024, 512, 256})
+                 | (huge & (PS2_UW){32768, 16384, 8192, 4096});
+    mac = (flags[0] | flags[1] | flags[2] | flags[3]) & (mask * 0x1111u);
+    PS2_UW bits = (u & (~(zero | huge) | FPU_SIGN)) | (huge & FPU_MAX);
+    memcpy(r.f, &bits, sizeof bits);
 #else
     for (unsigned i = 0; i < 4; i++) {
         if (!(mask & (8u >> i))) continue;
@@ -1091,9 +1129,9 @@ static inline void ps2_vu_fmac(Ctx *ctx, float *dest, unsigned mask, int op, PS2
             f = op == PS2_VU_MADD ? acc + product : acc - product;
         }
         }
-#endif
         r.f[i] = ps2_vu_result(&mac, i, f);
     }
+#endif
     ps2_vu_store(dest, mask, r);
     ps2_vu_set_mac(ctx, mac);
 }

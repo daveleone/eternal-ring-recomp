@@ -437,3 +437,74 @@ fn return_stub_does_not_consume_the_next_branch() {
     assert!(!out.contains("rt_unimplemented"));
     assert_eq!(out.matches("beq a1").count(), 1);
 }
+
+/// Compare every write mask, including VF0 and ACC destinations, against
+/// the scalar implementation with raw PS2 bit patterns.
+#[test]
+fn vector_fmac_matches_scalar_bits_and_flags() {
+    use std::{fs, path::PathBuf, process::Command};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vu0_fmac");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("check.c");
+    fs::write(
+        &source,
+        r#"
+#include "ps2recomp.h"
+#include <stdio.h>
+static uint32_t seed = 12345;
+static float operand(void) {
+    static const uint32_t edge[] = {
+        0, 0x80000000, 1, 0x807fffff, 0x00800000, 0x7f7fffff,
+        0xff800000, 0x7fc01234, 0x3f800000, 0xbf800000
+    };
+    seed = seed * 1664525u + 1013904223u;
+    return ps2_u2f(seed >> 31 ? seed << 1 | (seed >> 17 & 1) : edge[(seed >> 8) % 10]);
+}
+int main(void) {
+    Ctx ctx = {0};
+    for (int op = PS2_VU_ADD; op <= PS2_VU_MSUB; ++op)
+    for (unsigned mask = 0; mask < 16; ++mask)
+    for (int k = 0; k < 96; ++k) {
+        PS2Vec a, b;
+        for (int i = 0; i < 4; ++i) {
+            a.f[i] = operand();
+            b.f[i] = operand();
+            ctx.vu_acc[i] = operand();
+        }
+        ctx.vu_status = seed & 0xfff;
+        ps2_vu_fmac(&ctx, k % 3 == 0 ? NULL : k % 3 == 1 ? ctx.vu_acc : a.f, mask, op, a, b);
+        printf("%x %x", ctx.vu_status, ctx.vu_mac);
+        for (int i = 0; i < 4; ++i) printf(" %x %x", ps2_f2u(ctx.vu_acc[i]), ps2_f2u(a.f[i]));
+        puts("");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let run = |mode: &str| {
+        let exe = dir.join(format!("{mode}.exe"));
+        let mut cc = Command::new(common::machine::clang());
+        if mode == "scalar" {
+            cc.arg("-DPS2_SCALAR");
+        }
+        let status = cc
+            .args(["-O2", "-std=c11", "-I"])
+            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../include"))
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = Command::new(exe).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let scalar = run("scalar");
+    let vector = run("vector");
+    assert_eq!(vector.lines().count(), 5 * 16 * 96);
+    assert_eq!(scalar.lines().count(), vector.lines().count());
+    for (n, (a, b)) in scalar.lines().zip(vector.lines()).enumerate() {
+        assert_eq!(a, b, "FMAC case {n}");
+    }
+}

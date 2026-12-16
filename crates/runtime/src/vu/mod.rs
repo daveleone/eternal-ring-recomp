@@ -92,7 +92,6 @@ pub struct Vu1 {
     stale: bool,
     logged: BTreeSet<u32>,
     kick_buf: Vec<u128>,
-    gpu_raw_buf: Vec<[f32; 4]>,
 }
 
 /// A VU1 program the recompiler compiled.
@@ -150,7 +149,6 @@ impl Default for Vu1 {
             stale: false,
             logged: BTreeSet::new(),
             kick_buf: Vec::new(),
-            gpu_raw_buf: Vec::new(),
         }
     }
 }
@@ -319,7 +317,21 @@ impl Vu1 {
         // Run the tiny straight-line MSCAL set-up block on CPU so `vf` and `data[8..=11]`
         // are bit-exact with the PS2 hardware before batch dispatch (or fallback).
         let resume_pc = if let Some(batch_entry) = setup_end {
-            for i in pc..batch_entry {
+            // The verified programs start with one straight-line block.
+            // Budget exactly that block so native code stops before XGKICK.
+            // Library builds without native VU code interpret the same pairs.
+            let mut left = (batch_entry - pc) as u32;
+            let resume = match self.programs[usize::from(program - 1)].run {
+                Some(run) => match run(self, pc, &mut left, gif, gs) {
+                    Exit::Interpret(at) => at,
+                    Exit::End(next) => {
+                        self.tpc = next;
+                        return GpuVu1Outcome::Handled;
+                    }
+                },
+                None => pc,
+            };
+            for i in resume..batch_entry {
                 self.exec(self.pairs[i], gif, gs);
             }
             batch_entry
@@ -407,14 +419,10 @@ impl Vu1 {
         }
         let pre_end = cursor;
 
-        // Convert raw input quadwords with exact PS2 float clamping (denormal flush + max finite).
-        self.gpu_raw_buf.clear();
-        self.gpu_raw_buf.reserve(in_qwords);
-        for q in &self.data[in_start..in_end] {
-            self.gpu_raw_buf.push([float(q[0]), float(q[1]), float(q[2]), float(q[3])]);
-        }
-
-        let vf_f4 = |r: [u32; 4]| [float(r[0]), float(r[1]), float(r[2]), float(r[3])];
+        // Only the last vertex is needed on the CPU. Convert the full
+        // batch directly into the renderer's upload buffer after validation.
+        let raw = &self.data[in_start..in_end];
+        let vf_f4 = gpu_quad;
         let c_mat = [vf_f4(self.vf[1]), vf_f4(self.vf[2]), vf_f4(self.vf[3]), vf_f4(self.vf[4])];
         let n_mat = [vf_f4(self.vf[5]), vf_f4(self.vf[6]), vf_f4(self.vf[7])];
         let light_col = [vf_f4(self.vf[8]), vf_f4(self.vf[9]), vf_f4(self.vf[10])];
@@ -438,7 +446,7 @@ impl Vu1 {
 
         // Compute last vertex state for Q-dependent LOD, GS register parity, and CODE_600's carried `vf21`.
         let last_base = (n_verts as usize - 1) * stride;
-        let p = self.gpu_raw_buf[last_base];
+        let p = gpu_quad(raw[last_base]);
         let clip = [
             c_mat[0][0] * p[0] + c_mat[1][0] * p[1] + c_mat[2][0] * p[2] + c_mat[3][0] * p[3],
             c_mat[0][1] * p[0] + c_mat[1][1] * p[1] + c_mat[2][1] * p[2] + c_mat[3][1] * p[3],
@@ -450,17 +458,17 @@ impl Vu1 {
         let fog_last = (fog_zw[0] + fog_zw[1] * q_last).clamp(0.0, 255.0);
         let ftoi4 = |v: f32| ((v * 16.0).clamp(-2_147_483_648.0, 2_147_483_520.0) as i32) as u32;
         let last_vf21 = [ftoi4(scr[0]), ftoi4(scr[1]), ftoi4(scr[2]), ftoi4(fog_last) & 0xFFFF];
-        let a = self.gpu_raw_buf[last_base + if variant == gs::Vu1Variant::Unlit000 { 1 } else { 2 }];
+        let a = gpu_quad(raw[last_base + if variant == gs::Vu1Variant::Unlit000 { 1 } else { 2 }]);
         let last_stq = (a[0] * q_last, a[1] * q_last, a[2] * q_last);
         let ftoi0_byte = |v: f32| ((v.clamp(-65536.0, 65535.0) as i32) as u32) & 0xFF;
         let last_rgba = match variant {
             gs::Vu1Variant::Unlit000 => {
-                let col = self.gpu_raw_buf[last_base + 2];
+                let col = gpu_quad(raw[last_base + 2]);
                 ftoi0_byte(col[0]) | (ftoi0_byte(col[1]) << 8) | (ftoi0_byte(col[2]) << 16) | (ftoi0_byte(col[3]) << 24)
             }
             _ => {
-                let n = self.gpu_raw_buf[last_base + 1];
-                let vc = self.gpu_raw_buf[last_base + 3];
+                let n = gpu_quad(raw[last_base + 1]);
+                let vc = gpu_quad(raw[last_base + 3]);
                 let d0 = (n_mat[0][0] * n[0] + n_mat[1][0] * n[1] + n_mat[2][0] * n[2]).max(0.0);
                 let d1 = (n_mat[0][1] * n[0] + n_mat[1][1] * n[1] + n_mat[2][1] * n[2]).max(0.0);
                 let d2 = (n_mat[0][2] * n[0] + n_mat[1][2] * n[1] + n_mat[2][2] * n[2]).max(0.0);
@@ -497,7 +505,7 @@ impl Vu1 {
             n_verts,
             fan_flag,
             q_last,
-            raw_verts: &self.gpu_raw_buf,
+            raw_verts: raw,
         };
         if gs.draw_vu1_batch(prim, desc, last_stq, last_rgba) {
             self.vf[21] = last_vf21;
@@ -758,6 +766,16 @@ fn float(x: u32) -> f32 {
     let exp = x & 0x7F80_0000;
     let (zero, huge) = (mask(exp == 0), mask(exp == 0x7F80_0000));
     f32::from_bits(x & (!(zero | huge) | SIGN) | 0x7F7F_FFFF & huge)
+}
+
+#[inline]
+pub(crate) fn gpu_quad(bits: [u32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        bytemuck::cast(load_vu_f32x4(bits))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    bits.map(float)
 }
 
 #[cfg(target_arch = "x86_64")]

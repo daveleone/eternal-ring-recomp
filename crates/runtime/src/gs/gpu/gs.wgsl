@@ -191,6 +191,12 @@ fn vs_vu1(@builtin(vertex_index) vid: u32, @builtin(instance_index) bid: u32) ->
         k = i2;
     }
 
+    // Shorter instances share the longest draw's vertex range. Reject
+    // whole padding triangles before reading another batch's vertex data.
+    if k >= b.info.w {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        return out;
+    }
     let c_k = vu1_clip_pos(b, stride, k);
     let c_km1 = vu1_clip_pos(b, stride, k - 1u);
     let c_km2 = vu1_clip_pos(b, stride, k - 2u);
