@@ -8,7 +8,8 @@ use formats::pss::{self, AudioStream, VideoStream};
 use oxideav_mpeg12video::frame_assembly::{FrameBuffer, chroma_shift};
 use oxideav_mpeg12video::video_sequence::SequenceDecoder;
 use runtime::audio::buffer::{AudioBuffer, INPUT_RATE};
-use runtime::gs::Frame;
+mod demux;
+use demux::Track;
 use runtime::sif::pad::{Input, button};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -53,25 +54,33 @@ fn play(
         anyhow::bail!("movie file not found in {}", game_dir.display());
     };
 
-    let info = pss::probe(BufReader::new(File::open(&path).with_context(|| format!("opening {}", path.display()))?))
+    let mut file =
+        BufReader::with_capacity(64 * 1024, File::open(&path).with_context(|| format!("opening {}", path.display()))?);
+    // Replay only the prefix consumed by probe, even on non-seekable sources.
+    let mut prefix = Vec::new();
+    let info = pss::probe(Probe { file: &mut file, prefix: &mut prefix })
         .with_context(|| format!("probing {}", path.display()))?;
+    let (video_track, audio_track) = demux::split(std::io::Cursor::new(prefix).chain(file));
     let video = info.video;
     if video.width == 0 || video.height == 0 || video.fps_num == 0 || video.fps_den == 0 {
         anyhow::bail!("invalid video parameters: {video:?}");
     }
 
-    let mut audio_stream = match audio {
-        Some(_) => AudioStream::open(BufReader::new(File::open(&path)?))?,
-        None => None,
-    };
-
-    let mut decoder = if std::env::var_os("ER_FMV_BUILTIN").is_some() {
-        VideoDecoder::Builtin(Box::new(BuiltinMpeg2Decoder::open(&path)?))
+    let mut audio_stream = if audio.is_some() && info.audio.is_some() {
+        AudioStream::open(audio_track)?
     } else {
-        match FfmpegDecoder::open(&path, video.width, video.height)? {
-            Some(ff) => VideoDecoder::Ffmpeg(ff),
-            None => VideoDecoder::Builtin(Box::new(BuiltinMpeg2Decoder::open(&path)?)),
-        }
+        drop(audio_track);
+        None
+    };
+    let mut track = Some(video_track);
+    let external = if std::env::var_os("ER_FMV_BUILTIN").is_none() {
+        FfmpegDecoder::open(&mut track, video.width, video.height)?
+    } else {
+        None
+    };
+    let mut decoder = match external {
+        Some(ff) => VideoDecoder::Ffmpeg(ff),
+        None => VideoDecoder::Builtin(Box::new(BuiltinMpeg2Decoder::open(track.take().unwrap()))),
     };
 
     if let Some(buf) = audio {
@@ -118,8 +127,7 @@ fn play(
     let result = (|| -> Result<()> {
         // Wait for the first frame before starting the A/V clock so audio and
         // video launch in sync regardless of decoder startup time.
-        let Some(first_frame) = recv_frame_cancellable::<BufReader<File>>(&frame_rx, None, None, &mut skip, inputs)?
-        else {
+        let Some(first_frame) = recv_frame_cancellable::<Track>(&frame_rx, None, None, &mut skip, inputs)? else {
             return Ok(());
         };
 
@@ -222,19 +230,14 @@ impl VideoDecoder {
 }
 
 struct BuiltinMpeg2Decoder {
-    stream: VideoStream<BufReader<File>>,
+    stream: VideoStream<Track>,
     decoder: SequenceDecoder,
     finished: bool,
 }
 
 impl BuiltinMpeg2Decoder {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Ok(Self {
-            stream: VideoStream::open(BufReader::with_capacity(64 * 1024, file)),
-            decoder: SequenceDecoder::with_concealment(),
-            finished: false,
-        })
+    fn open(track: Track) -> Self {
+        Self { stream: VideoStream::open(track), decoder: SequenceDecoder::with_concealment(), finished: false }
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
@@ -256,41 +259,37 @@ impl BuiltinMpeg2Decoder {
     }
 }
 
-/// Converts a planar BT.601 limited-range YCbCr [`FrameBuffer`] into a packed
-/// `0xFF_BB_GG_RR` [`Frame`] matching `rgba_to_u32`.
-fn frame_buffer_to_frame(fb: &FrameBuffer) -> Frame {
-    let w = fb.width;
-    let h = fb.height;
-    let y_stride = fb.y.width();
-    let cb_stride = fb.cb.width();
-    let cr_stride = fb.cr.width();
-    let y_samples = fb.y.samples();
-    let cb_samples = fb.cb.samples();
-    let cr_samples = fb.cr.samples();
-    let (sx, sy) = chroma_shift(fb.chroma_format);
-
-    let mut pixels = vec![0u32; w * h];
-    for row in 0..h {
-        let y_row = &y_samples[row * y_stride..row * y_stride + w];
-        let c_row = row >> sy;
-        let cb_row = &cb_samples[c_row * cb_stride..];
-        let cr_row = &cr_samples[c_row * cr_stride..];
-        let dst = &mut pixels[row * w..(row + 1) * w];
-        for col in 0..w {
-            let y = i32::from(y_row[col]) - 16;
-            let cx = col >> sx;
-            let cb = i32::from(cb_row[cx]) - 128;
-            let cr = i32::from(cr_row[cx]) - 128;
-
-            // BT.601 studio-swing (16..235 luma, 16..240 chroma) -> 0..255 RGB.
-            let c = 298 * y + 128;
-            let r = ((c + 409 * cr) >> 8).clamp(0, 255) as u32;
-            let g = ((c - 100 * cb - 208 * cr) >> 8).clamp(0, 255) as u32;
-            let b = ((c + 516 * cb) >> 8).clamp(0, 255) as u32;
-            dst[col] = r | (g << 8) | (b << 16) | 0xFF00_0000;
-        }
+struct Probe<'a, R> {
+    file: &'a mut R,
+    prefix: &'a mut Vec<u8>,
+}
+impl<R: Read> Read for Probe<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.prefix.extend_from_slice(&buf[..n]);
+        Ok(n)
     }
-    Frame { width: w as u32, height: h as u32, pixels }
+}
+
+pub struct Frame {
+    pub sizes: [(u32, u32); 3],
+    pub planes: [Vec<u8>; 3],
+}
+fn frame_buffer_to_frame(fb: &FrameBuffer) -> Frame {
+    let (sx, sy) = chroma_shift(fb.chroma_format);
+    let (w, h) = (fb.width, fb.height);
+    let chroma = (w.div_ceil(1 << sx) as u32, h.div_ceil(1 << sy) as u32);
+    let sizes = [(w as u32, h as u32), chroma, chroma];
+    let src = [&fb.y, &fb.cb, &fb.cr];
+    let planes = std::array::from_fn(|i| {
+        let (width, height) = sizes[i];
+        let mut bytes = Vec::with_capacity((width * height) as usize);
+        for row in src[i].samples().chunks(src[i].width()).take(height as usize) {
+            bytes.extend_from_slice(&row[..width as usize]);
+        }
+        bytes
+    });
+    Frame { sizes, planes }
 }
 
 struct FfmpegDecoder {
@@ -298,16 +297,14 @@ struct FfmpegDecoder {
     stdout: std::process::ChildStdout,
     width: u32,
     height: u32,
-    raw: Vec<u8>,
 }
 
 impl FfmpegDecoder {
-    fn open(path: &Path, width: u32, height: u32) -> Result<Option<Self>> {
+    fn open(track: &mut Option<Track>, width: u32, height: u32) -> Result<Option<Self>> {
         let mut cmd = Command::new(crate::paths::ffmpeg());
-        cmd.args(["-hide_banner", "-v", "error", "-i"])
-            .arg(path)
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-            .stdin(Stdio::null())
+        cmd.args(["-hide_banner", "-v", "error", "-f", "mpeg", "-i", "pipe:0"])
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         #[cfg(windows)]
@@ -322,15 +319,24 @@ impl FfmpegDecoder {
         };
         let mut guard = ChildGuard(child);
         let stdout = guard.0.stdout.take().context("ffmpeg stdout missing")?;
-        let raw = vec![0u8; width as usize * height as usize * 4];
-        Ok(Some(Self { _guard: guard, stdout, width, height, raw }))
+        let mut stdin = guard.0.stdin.take().context("ffmpeg stdin missing")?;
+        let mut input = track.take().context("video track missing")?;
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut input, &mut stdin);
+        });
+        Ok(Some(Self { _guard: guard, stdout, width, height }))
     }
-
     fn next_frame(&mut self) -> Result<Option<Frame>> {
-        if !read_frame(&mut self.stdout, &mut self.raw)? {
+        let chroma = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let sizes = [(self.width, self.height), chroma, chroma];
+        let mut planes = sizes.map(|(w, h)| vec![0; (w * h) as usize]);
+        if !read_frame(&mut self.stdout, &mut planes[0])? {
             return Ok(None);
         }
-        Ok(Some(Frame { width: self.width, height: self.height, pixels: rgba_to_u32(&self.raw) }))
+        for plane in &mut planes[1..] {
+            self.stdout.read_exact(plane)?;
+        }
+        Ok(Some(Frame { sizes, planes }))
     }
 }
 
@@ -372,10 +378,6 @@ fn read_frame(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
         filled += n;
     }
     Ok(true)
-}
-
-fn rgba_to_u32(raw: &[u8]) -> Vec<u32> {
-    raw.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
 }
 
 /// Strips optional PS2 `cdrom0:\` prefix and `;1` version suffix.
@@ -511,13 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn rgba_packing_preserves_byte_order() {
-        let packed = rgba_to_u32(&[0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80]);
-        assert_eq!(packed[0].to_le_bytes(), [0x11, 0x22, 0x33, 0xFF]);
-        assert_eq!(packed[1].to_le_bytes(), [0xAA, 0xBB, 0xCC, 0x80]);
-    }
-
-    #[test]
     fn frame_deadline_matches_30fps() {
         assert_eq!(frame_deadline(0, 30, 1), Duration::ZERO);
         assert_eq!(frame_deadline(30, 30, 1), Duration::from_secs(1));
@@ -531,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn bt601_conversion_maps_black_and_white() {
+    fn planar_frame_preserves_studio_range() {
         use oxideav_mpeg12video::sequence_extension::ChromaFormat;
         let mut fb = FrameBuffer::new(2, 2, ChromaFormat::Yuv420);
         fb.y.put_sample(0, 0, 16);
@@ -539,8 +534,10 @@ mod tests {
         fb.cb.put_sample(0, 0, 128);
         fb.cr.put_sample(0, 0, 128);
         let frame = frame_buffer_to_frame(&fb);
-        assert_eq!(frame.pixels[0].to_le_bytes(), [0, 0, 0, 255]);
-        assert_eq!(frame.pixels[1].to_le_bytes(), [255, 255, 255, 255]);
+        assert_eq!(frame.sizes, [(2, 2), (1, 1), (1, 1)]);
+        assert_eq!(&frame.planes[0][..2], &[16, 235]);
+        assert_eq!(frame.planes[1], [128]);
+        assert_eq!(frame.planes[2], [128]);
     }
 
     #[test]
@@ -549,14 +546,14 @@ mod tests {
         let game_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game");
         for name in ["AGETEC.PSS", "EROPEN.PSS", "ERDEMO.PSS", "STAFF.PSS", "TEXT0.PSS", "TEXT1.PSS"] {
             let path = resolve_movie_path(&game_dir, name).expect(name);
-            let mut dec = BuiltinMpeg2Decoder::open(&path).unwrap();
+            let mut dec = BuiltinMpeg2Decoder::open(demux::split(BufReader::new(File::open(&path).unwrap())).0);
             let t0 = Instant::now();
             let mut count = 0usize;
             let mut non_black = 0usize;
             let mut sample_frame = None;
             while let Some(frame) = dec.next_frame().unwrap() {
-                assert_eq!((frame.width, frame.height), (640, 448));
-                if frame.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                assert_eq!(frame.sizes[0], (640, 448));
+                if frame.planes[0].iter().any(|&p| p > 16) {
                     non_black += 1;
                     if sample_frame.is_none() && count >= 45 {
                         sample_frame = Some((count, frame));
@@ -582,7 +579,8 @@ mod tests {
             // Compare one non-black frame against ffmpeg when available to verify color/pixel accuracy.
             if name == "AGETEC.PSS"
                 && let Some((idx, frame)) = sample_frame
-                && let Ok(Some(mut ff)) = FfmpegDecoder::open(&path, 640, 448)
+                && let Ok(Some(mut ff)) =
+                    FfmpegDecoder::open(&mut Some(demux::split(BufReader::new(File::open(&path).unwrap())).0), 640, 448)
             {
                 let mut ff_frame = None;
                 for i in 0..=idx {
@@ -592,15 +590,14 @@ mod tests {
                     }
                 }
                 let ff_frame = ff_frame.expect("ffmpeg frame");
-                let mut total_diff = 0u64;
-                for (&a, &b) in frame.pixels.iter().zip(&ff_frame.pixels) {
-                    let ab = a.to_le_bytes();
-                    let bb = b.to_le_bytes();
-                    for c in 0..3 {
-                        total_diff += u64::from(ab[c].abs_diff(bb[c]));
-                    }
-                }
-                let mae = total_diff as f64 / (frame.pixels.len() as f64 * 3.0);
+                let total_diff: u64 = frame
+                    .planes
+                    .iter()
+                    .flatten()
+                    .zip(ff_frame.planes.iter().flatten())
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                    .sum();
+                let mae = total_diff as f64 / frame.planes.iter().map(Vec::len).sum::<usize>() as f64;
                 eprintln!("{name} frame #{idx} MAE vs ffmpeg: {mae:.2} / 255");
                 assert!(mae < 8.0, "{name} frame #{idx} diverged from ffmpeg (MAE={mae:.2})");
             }

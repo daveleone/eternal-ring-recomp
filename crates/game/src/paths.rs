@@ -4,7 +4,13 @@
 use std::path::{Path, PathBuf};
 
 /// The gamecode library's file name on this platform.
-pub const GAMECODE_LIB: &str = if cfg!(windows) { "gamecode.dll" } else { "libgamecode.so" };
+pub const GAMECODE_LIB: &str = if cfg!(windows) {
+    "gamecode.dll"
+} else if cfg!(target_os = "macos") {
+    "libgamecode.dylib"
+} else {
+    "libgamecode.so"
+};
 
 /// `ER_HOME` if set; else the executable's directory when it holds the
 /// gamecode library or `game/`; else the top of the checkout.

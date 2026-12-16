@@ -47,6 +47,7 @@ const BUTTONS: [(Button, u16); 16] = [
 #[derive(Debug, Clone)]
 pub struct Gamepads {
     pub input: Arc<Input>,
+    pub menu_input: Arc<Input>,
     pub steering: Arc<Steering>,
     pub rumble: Arc<Rumble>,
 }
@@ -126,6 +127,7 @@ impl Rumble {
 pub fn spawn(config: Arc<SharedConfig>, active_input: Arc<ActiveInput>) -> Gamepads {
     let gamepads = Gamepads {
         input: Arc::new(Input::default()),
+        menu_input: Arc::default(),
         steering: Arc::new(Steering::default()),
         rumble: Arc::new(Rumble::default()),
     };
@@ -139,7 +141,7 @@ pub fn spawn(config: Arc<SharedConfig>, active_input: Arc<ActiveInput>) -> Gamep
 }
 
 fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) {
-    let Gamepads { input, steering, rumble } = gamepads;
+    let Gamepads { input, menu_input, steering, rumble } = gamepads;
     let mut gilrs = match Gilrs::new() {
         Ok(gilrs) => gilrs,
         Err(e) => {
@@ -164,6 +166,7 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) 
                     if active == Some(id) {
                         active = None;
                         input.set(State::default());
+                        menu_input.set(State::default());
                         steering.stop();
                     }
                 }
@@ -175,7 +178,14 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) 
         }
         if let Some(id) = active {
             let gamepad = gilrs.gamepad(id);
-            let pad_state = state(gamepad);
+            let mut pad_state = state(gamepad);
+            // Physical navigation remains stable while bindings are being changed.
+            menu_input.set(pad_state);
+            pad_state.buttons = controls
+                .pad_buttons
+                .iter()
+                .enumerate()
+                .fold(0, |bits, (i, &mapped)| if pad_state.buttons & (1 << i) != 0 { bits | mapped } else { bits });
             input.set(pad_state);
             let moved = steer(steering, gamepad, &controls);
             if pad_state.buttons != 0 || moved {
