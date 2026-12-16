@@ -10,6 +10,19 @@ use std::sync::mpsc;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg.starts_with('-')) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // Already attached in console builds, or no parent console when launched from Explorer.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
     // Headless CLI mode when `--iso` and `--out` are passed.
     let mut iso_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -62,7 +75,33 @@ fn main() -> Result<()> {
         return run_cli(InstallOptions { iso_path: iso, out_dir: out, keep_build_files, custom_compiler });
     }
 
-    setup::gui::run_gui(iso_path, out_dir)
+    let result = setup::gui::run_gui(iso_path, out_dir);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        report_gui_error(error);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn report_gui_error(error: &anyhow::Error) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(owner: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
+    }
+    let log = std::env::temp_dir().join("eternal-ring-setup-error.log");
+    let mut message = format!("{error:#}");
+    match std::fs::write(&log, &message) {
+        Ok(()) => message.push_str(&format!("\n\nError log: {}", log.display())),
+        Err(e) => message.push_str(&format!("\n\nCould not save error log: {e}")),
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let title = wide("Eternal Ring Setup");
+    let text = wide(&message);
+    // Both strings remain valid until the modal dialog returns.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10);
+    }
 }
 
 fn run_cli(opts: InstallOptions) -> Result<()> {

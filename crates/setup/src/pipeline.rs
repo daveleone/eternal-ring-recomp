@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -119,23 +119,69 @@ pub fn game_exe_name() -> &'static str {
 }
 
 pub fn gamecode_lib_name() -> &'static str {
-    if cfg!(windows) { "gamecode.dll" } else { "libgamecode.so" }
+    if cfg!(windows) {
+        "gamecode.dll"
+    } else if cfg!(target_os = "macos") {
+        "libgamecode.dylib"
+    } else {
+        "libgamecode.so"
+    }
+}
+
+fn install_path(base: Option<PathBuf>, fallback: Option<PathBuf>) -> PathBuf {
+    base.filter(|p| p.is_absolute())
+        .or_else(|| fallback.filter(|p| p.is_absolute()))
+        .map(|p| p.join("Games"))
+        .unwrap_or_default()
+        .join("Eternal Ring")
 }
 
 pub fn default_install_dir() -> PathBuf {
+    let dir = |key| std::env::var_os(key).map(PathBuf::from);
     #[cfg(windows)]
-    {
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile).join("Documents").join("Eternal Ring");
-        }
-    }
+    return install_path(dir("LOCALAPPDATA"), dir("USERPROFILE"));
     #[cfg(not(windows))]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join("Games").join("Eternal Ring");
-        }
+    install_path(dir("HOME"), None)
+}
+
+#[cfg(windows)]
+fn available_space(dir: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     }
-    PathBuf::from("Eternal Ring")
+    let path: Vec<_> = dir.canonicalize()?.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // The path is NUL terminated and both optional outputs can be null.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(available)
+}
+
+#[cfg(unix)]
+fn available_space(dir: &Path) -> Result<u64> {
+    let output = Command::new("df").env("LC_ALL", "C").arg("-Pk").arg(dir.canonicalize()?).output()?;
+    ensure!(output.status.success(), "df failed: {}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    let kib = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().nth(3))
+        .context("missing available space in df output")?
+        .parse::<u64>()?;
+    Ok(kib.saturating_mul(1024))
+}
+
+fn check_space(available: u64, required: u64) -> Result<()> {
+    ensure!(
+        available >= required,
+        "Insufficient disk space for extraction. Need {} MiB, only {} MiB available.",
+        required.div_ceil(1 << 20),
+        available >> 20
+    );
+    Ok(())
 }
 
 pub fn read_manifest(out_dir: &Path) -> Option<InstallManifest> {
@@ -273,6 +319,7 @@ fn run_install_inner(
     *current_step = Step::Extract;
     let _ = tx.send(ProgressEvent::StepStarted(Step::Extract));
     let game_dir = opts.out_dir.join("game");
+    check_cancel(cancel)?;
     extract_files(&opts.iso_path, &cfg, &game_dir, verified.total_extract_bytes, cancel, tx)?;
     let _ = tx.send(ProgressEvent::StepDone(Step::Extract));
 
@@ -363,7 +410,7 @@ fn run_install_inner(
     *current_step = Step::SmokeTest;
     let _ = tx.send(ProgressEvent::StepStarted(Step::SmokeTest));
     check_cancel(cancel)?;
-    run_smoke_test(&game_exe, &opts.out_dir, tx)?;
+    run_smoke_test(&game_exe, &opts.out_dir, tx, cancel)?;
 
     let manifest = InstallManifest {
         setup_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -382,6 +429,10 @@ fn run_install_inner(
     Ok(game_exe)
 }
 
+fn can_reuse(path: &Path, size: u64, is_elf: bool) -> bool {
+    !is_elf && path.metadata().is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
 fn extract_files(
     iso_path: &Path,
     cfg: &SetupConfig,
@@ -391,6 +442,21 @@ fn extract_files(
     tx: &Sender<ProgressEvent>,
 ) -> Result<()> {
     let mut iso = Iso::open(iso_path)?;
+    // Repairs keep matching assets. Count only the bytes that will be extracted.
+    let mut required = 0u64;
+    for name in &cfg.extract.files {
+        let size = u64::from(iso.find(name)?.size);
+        if !can_reuse(&game_dir.join(name), size, name.eq_ignore_ascii_case(&cfg.game.serial)) {
+            required += size;
+        }
+    }
+    fs::create_dir_all(game_dir)?;
+    match available_space(game_dir) {
+        Ok(bytes) => check_space(bytes, required)?,
+        Err(e) => {
+            let _ = tx.send(ProgressEvent::Log(format!("Warning: could not check free disk space: {e}")));
+        }
+    }
     let mut done_bytes = 0u64;
     let mut last_reported = 0u64;
 
@@ -405,7 +471,7 @@ fn extract_files(
         // On repair/update, skip already-extracted data files of the exact expected size
         // (always re-extract the main ELF so it stays verified).
         let is_elf = name.eq_ignore_ascii_case(&cfg.game.serial);
-        if !is_elf && dest.metadata().is_ok_and(|m| m.len() == u64::from(entry.size)) {
+        if can_reuse(&dest, u64::from(entry.size), is_elf) {
             done_bytes += u64::from(entry.size);
             let _ = tx.send(ProgressEvent::Log(format!("Keeping existing {name}")));
             let _ = tx.send(ProgressEvent::StepProgress {
@@ -486,20 +552,53 @@ fn install_runtime_exe(dest: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {
     }
 }
 
-fn run_smoke_test(game_exe: &Path, out_dir: &Path, tx: &Sender<ProgressEvent>) -> Result<()> {
+fn run_smoke_test(game_exe: &Path, out_dir: &Path, tx: &Sender<ProgressEvent>, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = Command::new(game_exe);
-    cmd.arg("--check").current_dir(out_dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--check").current_dir(out_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd.output().with_context(|| format!("running {} --check", game_exe.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!("installation verification failed ({}):\n{}{}", output.status, stdout.trim(), stderr.trim());
-    }
+    toolchain::run_cancellable(cmd, cancel).context("installation verification failed")?;
     let _ = tx.send(ProgressEvent::Log("Smoke test passed (--check OK).".into()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_path_prefers_local_data_and_ignores_empty_paths() {
+        let home = std::env::temp_dir();
+        let local = home.join("local");
+        assert_eq!(install_path(Some(local.clone()), Some(home.clone())), local.join("Games/Eternal Ring"));
+        assert_eq!(install_path(Some(PathBuf::new()), Some(home.clone())), home.join("Games/Eternal Ring"));
+        assert_eq!(install_path(None, None), PathBuf::from("Eternal Ring"));
+    }
+
+    #[test]
+    fn runtime_names_follow_host_conventions() {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
+        assert_eq!(gamecode_lib_name(), format!("{DLL_PREFIX}gamecode{DLL_SUFFIX}"));
+        assert_eq!(game_exe_name(), format!("eternal-ring{EXE_SUFFIX}"));
+    }
+
+    #[test]
+    fn repairs_only_reuse_complete_data_files() {
+        let path = std::env::current_exe().unwrap();
+        let size = path.metadata().unwrap().len();
+        assert!(can_reuse(&path, size, false));
+        assert!(!can_reuse(&path, size, true));
+        assert!(!can_reuse(&path, size + 1, false));
+    }
+
+    #[test]
+    fn disk_check_accepts_exact_fit_and_rejects_shortfall() {
+        available_space(&std::env::temp_dir()).unwrap();
+        check_space(123, 123).unwrap();
+        assert!(check_space(122, 123).is_err());
+        assert!(check_space(0, u64::MAX).is_err());
+    }
 }
