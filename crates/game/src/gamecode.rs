@@ -5,11 +5,14 @@
 use crate::paths;
 use anyhow::{Context, Result, bail, ensure};
 use runtime::ffi::{GameCodeInfo, GameCodeInit, PS2RT_API_VERSION, RT_API};
-use runtime::vu::Program;
+use runtime::vu::{CODE_SIZE, Exit, Pair, Program, RunFn, Vu1};
 use runtime::{FuncEntry, HookEntry};
+use runtime::{gif::Gif, gs::Gs};
 use serde::Deserialize;
 use std::ffi::CStr;
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[cfg(has_vu1_code)]
 #[allow(clippy::all)]
@@ -29,7 +32,7 @@ pub struct GameCode {
     pub funcs: &'static [FuncEntry],
     /// `(address, runtime name)`.
     pub hooks: Vec<(u32, &'static str)>,
-    /// Compiled VU1 programs; from a library they have no `run`.
+    /// Older libraries supply VU1 code without native entry points.
     pub vu1: &'static [Program],
     /// Where it was loaded from; None when linked in.
     pub library: Option<PathBuf>,
@@ -77,6 +80,7 @@ unsafe fn hook_names(table: &'static [HookEntry]) -> Result<Vec<(u32, &'static s
     table
         .iter()
         .map(|h| {
+            ensure!(!h.name.is_null(), "null hook name at {:#x}", h.addr);
             let name = unsafe { CStr::from_ptr(h.name) }.to_str();
             Ok((h.addr, name.with_context(|| format!("hook at 0x{:08X} has a name that is not UTF-8", h.addr))?))
         })
@@ -139,27 +143,101 @@ fn load_library(path: PathBuf) -> Result<GameCode> {
         "{} was translated from another executable (sha256 {sha}, expected {expected})",
         path.display()
     );
-    let funcs = unsafe { std::slice::from_raw_parts(info.funcs, info.func_count) };
-    let hooks: &'static [HookEntry] =
-        if info.hook_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(info.hooks, info.hook_count) } };
-    let hooks = unsafe { hook_names(hooks) }?;
-    let descs = if info.vu1_count == 0 || info.vu1.is_null() {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(info.vu1, info.vu1_count) }
-    };
-    let vu1: Vec<Program> = descs
-        .iter()
-        .map(|d| Program {
-            addr: d.addr as usize,
-            code: unsafe { std::slice::from_raw_parts(d.code, d.len as usize) },
-            starts: if d.start_count == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(d.starts, d.start_count as usize) }
-            },
-            run: None,
-        })
-        .collect();
+    let funcs = unsafe { table(info.funcs, info.func_count, "functions") }?;
+    let hooks = unsafe { hook_names(table(info.hooks, info.hook_count, "hooks")?) }?;
+    ensure!(info.vu1_count < 255, "too many VU1 programs");
+    let descs = unsafe { table(info.vu1, info.vu1_count, "VU1 programs") }?;
+    let mut vu1 = Vec::new();
+    for d in descs {
+        let addr = d.addr as usize;
+        ensure!(addr < CODE_SIZE && d.len as usize <= CODE_SIZE - addr, "invalid VU1 code range");
+        let code = unsafe { table(d.code, d.len as usize, "VU1 code") }?;
+        let starts = unsafe { table(d.starts, d.start_count as usize, "VU1 starts") }?;
+        ensure!(starts.iter().all(|&pc| (addr..addr + code.len()).contains(&usize::from(pc))), "invalid VU1 entry");
+        vu1.push(Program { addr, code, starts, run: None });
+    }
+    // SAFETY: this optional export's signature is defined in recomp::vu1.
+    if let Ok(dispatch) = unsafe { lib.get::<Dispatch>(b"gamecode_vu1_v1\0") } {
+        for (index, program) in vu1.iter_mut().enumerate() {
+            let pairs =
+                program.code.iter().enumerate().map(|(i, &word)| Pair::decode(word, program.addr + i)).collect();
+            let native = Native { dispatch: *dispatch, index: index as u32, pairs };
+            let mut value = native;
+            for (slot, runner) in NATIVE.iter().zip(RUNNERS.iter()) {
+                match slot.set(value) {
+                    Ok(()) => {
+                        program.run = Some(*runner);
+                        break;
+                    }
+                    Err(unused) => value = unused,
+                }
+            }
+            ensure!(program.run.is_some(), "VU1 runner slots exhausted");
+        }
+    }
     Ok(GameCode { funcs, hooks, vu1: Vec::leak(vu1), library: Some(path) })
+}
+
+/// # Safety
+/// Non-null tables must point to immutable library storage for the process lifetime.
+unsafe fn table<T>(ptr: *const T, len: usize, name: &str) -> Result<&'static [T]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    ensure!(!ptr.is_null() && ptr.is_aligned() && len <= isize::MAX as usize / size_of::<T>(), "invalid {name} table");
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+type Step = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+type Dispatch = unsafe extern "C" fn(u32, u32, *mut u32, *mut c_void, Step) -> u32;
+struct Native {
+    dispatch: Dispatch,
+    index: u32,
+    pairs: Box<[Pair]>,
+}
+static NATIVE: [OnceLock<Native>; 254] = [const { OnceLock::new() }; 254];
+static RUNNERS: [RunFn; 254] = include!(concat!(env!("OUT_DIR"), "/vu_runners.rs"));
+
+struct State<'a> {
+    vu: &'a mut Vu1,
+    gif: &'a mut Gif,
+    gs: &'a mut Gs,
+    pairs: &'a [Pair],
+}
+
+unsafe extern "C" fn step(state: *mut c_void, offset: u32) -> u32 {
+    // SAFETY: dispatch borrows this state synchronously, one pair at a time.
+    let state = unsafe { &mut *state.cast::<State<'_>>() };
+    state.vu.exec(state.pairs[offset as usize], state.gif, state.gs).map_or(u32::MAX, |pc| pc as u32)
+}
+
+fn run_native<const SLOT: usize>(vu: &mut Vu1, pc: usize, left: &mut u32, gif: &mut Gif, gs: &mut Gs) -> Exit {
+    let native = NATIVE[SLOT].get().unwrap();
+    let mut state = State { vu, gif, gs, pairs: &native.pairs };
+    // SAFETY: the library stays loaded and only uses state through step.
+    let result = unsafe { (native.dispatch)(native.index, pc as u32, left, (&raw mut state).cast(), step) };
+    if result & 0x8000_0000 != 0 {
+        Exit::End((result & 0x7fff_ffff) as usize)
+    } else {
+        Exit::Interpret(result as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_tables_and_accepts_empty_ones() {
+        unsafe {
+            assert!(table::<u32>(std::ptr::null(), 0, "test").unwrap().is_empty());
+            assert!(table::<u32>(std::ptr::null(), 1, "test").is_err());
+            assert!(table::<u32>(&1, usize::MAX, "test").is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_null_hook_name() {
+        let hooks = Box::leak(Box::new([HookEntry { addr: 1, name: std::ptr::null() }]));
+        assert!(unsafe { hook_names(hooks) }.is_err());
+    }
 }

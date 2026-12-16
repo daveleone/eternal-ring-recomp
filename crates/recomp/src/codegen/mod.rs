@@ -1,5 +1,5 @@
 //! C code generation: `funcs.h` (prototypes), `funcs_NNN.c` (one
-//! `void f_XXXXXXXX(Ctx *ctx)` per function) and `table.c` (all functions by
+//! `void f_XXXXXXXX(Ctx *restrict ctx)` per function) and `table.c` (all functions by
 //! address, and the hooks, for the runtime). Untranslated instructions become
 //! `rt_unimplemented`, so the output always compiles.
 //!
@@ -87,7 +87,7 @@ pub fn emit(code: &Code, analysis: &Analysis, options: &Options, out_dir: &Path)
             match hook {
                 Some((i, hook)) if !hook.before => writeln!(
                     c,
-                    "// Hooked: runtime `{}`.\nvoid f_{:08X}(Ctx *ctx) {{ rt_hook(ctx, {i}u); }}",
+                    "// Hooked: runtime `{}`.\nvoid f_{:08X}(Ctx *restrict ctx) {{ rt_hook(ctx, {i}u); }}",
                     hook.name, f.start
                 )?,
                 _ => function::emit(&mut c, &program, f, hook.map(|(i, _)| i), &mut stats),
@@ -157,9 +157,9 @@ fn write(out_dir: &Path, name: &str, contents: &str) -> Result<()> {
 }
 
 fn prototypes(functions: &[Function]) -> String {
-    let mut h = format!("{HEADER}#pragma once\n#include \"ps2recomp.h\"\n\n");
+    let mut h = format!("{HEADER}#pragma once\n#define PS2_GENERATED 1\n#include \"ps2recomp.h\"\n\n");
     for f in functions {
-        let _ = writeln!(h, "void f_{:08X}(Ctx *ctx);", f.start);
+        let _ = writeln!(h, "void f_{:08X}(Ctx *restrict ctx);", f.start);
     }
     h
 }
@@ -180,5 +180,6 @@ fn table(functions: &[Function], hooks: &BTreeMap<u32, Hook>) -> String {
         t.push_str("    {0u, \"\"},\n");
     }
     let _ = writeln!(t, "}};\nconst size_t recomp_hook_count = {};", hooks.len());
+    t.push_str("uint32_t ps2_vu0_data[256][4];\nuint64_t ps2_vu0_code[512];\n");
     t
 }

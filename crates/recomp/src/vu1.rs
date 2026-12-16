@@ -183,7 +183,7 @@ pub fn entries(p: &Program) -> Vec<u16> {
 
 /// C for the programs, for a gamecode library: `vu1_programs`, a
 /// `Vu1ProgramDesc` for each, and `VU1_PROGRAM_COUNT`. The runtime
-/// interprets them; only their code and entries are needed.
+/// can also load the optional versioned block dispatcher.
 pub fn emit_c(programs: &[Program]) -> String {
     let mut out = String::new();
     for p in programs {
@@ -214,6 +214,46 @@ pub fn emit_c(programs: &[Program]) -> String {
         out.push_str("    {0u, 0u, NULL, NULL, 0u},\n");
     }
     out.push_str("};\n");
+    // Keep Rust-owned VU/GIF/GS state opaque. The callback executes one
+    // predecoded pair, returning UINT32_MAX for a non-taken branch.
+    out.push_str(
+        r#"
+typedef uint32_t (*VuStep)(void *, uint32_t);
+PS2_EXPORT uint32_t gamecode_vu1_v1(uint32_t program, uint32_t pc,
+        uint32_t *left, void *state, VuStep step) {
+    switch (program) {
+"#,
+    );
+    for (index, p) in programs.iter().enumerate() {
+        let _ = writeln!(out, "    case {index}: for (;;) switch (pc) {{");
+        for b in blocks_of(p).into_iter().filter(|b| !b.pairs.is_empty()) {
+            let n = b.pairs.len();
+            let _ = writeln!(
+                out,
+                "        case {}: {{\n            if (*left < {n}) return pc;\n            *left -= {n};",
+                b.start
+            );
+            let branch = matches!(b.exit, Exit::Branch(_) | Exit::End(_))
+                && flow(p.code[b.pairs[n - 2] - p.addr], b.pairs[n - 2]) != Flow::Next;
+            for (i, pc) in b.pairs.iter().enumerate() {
+                let capture = if branch && i + 2 == n { "uint32_t jump = " } else { "" };
+                let _ = writeln!(out, "            {capture}step(state, {});", pc - p.addr);
+            }
+            let next = match b.exit {
+                Exit::Branch(pc) | Exit::End(pc) | Exit::Next(pc) | Exit::Interpret(pc) => pc,
+            };
+            let choose = if branch { "jump != UINT32_MAX ? jump : " } else { "" };
+            let _ = writeln!(out, "            pc = {choose}{next};");
+            out.push_str(match b.exit {
+                Exit::End(_) => "            return pc | 0x80000000u;\n",
+                Exit::Interpret(_) => "            return pc;\n",
+                _ => "            break;\n",
+            });
+            out.push_str("        }\n");
+        }
+        out.push_str("        default: return pc;\n    }\n");
+    }
+    out.push_str("    default: return pc;\n    }\n}\n");
     out
 }
 
@@ -395,6 +435,16 @@ mod tests {
 
     fn end(instr: u64) -> u64 {
         instr | u64::from(E_BIT) << 32
+    }
+
+    #[test]
+    fn c_dispatch_preserves_branch_delay_and_budget() {
+        let c = emit_c(&[Program { addr: 8, code: vec![end(branch(0x20, 1)), NOP] }]);
+        assert!(c.contains("gamecode_vu1_v1"));
+        assert!(c.contains("if (*left < 2) return pc;"));
+        assert!(c.contains("uint32_t jump = step(state, 0);\n            step(state, 1);"));
+        assert!(c.contains("pc = jump != UINT32_MAX ? jump : 10;"));
+        assert!(c.contains("return pc | 0x80000000u;"));
     }
 
     fn blocks(p: &Program) -> Vec<Block> {

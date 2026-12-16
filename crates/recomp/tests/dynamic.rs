@@ -28,6 +28,13 @@ static void hook(Ctx *c, uint32_t i) { (void)c; hooked = i; }
 static void stop(Ctx *c, uint32_t pc, uint32_t w) { (void)c; (void)pc; (void)w; exit(3); }
 static uint32_t cyc(Ctx *c) { (void)c; return 0; }
 
+uint32_t gamecode_vu1_v1(uint32_t, uint32_t, uint32_t *, void *, uint32_t (*)(void *, uint32_t));
+static uint32_t step(void *state, uint32_t offset) {
+    unsigned *count = state;
+    if (offset != (*count)++) exit(7);
+    return UINT32_MAX;
+}
+
 int main(void) {
     RtApi api = {PS2RT_API_VERSION, sizeof(RtApi), r8, r16, r32, r64, w8, w16, w32, w64,
                  r128, w128, sys, ind, hook, stop, stop, cyc};
@@ -40,6 +47,29 @@ int main(void) {
     const GameCodeInfo *info = gamecode_init(&api);
     if (info == NULL || info->size != sizeof(GameCodeInfo) || info->version != PS2RT_API_VERSION) return 6;
     Ctx *ctx = calloc(1, sizeof(Ctx));
+    unsigned count = 0;
+    uint32_t left = 2;
+    if (gamecode_vu1_v1(0, 64, &left, &count, step) != 64 || count || left != 2) return 8;
+    left = 3;
+    if (gamecode_vu1_v1(0, 64, &left, &count, step) != 0x80000043u || count != 3 || left) return 9;
+
+    ctx->ram = calloc(1, PS2_RAM_SIZE + 16);
+    ctx->scratchpad = calloc(1, 0x4000 + 16);
+    MEM_WRITE32(ctx, 0x80000001u, 42);
+    if (MEM_READ32(ctx, 0xA0000001u) != 42) return 10;
+    MEM_WRITE64(ctx, 0x70003FF8u, 99);
+    if (MEM_READ64(ctx, 0x70003FF8u) != 99) return 11;
+    MEM_WRITE32(ctx, PS2_RAM_SIZE - 2, UINT32_MAX);
+    MEM_WRITE128(ctx, 0x70003FFFu, ((U128){UINT64_MAX, UINT64_MAX}));
+    if (ctx->ram[PS2_RAM_SIZE] || ctx->scratchpad[0x4000]) return 12;
+    if (ps2_direct(ctx, PS2_RAM_SIZE - 15, 16) || ps2_direct(ctx, 0x70003FFDu, 4)) return 13;
+    ps2_div_s(ctx, 1, 0);
+    ps2_div_s(ctx, 2, 1);
+    if ((ctx->fcr31 & (FCR31_D | FCR31_SD)) != FCR31_SD) return 14;
+    ps2_sqrt_s(ctx, -0.0f);
+    ps2_rsqrt_s(ctx, 1, -0.0f);
+    if (ctx->fcr31 & (FCR31_I | FCR31_SI)) return 15;
+    if (ps2_f2u(ps2_fpu_result(ctx, ps2_u2f(0x7FC00001u), 1)) != FPU_MAX) return 16;
     info->funcs[0].func(ctx);
     printf("%zu %zu %s %zu %u %u %u %s\n", info->func_count, info->hook_count, info->hooks[0].name,
            info->vu1_count, info->vu1[0].addr, info->vu1[0].len, info->vu1[0].start_count, info->elf_sha256);

@@ -391,8 +391,49 @@ fn control_registers() {
 }
 
 #[test]
-fn starting_a_vu1_microprogram_is_not_translated() {
+fn cmsar1_submits_mscal() {
     let words = [ctc2(ZERO, CMSAR1), jr(RA), nop()];
-    let out = Program::new(&words).build("vu0_cmsar1").stops(&State::default());
-    assert!(out.contains("unimplemented instruction 48c0f800 at 00100000"), "{out}");
+    let out = Program::new(&words).build("vu0_cmsar1").code();
+    assert!(out.contains("0x14000000u | (0u & 0x7FFu)"));
+    assert!(out.contains("Ctx *restrict ctx"));
+}
+
+#[test]
+fn postincrement_transfers_round_trip() {
+    let words = [
+        qmtc2(A1, 1),
+        ctc2(A0, 1),
+        0x4BE10B7D,
+        qmtc2(ZERO, 1),
+        ctc2(A0, 1),
+        0x4BE10B7C,
+        qmfc2(V0, 1),
+        cfc2(V1, 1),
+        jr(RA),
+        nop(),
+    ];
+    let regs = Program::new(&words).build("vu0_postinc").run(&State::default().reg(A0, 0xffff).reg128(A1, 123, 456));
+    assert_eq!((regs[V0], regs.hi(V0), regs[V1]), (123, 456, 0));
+}
+
+#[test]
+fn vcallmsr_runs_the_end_delay_pair() {
+    // sq a1, 0(a0) uploads two pairs at VU0 micro address 2.
+    let words = [0x7C850000, qmtc2(A2, 1), ctc2(A3, 27), 0x4A00D839, qmfc2(V0, 2), jr(RA), nop()];
+    let state = State::default()
+        .reg(A0, 0x11000010)
+        .reg(A3, 2)
+        .reg128(A1, 0x400002ff8000033c, 0x01e108a88000033c)
+        .reg128(A2, 0x3f800000, 0);
+    let r = Program::new(&words).build("vu0_call").run(&state);
+    assert_eq!(r[V0], 0x40000000);
+}
+
+#[test]
+fn return_stub_does_not_consume_the_next_branch() {
+    let words =
+        [jr(RA), 0x10A0000A, nop(), jr(RA), nop(), nop(), nop(), nop(), nop(), nop(), nop(), nop(), jr(RA), nop()];
+    let out = Program::with_functions(&words, &[0, 1]).build("return_stub").code();
+    assert!(!out.contains("rt_unimplemented"));
+    assert_eq!(out.matches("beq a1").count(), 1);
 }

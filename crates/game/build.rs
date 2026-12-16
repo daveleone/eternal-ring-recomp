@@ -11,6 +11,11 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_game_code)");
     println!("cargo::rustc-check-cfg=cfg(has_vu1_code)");
+    // Program::run is a plain Rust function pointer with no environment.
+    // Give each possible runtime program index its own typed trampoline.
+    let runners = (0..254).map(|i| format!("run_native::<{i}>,")).collect::<String>();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("vu_runners.rs"), format!("[{runners}]")).unwrap();
     if std::env::var_os("CARGO_FEATURE_DIST").is_some() {
         return;
     }

@@ -22,7 +22,7 @@ const FBRST: usize = 28;
 const CMSAR1: usize = 31;
 
 /// `None` for what is not translated: the lower instructions that touch VU0
-/// memory or the integer registers, and starting microprograms.
+/// integer registers outside of post-increment transfers.
 pub(super) fn translate(insn: Insn) -> Option<String> {
     use Opcode::*;
     let (rt, fs, ft, fd) = (insn.rt(), insn.fs(), insn.ft(), insn.fd());
@@ -42,7 +42,11 @@ pub(super) fn translate(insn: Insn) -> Option<String> {
             _ => format!("ps2_set_vf128(ctx, {fs}, ctx->gpr[{rt}]);"),
         },
         Cfc2 => set32(rt, read_control(fs)),
-        Ctc2 => write_control(fs, &word(rt))?,
+        Vcallmsr => "ps2_vcall(ctx, ctx->vu_cmsar0);".into(),
+        Vcallms => format!("ps2_vcall(ctx, {});", (insn.0 >> 6) & 0x7fff),
+        Vlqi => format!("ps2_vu0_transfer(ctx, {}, {ft}, {mask}, 0);", fs & 15),
+        Vsqi => format!("ps2_vu0_transfer(ctx, {}, {fs}, {mask}, 1);", ft & 15),
+        Ctc2 => write_control(fs, &word(rt)),
 
         VaddBc => fmac(&dest, "ADD", &bc),
         VsubBc => fmac(&dest, "SUB", &bc),
@@ -147,7 +151,7 @@ fn store(reg: usize, mask: u32, value: String) -> String {
 }
 
 /// CFC2: an integer register (16 bits) or a control register. R reads as
-/// its fraction; TPC and VPU-STAT read as 0, as VU0 never runs a microprogram.
+/// its fraction; TPC and VPU-STAT read as 0, between synchronous calls.
 fn read_control(reg: usize) -> String {
     match reg {
         1..=15 => format!("ctx->vi[{reg}]"),
@@ -165,10 +169,10 @@ fn read_control(reg: usize) -> String {
 
 /// CTC2. Status takes only the sticky flags; MAC, TPC and VPU-STAT are
 /// read-only. A write to FBRST keeps its enable bits: its reset and force
-/// break bits act on microprograms, which never run. Writing CMSAR1 starts a
-/// VU1 microprogram, which is not translated.
-fn write_control(reg: usize, value: &str) -> Option<String> {
-    Some(match reg {
+/// break bits have no pending work between synchronous calls. Writing CMSAR1
+/// starts a VU1 microprogram through VIF1.
+fn write_control(reg: usize, value: &str) -> String {
+    match reg {
         1..=15 => format!("ctx->vi[{reg}] = {value} & 0xFFFFu;"),
         STATUS => format!("ctx->vu_status = (ctx->vu_status & ~VU_STATUS_STICKY) | ({value} & VU_STATUS_STICKY);"),
         CLIP => format!("ctx->vu_clip = {value} & 0xFFFFFFu;"),
@@ -177,7 +181,8 @@ fn write_control(reg: usize, value: &str) -> Option<String> {
         Q_REG => format!("ctx->vu_q = ps2_u2f({value});"),
         CMSAR0 => format!("ctx->vu_cmsar0 = {value} & 0xFFFFu;"),
         FBRST => format!("ctx->vu_fbrst = {value} & 0x0C0Cu;"),
-        CMSAR1 => return None,
+        // Submit MSCAL followed by three NOPs through the runtime's VIF1 FIFO.
+        CMSAR1 => format!("MEM_WRITE128(ctx, 0x10005000u, ((U128){{0x14000000u | ({value} & 0x7FFu), 0}}));"),
         _ => ";".into(),
-    })
+    }
 }
