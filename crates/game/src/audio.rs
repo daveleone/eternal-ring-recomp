@@ -7,6 +7,7 @@ use cpal::{SampleFormat, Stream};
 use runtime::audio::buffer::AudioBuffer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// How loud the output plays: the volume setting, and silence in the
 /// background if the player asked for it.
@@ -79,39 +80,99 @@ impl Drop for Output {
     }
 }
 
+/// How often an output that could not be opened is tried again.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// The open stream, on the device picked in the settings or, while that one
+/// is missing, on the system's default.
+struct Player<S> {
+    stream: Option<S>,
+    selected: Option<String>,
+    /// `stream` stands in for the selected device.
+    fallback: bool,
+    retry_at: Option<Instant>,
+    last_error: String,
+}
+
+impl<S> Default for Player<S> {
+    fn default() -> Self {
+        Player { stream: None, selected: None, fallback: false, retry_at: None, last_error: String::new() }
+    }
+}
+
+impl<S> Player<S> {
+    /// `failed`: the stream stopped working. `open` takes a device's name, or None for the default.
+    fn update(
+        &mut self,
+        now: Instant,
+        selected: Option<String>,
+        failed: bool,
+        mut open: impl FnMut(Option<&str>) -> anyhow::Result<S>,
+    ) {
+        if failed || selected != self.selected {
+            self.stream = None;
+            self.selected = selected;
+            self.retry_at = None;
+        }
+        let playing = self.stream.is_some() && !self.fallback;
+        if playing || self.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        self.retry_at = Some(now + RETRY);
+        match open(self.selected.as_deref()) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.fallback = false;
+                self.last_error.clear();
+                return;
+            }
+            Err(e) => self.log(e),
+        }
+        if self.stream.is_none() && self.selected.is_some() {
+            match open(None) {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.fallback = true;
+                    eprintln!("[audio] using the default output until the selected one is back");
+                }
+                Err(e) => self.log(e),
+            }
+        }
+    }
+
+    /// Once, not at every retry.
+    fn log(&mut self, error: anyhow::Error) {
+        let error = error.to_string();
+        if self.last_error != error {
+            eprintln!("[audio] {error}");
+            self.last_error = error;
+        }
+    }
+}
+
 // Keep device enumeration and stream reconstruction off the callback thread.
 pub fn open(buffer: Arc<AudioBuffer>, level: Arc<Level>) -> Output {
     let stop = Arc::new(AtomicBool::new(false));
     let done = stop.clone();
     let worker = std::thread::spawn(move || {
-        let mut stream = None;
+        let mut player = Player::default();
         let mut selected = None;
         let mut seen = None;
-        let failed = Arc::new(AtomicBool::new(false));
         while !done.load(Ordering::Acquire) {
             let generation = level.config.generation();
             if seen != Some(generation) {
                 seen = Some(generation);
-                let device = level.config.snapshot().audio.device;
-                if device != selected {
-                    stream = None;
-                    selected = device;
-                }
+                selected = level.config.snapshot().audio.device;
             }
-            if failed.swap(false, Ordering::AcqRel) {
-                stream = None;
-            }
-            if stream.is_none() {
-                match start(buffer.clone(), level.clone(), selected.as_deref(), failed.clone()) {
-                    Ok(s) => stream = Some(s),
-                    Err(e) => {
-                        eprintln!("[audio] {e}");
-                        std::thread::park_timeout(std::time::Duration::from_secs(2));
-                        continue;
-                    }
-                }
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(250));
+            let failed = player
+                .stream
+                .as_ref()
+                .is_some_and(|(_, failed): &(Stream, Arc<AtomicBool>)| failed.load(Ordering::Acquire));
+            player.update(Instant::now(), selected.clone(), failed, |name| {
+                let failed = Arc::new(AtomicBool::new(false));
+                Ok((start(buffer.clone(), level.clone(), name, failed.clone())?, failed))
+            });
+            std::thread::park_timeout(Duration::from_millis(250));
         }
     });
     Output(worker, stop)
@@ -202,6 +263,54 @@ mod tests {
         assert_eq!(gain.current(), 0.0);
         level.set_focused(true);
         assert_eq!(gain.current(), 0.25);
+    }
+
+    #[test]
+    fn a_missing_device_falls_back_to_the_default_until_it_is_back() {
+        use std::cell::RefCell;
+        let (present, tried) = (RefCell::new(vec!["default"]), RefCell::new(Vec::new()));
+        let open = |name: Option<&str>| {
+            let name = name.unwrap_or("default").to_owned();
+            tried.borrow_mut().push(name.clone());
+            anyhow::ensure!(present.borrow().contains(&name.as_str()), "output unavailable: {name}");
+            Ok(name)
+        };
+        let usb = || Some("usb".to_owned());
+        let mut player = Player::default();
+        let mut now = Instant::now();
+
+        player.update(now, usb(), false, open);
+        assert_eq!(player.stream.as_deref(), Some("default"));
+        player.update(now, usb(), false, open);
+        assert_eq!(tried.take(), ["usb", "default"], "no retry before its time");
+
+        // Retries leave the default playing.
+        now += RETRY;
+        player.update(now, usb(), false, open);
+        assert_eq!((player.stream.as_deref(), tried.take()), (Some("default"), vec!["usb".into()]));
+
+        present.borrow_mut().push("usb");
+        now += RETRY;
+        player.update(now, usb(), false, open);
+        assert_eq!(player.stream.as_deref(), Some("usb"));
+        now += RETRY;
+        tried.take();
+        player.update(now, usb(), false, open);
+        assert!(tried.take().is_empty(), "nothing to do while it plays");
+
+        // Unplugged while playing: at once, without waiting for a retry.
+        present.borrow_mut().pop();
+        player.update(now, usb(), true, open);
+        assert_eq!(player.stream.as_deref(), Some("default"));
+        player.update(now, None, false, open);
+        assert!(player.stream.as_deref() == Some("default") && !player.fallback, "picked by the player");
+
+        present.borrow_mut().clear();
+        player.update(now, None, true, open);
+        assert_eq!(player.stream, None);
+        present.borrow_mut().push("default");
+        player.update(now + RETRY, None, false, open);
+        assert_eq!(player.stream.as_deref(), Some("default"));
     }
 
     #[test]
