@@ -101,7 +101,7 @@ In **Modern** mode (default), WASD or the left stick moves and strafes, and the 
 - **Controls:** Control scheme (`Modern` / `Classic`), button prompts (`Auto`, `KB & Mouse`, `Controller`), mouse & stick sensitivity, invert Y (mouse and stick separately), stick deadzone, rumble, full keyboard/mouse & gamepad button remapping.
 - **Audio:** Master volume, mute when unfocused, output device selection, reset defaults.
 
-Settings live in `settings.toml` next to the game (or wherever `ER_CONFIG` points). Any `ER_*` environment variables apply to a single run only and will not overwrite `settings.toml`.
+Settings live in `settings.toml` next to the game (or wherever `ER_CONFIG` points). Any `ER_*` environment variables apply to a single run only and will not overwrite `settings.toml`. A value that cannot be read falls back to its default without touching the others, and the file as it was is kept in `settings.toml.bak` (except for an unknown key name in the bindings, which is only logged).
 
 </details>
 

@@ -84,28 +84,41 @@ pub struct Config {
 }
 
 impl Config {
+    /// Values that cannot be read become the defaults. The next save would
+    /// lose them, so the file is then copied first (see [`keep_copy`]).
     fn read(path: &Path) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
             Err(e) => {
                 eprintln!("[config] {}: {e}; using the defaults", path.display());
+                keep_copy(path);
                 return Config::default();
             }
         };
-        match toml::from_str::<Config>(&text) {
-            Ok(mut config) => {
-                if config.controls.bindings == KeyBindings::legacy_default() {
-                    config.controls.bindings = KeyBindings::default();
-                }
-                config.clamp();
-                config
-            }
+        let mut config = match toml::from_str::<Config>(&text) {
+            Ok(config) => config,
             Err(e) => {
-                eprintln!("[config] {}: {e}; using the defaults", path.display());
-                Config::default()
+                eprintln!("[config] {}: {e}", path.display());
+                keep_copy(path);
+                Config::salvage(&text)
             }
+        };
+        if config.controls.bindings == KeyBindings::legacy_default() {
+            config.controls.bindings = KeyBindings::default();
         }
+        config.clamp();
+        config
+    }
+
+    /// The settings in `text` that are valid by themselves.
+    fn salvage(text: &str) -> Self {
+        let Ok(mut table) = text.parse::<toml::Table>() else {
+            eprintln!("[config] not valid TOML; using the defaults");
+            return Config::default();
+        };
+        drop_invalid(&mut table, &mut Vec::new());
+        table.try_into().unwrap_or_default()
     }
 
     /// Returns an `ER_ASPECT` that no preset matches.
@@ -177,6 +190,39 @@ impl Config {
         let temp = path.with_extension("toml.tmp");
         std::fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
         std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+    }
+}
+
+/// Removes the values, at any depth, that a [`Config`] holding nothing else
+/// would not load with. `path` leads to `table`.
+fn drop_invalid(table: &mut toml::Table, path: &mut Vec<String>) {
+    table.retain(|key, value| {
+        path.push(key.to_owned());
+        let alone = path.iter().rev().fold(value.clone(), |v, k| toml::Table::from_iter([(k.clone(), v)]).into());
+        let keep = alone.try_into::<Config>().is_ok()
+            || match value {
+                toml::Value::Table(inner) => {
+                    drop_invalid(inner, path);
+                    !inner.is_empty()
+                }
+                _ => {
+                    eprintln!("[config] ignoring {} = {value}", path.join("."));
+                    false
+                }
+            };
+        path.pop();
+        keep
+    });
+}
+
+/// Copies the settings to `settings.toml.bak`.
+fn keep_copy(path: &Path) {
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(".bak");
+    let copy = PathBuf::from(copy);
+    match std::fs::copy(path, &copy) {
+        Ok(_) => eprintln!("[config] the file as it was is kept in {}", copy.display()),
+        Err(e) => eprintln!("[config] copying it to {}: {e}", copy.display()),
     }
 }
 
@@ -299,6 +345,51 @@ mute_in_background = true"
         assert!(!Config::read(&path).controls.rumble);
         std::fs::write(&path, "display = [").unwrap();
         assert_eq!(Config::read(&path), Config::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_bad_value_does_not_reset_the_others() {
+        let dir = temp_dir("salvage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, backup) = (dir.join("settings.toml"), dir.join("settings.toml.bak"));
+        let text = r#"
+audio = 5
+[display]
+aspect = "foo"
+res_scale = -1
+fullscreen = true
+fps_limit = "144"
+[controls]
+rumble = false
+stick_deadzone = "wide"
+[controls.bindings]
+cross = "KeyJ"
+circle = 7
+"#;
+        std::fs::write(&path, text).unwrap();
+        let mut expected = Config::default();
+        expected.display.fullscreen = true;
+        expected.display.fps_limit = FpsLimit::Fps144;
+        expected.controls.rumble = false;
+        expected.controls.bindings.set(Action::Cross, KeyCode::KeyJ);
+        let shared = SharedConfig::load_with(path.clone(), |_| None);
+        assert_eq!(shared.snapshot(), expected);
+
+        // Saving keeps what was salvaged, and the copy what was not.
+        shared.update(|c| c.audio.volume = 40);
+        expected.audio.volume = 40;
+        assert_eq!(Config::read(&path), expected);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), text);
+
+        std::fs::remove_file(&backup).unwrap();
+        Config::read(&path);
+        assert!(!backup.exists(), "nothing to keep from a valid file");
+        for bad in [&b"display = ["[..], b"\xFF"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(Config::read(&path), Config::default());
+            assert_eq!(std::fs::read(&backup).unwrap(), bad);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
