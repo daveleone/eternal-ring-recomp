@@ -19,6 +19,7 @@ mod iop;
 pub mod mc;
 pub mod pad;
 pub mod rpc;
+pub mod save_gate;
 
 use crate::audio::buffer::AudioBuffer;
 use crate::iop::Iop;
