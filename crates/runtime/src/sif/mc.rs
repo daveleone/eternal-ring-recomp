@@ -21,12 +21,14 @@
 //! | 16, 17   | `sceMcFormat`, `sceMcUnformat`              |
 
 use super::rpc::{Call, Reply};
+use super::save_gate::SaveGate;
 use crate::mem::Memory;
 use anyhow::{Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const INIT: u32 = 254;
 const GET_INFO: u32 = 1;
@@ -126,15 +128,32 @@ mod end_data {
 pub struct Mc {
     /// The card in port 0.
     card: Option<Card>,
+    gate: Arc<SaveGate>,
 }
 
 impl Mc {
+    /// `gate` then knows when the game is saving.
+    pub fn set_gate(&mut self, gate: Arc<SaveGate>) {
+        self.gate = gate;
+    }
+
     pub fn insert(&mut self, card: Card) {
         eprintln!("[mc] memory card in port 0: {}", card.root.display());
         self.card = Some(card);
     }
 
     pub fn call(&mut self, mem: &mut Memory, call: &Call) -> Reply {
+        let gate = self.gate.clone();
+        let mut activity = gate.enter();
+        let reply = self.handle(mem, call);
+        if matches!(call.function, OPEN | WRITE | CLOSE | DELETE | SET_INFO) {
+            activity.writing = self.card.as_ref().is_some_and(Card::is_writing);
+            activity.last_use = Some(Instant::now());
+        }
+        reply
+    }
+
+    fn handle(&mut self, mem: &mut Memory, call: &Call) -> Reply {
         let p = call.send;
         let result = match call.function {
             INIT => {
@@ -275,15 +294,35 @@ fn read_name(mem: &Memory, p: u32) -> String {
     String::from_utf8_lossy(name.split(|&b| b == 0).next().unwrap_or_default()).into_owned()
 }
 
+#[derive(Debug)]
+struct OpenFile {
+    file: File,
+    writable: bool,
+    /// For a file that existed when opened for writing: `file` is a copy, and
+    /// replaces the original when closed. Until then the last save is intact,
+    /// whatever ends the process.
+    staged: Option<Staged>,
+}
+
+#[derive(Debug)]
+struct Staged {
+    copy: PathBuf,
+    original: PathBuf,
+    changed: bool,
+}
+
 /// A memory card kept as a folder: the card's root directory is the folder.
 #[derive(Debug)]
 pub struct Card {
     root: PathBuf,
+    /// Where files being overwritten are staged: beside the card, on the same
+    /// volume, so the game does not see them.
+    staging: PathBuf,
     cwd: String,
     /// Not reported by `sceMcGetInfo` yet: it says the card changed.
     new: bool,
     /// Indexed by file descriptor.
-    files: Vec<Option<File>>,
+    files: Vec<Option<OpenFile>>,
     /// What is left of the last `sceMcGetDir` listing, as table entries.
     listing: Vec<[u8; ENTRY_SIZE]>,
 }
@@ -292,7 +331,19 @@ impl Card {
     /// The card in `dir`, created if missing.
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(Card { cwd: String::new(), root: dir.to_path_buf(), new: true, files: Vec::new(), listing: Vec::new() })
+        let mut staging = dir.as_os_str().to_owned();
+        staging.push(".tmp");
+        let staging = PathBuf::from(staging);
+        // Unfinished saves of a run that was cut short.
+        let _ = fs::remove_dir_all(&staging);
+        Ok(Card {
+            cwd: String::new(),
+            root: dir.to_path_buf(),
+            staging,
+            new: true,
+            files: Vec::new(),
+            listing: Vec::new(),
+        })
     }
 
     /// Relative names start in cwd. Parent traversal stops at the card root.
@@ -342,14 +393,17 @@ impl Card {
         }) else {
             return TOO_MANY_FILES;
         };
-        let created = mode & CREATE != 0 && !path.exists();
+        let exists = path.exists();
+        let created = mode & CREATE != 0 && !exists;
+        let writable = mode & (WRITE_ONLY | CREATE) != 0;
+        let staged = (writable && exists).then(|| self.stage(fd, &path)).flatten();
         let file = OpenOptions::new()
             .read(mode & READ_ONLY != 0)
-            .write(mode & (WRITE_ONLY | CREATE) != 0)
+            .write(writable)
             .append(mode & APPEND != 0 && mode & WRITE_ONLY != 0)
             .truncate(mode & TRUNCATE != 0 && mode & WRITE_ONLY != 0 && mode & APPEND == 0)
             .create(mode & CREATE != 0)
-            .open(&path);
+            .open(staged.as_ref().map_or(&path, |s| &s.copy));
         match file {
             Ok(file) => {
                 // OpenOptions disallows combining append and truncate.
@@ -361,20 +415,44 @@ impl Card {
                 if created {
                     eprintln!("[mc] created {name}");
                 }
-                self.files[fd] = Some(file);
+                let truncated = mode & TRUNCATE != 0 && mode & WRITE_ONLY != 0;
+                let staged = staged.map(|s| Staged { changed: truncated, ..s });
+                self.files[fd] = Some(OpenFile { file, writable, staged });
                 fd as i32
             }
             Err(_) => NO_ENTRY,
         }
     }
 
+    /// None if it cannot be copied: the file is then written in place.
+    fn stage(&self, fd: usize, original: &Path) -> Option<Staged> {
+        let copy = self.staging.join(fd.to_string());
+        match fs::create_dir_all(&self.staging).and_then(|()| fs::copy(original, &copy)) {
+            Ok(_) => Some(Staged { copy, original: original.to_path_buf(), changed: false }),
+            Err(e) => {
+                eprintln!("[mc] writing {} in place: {e}", original.display());
+                None
+            }
+        }
+    }
+
+    fn is_writing(&self) -> bool {
+        self.files.iter().flatten().any(|f| f.writable)
+    }
+
     fn file(&mut self, fd: u32) -> Option<&mut File> {
-        self.files.get_mut(fd as usize).and_then(Option::as_mut)
+        self.files.get_mut(fd as usize).and_then(Option::as_mut).map(|f| &mut f.file)
     }
 
     fn close(&mut self, fd: u32) -> i32 {
         match self.files.get_mut(fd as usize).and_then(Option::take) {
-            Some(_) => SUCCEED,
+            Some(open) => match open.finish() {
+                Ok(()) => SUCCEED,
+                Err(e) => {
+                    eprintln!("[mc] save failed: {e}");
+                    DENIED
+                }
+            },
             None => NO_ENTRY,
         }
     }
@@ -400,8 +478,11 @@ impl Card {
     }
 
     fn write(&mut self, fd: u32, data: &[u8]) -> i32 {
-        let Some(file) = self.file(fd) else { return NO_ENTRY };
-        match file.write_all(data) {
+        let Some(open) = self.files.get_mut(fd as usize).and_then(Option::as_mut) else { return NO_ENTRY };
+        if let Some(staged) = &mut open.staged {
+            staged.changed = true;
+        }
+        match open.file.write_all(data) {
             Ok(()) => data.len() as i32,
             Err(e) => {
                 eprintln!("[mc] write failed: {e}");
@@ -451,6 +532,29 @@ impl Card {
     fn free_clusters(&self) -> u32 {
         let used = used_clusters(&self.root).saturating_sub(1);
         CLUSTERS.saturating_sub(used) as u32
+    }
+}
+
+impl OpenFile {
+    fn finish(self) -> std::io::Result<()> {
+        let OpenFile { file, writable, staged } = self;
+        let Some(Staged { copy, original, changed }) = staged else {
+            return if writable { file.sync_all() } else { Ok(()) };
+        };
+        // Not if the game deleted or renamed it meanwhile.
+        if !changed || !original.exists() {
+            drop(file);
+            let _ = fs::remove_file(copy);
+            return Ok(());
+        }
+        // The data must be on disk before the name points to it.
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&copy, &original).or_else(|_| {
+            // The card is a link to another volume, or something holds the file.
+            fs::copy(&copy, &original)?;
+            fs::remove_file(&copy)
+        })
     }
 }
 
@@ -625,6 +729,53 @@ mod tests {
         assert_eq!(named_call(&mut mc, &mut mem, DELETE, 0, "/", 0), DENIED);
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn an_overwritten_file_changes_only_when_closed() {
+        let (mut mc, dir) = mc("staged");
+        let staging = mc.card.as_ref().unwrap().staging.clone();
+        let mut mem = Memory::new();
+        let path = dir.join("save");
+        fs::write(&path, b"old save").unwrap();
+
+        // Cut short: the old save is still there, and the next run cleans up.
+        let fd = named_call(&mut mc, &mut mem, OPEN, 0, "save", READ_ONLY | WRITE_ONLY) as u32;
+        assert!(mc.gate.enter().writing);
+        assert_eq!(mc.card.as_mut().unwrap().write(fd, b"new"), 3);
+        assert_eq!(fs::read(&path).unwrap(), b"old save");
+        assert!(staging.join(fd.to_string()).is_file());
+        mc.insert(Card::open(&dir).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"old save");
+        assert!(!staging.exists());
+
+        let fd = named_call(&mut mc, &mut mem, OPEN, 0, "save", READ_ONLY | WRITE_ONLY) as u32;
+        let card = mc.card.as_mut().unwrap();
+        card.write(fd, b"new");
+        assert_eq!(card.read(fd, 9).unwrap(), b" save");
+        mem.write32(PACKET + packet::FD, fd);
+        assert_eq!(call(&mut mc, &mut mem, CLOSE, PACKET), SUCCEED);
+        assert!(!mc.gate.enter().writing);
+        assert_eq!(fs::read(&path).unwrap(), b"new save");
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+        // Truncating is a change; opening is not, and a deleted file stays deleted.
+        for (mode, delete, left) in [
+            (WRITE_ONLY, false, Some(&b"new save"[..])),
+            (WRITE_ONLY | TRUNCATE, false, Some(b"")),
+            (WRITE_ONLY, true, None),
+        ] {
+            let fd = named_call(&mut mc, &mut mem, OPEN, 0, "save", mode) as u32;
+            if delete {
+                assert_eq!(mc.card.as_mut().unwrap().write(fd, b"x"), 1);
+                assert_eq!(named_call(&mut mc, &mut mem, DELETE, 0, "save", 0), SUCCEED);
+            }
+            assert_eq!(mc.card.as_mut().unwrap().close(fd), SUCCEED);
+            assert_eq!(fs::read(&path).ok().as_deref(), left);
+        }
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(staging);
+    }
+
     #[test]
     fn files_round_trip() {
         let (mut mc, dir) = mc("files");

@@ -25,6 +25,7 @@ use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
 use runtime::prompts::{ActiveInput, PromptSpriteSwapper};
 use runtime::sif::pad::{Input, Rumble};
+use runtime::sif::save_gate::SaveGate;
 use runtime::{Runtime, VblankHook};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -86,6 +87,8 @@ fn start() -> Result<()> {
     let rt_level = level.clone();
     let interp = SharedInterpolator::default();
     let rt_interp = interp.clone();
+    let saves = Arc::new(SaveGate::default());
+    let rt_saves = saves.clone();
     let steering_sources = vec![mouse.clone(), sticks.clone()];
     let outcome = window::run(
         window::WindowOptions {
@@ -97,6 +100,7 @@ fn start() -> Result<()> {
             level,
             interp,
             steering: steering_sources,
+            saves,
         },
         move |on_vblank, frames, gpu| {
             let frontend = Frontend {
@@ -110,6 +114,7 @@ fn start() -> Result<()> {
                 in_gameplay,
                 level: rt_level,
                 interp: rt_interp,
+                saves: rt_saves,
             };
             run(code, Some(frontend), vec![keyboard, gamepad], vec![mouse, sticks], rumble, config)
         },
@@ -146,6 +151,7 @@ struct Frontend {
     in_gameplay: Arc<AtomicBool>,
     level: Arc<audio::Level>,
     interp: SharedInterpolator,
+    saves: Arc<SaveGate>,
 }
 
 /// Applies resolution scale, MSAA, and anisotropy changes at vblank, captures
@@ -232,10 +238,11 @@ fn run(
     rt.set_aspect_source(config.aspect_source());
     rt.set_fov_source(config.fov_source());
     rt.set_hud_aspect_source(config.hud_aspect_source());
-    if let Some(Frontend { pause_menu, in_gameplay, interp, .. }) = &frontend {
+    if let Some(Frontend { pause_menu, in_gameplay, interp, saves, .. }) = &frontend {
         rt.set_pause_menu(pause_menu.clone());
         rt.player.set_in_gameplay(in_gameplay.clone());
         rt.interp = interp.clone();
+        rt.sif.mc.set_gate(saves.clone());
     }
     if !code.vu1.is_empty() && std::env::var_os("ER_VU1_INTERPRET").is_none() {
         rt.vu1.set_programs(code.vu1);

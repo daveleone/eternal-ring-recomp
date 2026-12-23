@@ -20,6 +20,7 @@ use runtime::pause_menu::PauseMenuBridge;
 use runtime::player::Steering;
 use runtime::prompts::ActiveInput;
 use runtime::sif::pad::Input;
+use runtime::sif::save_gate::SaveGate;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,9 +99,10 @@ pub struct WindowOptions {
     pub level: Arc<Level>,
     pub interp: SharedInterpolator,
     pub steering: Vec<Arc<Steering>>,
+    pub saves: Arc<SaveGate>,
 }
 pub fn run(
-    WindowOptions { controls, config, gamepads, pause_menu, art, level, interp, steering }: WindowOptions,
+    WindowOptions { controls, config, gamepads, pause_menu, art, level, interp, steering, saves }: WindowOptions,
     game: impl FnOnce(VblankHook, FrameSender, GpuContext) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("opening the window")?;
@@ -130,6 +132,7 @@ pub fn run(
         level,
         interp,
         steering,
+        saves: saves.clone(),
         recapture_on_close: false,
         cursor_pos: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
@@ -142,6 +145,8 @@ pub fn run(
         outcome: Ok(()),
     };
     event_loop.run_app(&mut app)?;
+    // After an error in the window the game may still be running.
+    saves.close();
     app.outcome
 }
 
@@ -218,6 +223,7 @@ struct App {
     level: Arc<Level>,
     interp: SharedInterpolator,
     steering: Vec<Arc<Steering>>,
+    saves: Arc<SaveGate>,
     recapture_on_close: bool,
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
@@ -231,6 +237,13 @@ struct App {
 }
 
 impl App {
+    /// The game thread cannot be stopped: ends the process with it, once it is not saving.
+    fn quit(&self) -> ! {
+        self.rumble.stop();
+        self.saves.close();
+        std::process::exit(0)
+    }
+
     fn open_menu(&mut self, window: &Window, from_pause_menu: bool) {
         self.recapture_on_close = self.controls.is_captured();
         self.controls.release(window);
@@ -247,8 +260,7 @@ impl App {
 
     fn finish_menu_action(&mut self, window: &Window, effect: MenuEffect) {
         if effect.quit {
-            self.rumble.stop();
-            std::process::exit(0)
+            self.quit()
         }
         self.apply_effect(window, effect);
         if !self.menu.is_open() {
@@ -452,11 +464,7 @@ impl ApplicationHandler<Wake> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(window) = self.window.clone() else { return };
         match event {
-            // The game thread cannot be stopped: end the process with it.
-            WindowEvent::CloseRequested => {
-                self.rumble.stop();
-                std::process::exit(0)
-            }
+            WindowEvent::CloseRequested => self.quit(),
             WindowEvent::Resized(size) => {
                 self.config.window_size(size.width, size.height);
                 if size.width > 0 && size.height > 0 && window.fullscreen().is_none() && !window.is_maximized() {

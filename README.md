@@ -123,7 +123,7 @@ The hardware renderer names each texture by a 64-bit hash of its decoded pixels 
 
 ### Saves
 
-Memory card slot 0 is stored in `saves/mc0/` (override with `ER_SAVE_DIR`). Each save is a subdirectory inside `saves/mc0/`, matching the real PS2 memory card layout.
+Memory card slot 0 is stored in `saves/mc0/` (override with `ER_SAVE_DIR`). Each save is a subdirectory inside `saves/mc0/`, matching the real PS2 memory card layout. An existing file is replaced only once the game has finished writing it, and quitting waits up to 3 seconds for a save in progress.
 
 ## Building from Source
 
