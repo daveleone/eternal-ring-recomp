@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod controls;
+mod crash;
 mod fmv;
 mod fps;
 mod fxaa;
@@ -31,31 +32,14 @@ use std::sync::{Arc, OnceLock};
 use window::FrameSender;
 
 fn main() -> Result<()> {
+    crash::install();
     let result = start();
-    #[cfg(windows)]
     if let Err(err) = &result {
-        let msg = format!("Eternal Ring could not start or continue.\n\n{err:#}");
-        for dir in
-            [paths::exe_dir(), config::default_path().parent().map(std::path::Path::to_owned)].into_iter().flatten()
-        {
-            if std::fs::write(dir.join("eternal-ring-crash.log"), &msg).is_ok() {
-                break;
-            }
-        }
-        if cfg!(feature = "dist") && !cfg!(debug_assertions) {
-            #[link(name = "user32")]
-            unsafe extern "system" {
-                fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
-            }
-            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-            // SAFETY: Both UTF-16 buffers are terminated and live through the synchronous call.
-            unsafe {
-                MessageBoxW(std::ptr::null_mut(), wide(&msg).as_ptr(), wide("Eternal Ring").as_ptr(), 0x10);
-            }
-        }
+        crash::report(&format!("{err:#}"));
     }
     result
 }
+
 fn start() -> Result<()> {
     let code = gamecode::load()?;
     if std::env::args().skip(1).any(|a| a == "--check") {

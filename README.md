@@ -121,6 +121,10 @@ The hardware renderer names each texture by a 64-bit hash of its decoded pixels 
 - Drop replacement disc files into a `mods/` folder next to `game/` (or set `ER_MODS_DIR`) matching the disc's relative paths (case-insensitive) to override files without touching your extracted data.
 - Run `cargo xtask unpack [dir]` to unpack `game/ERDATA.BIN` into individual `NNNN.bin` slot files (default `unpacked/`).
 
+### Logs
+
+If the game stops on an error, the reason is saved to `eternal-ring-crash.log` next to the executable. Installed Windows builds also write a full `eternal-ring.log`, keeping the previous run's as `eternal-ring.old.log`. Attach them when reporting a problem.
+
 ### Saves
 
 Memory card slot 0 is stored in `saves/mc0/` (override with `ER_SAVE_DIR`). Each save is a subdirectory inside `saves/mc0/`, matching the real PS2 memory card layout.

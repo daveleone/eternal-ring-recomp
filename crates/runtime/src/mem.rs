@@ -8,6 +8,7 @@
 //! | 0x7000_0000 (16 KB)  | Scratchpad RAM                        |
 
 use anyhow::{Result, ensure};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
@@ -15,6 +16,16 @@ pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
 pub struct Memory {
     ram: Box<[u8]>,
     scratchpad: Box<[u8]>,
+}
+
+/// Only the first ones: a game polling a register would fill the log.
+fn log_unhandled(what: std::fmt::Arguments) {
+    const MAX: u32 = 100;
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.load(Ordering::Relaxed) < MAX {
+        let last = LOGGED.fetch_add(1, Ordering::Relaxed) + 1 == MAX;
+        eprintln!("[mem] unhandled {what}{}", if last { " (further ones are not logged)" } else { "" });
+    }
 }
 
 enum Region {
@@ -75,7 +86,7 @@ impl Memory {
             Region::Ram(_) | Region::Scratchpad(_) => [0; N],
             Region::Hardware(p) => {
                 // TODO: route to dmac/vif/gif/timers/intc/gs.
-                eprintln!("[mem] unhandled {N}-byte hardware read at 0x{p:08X}");
+                log_unhandled(format_args!("{N}-byte hardware read at 0x{p:08X}"));
                 [0; N]
             }
         }
@@ -88,7 +99,7 @@ impl Memory {
             Region::Ram(_) | Region::Scratchpad(_) => {}
             Region::Hardware(p) => {
                 // TODO: route to dmac/vif/gif/timers/intc/gs.
-                eprintln!("[mem] unhandled {N}-byte hardware write at 0x{p:08X} = {v:02X?}");
+                log_unhandled(format_args!("{N}-byte hardware write at 0x{p:08X} = {v:02X?}"));
             }
         }
     }
