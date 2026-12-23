@@ -366,10 +366,12 @@ impl ApplicationHandler<Wake> for App {
                     };
                     let ctx = GpuContext { device: gpu.device.clone(), queue: gpu.queue.clone() };
                     let proxy = self.proxy.clone();
-                    if let Err(e) = std::thread::Builder::new().name("game".into()).spawn(move || {
-                        let result = game(Box::new(hook), sender, ctx).map_err(|e| format!("{e:#}"));
-                        let _ = proxy.send_event(Wake::Exited(result));
-                    }) {
+                    if let Err(e) =
+                        std::thread::Builder::new().name(crate::crash::GAME_THREAD.into()).spawn(move || {
+                            let result = game(Box::new(hook), sender, ctx).map_err(|e| format!("{e:#}"));
+                            let _ = proxy.send_event(Wake::Exited(result));
+                        })
+                    {
                         self.outcome = Err(anyhow!(e).context("starting the game thread"));
                         event_loop.exit();
                         return;

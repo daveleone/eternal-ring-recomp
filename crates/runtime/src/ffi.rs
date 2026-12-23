@@ -13,6 +13,7 @@ use crate::ctx::{COP0_STATUS, U128, reg};
 use crate::intc::HANDLER_STACK;
 use crate::mem::Memory;
 use crate::{Ctx, FuncEntry, HookEntry, Runtime, fibers};
+use std::sync::OnceLock;
 
 /// # Safety
 /// `ctx` must be the live context created by [`Runtime::run`].
@@ -321,11 +322,22 @@ pub struct GameCodeInfo {
 /// `gamecode_init`, the one symbol a gamecode library exports.
 pub type GameCodeInit = unsafe extern "C" fn(*const RtApi) -> *const GameCodeInfo;
 
+static FATAL_HANDLER: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Has `handler` called with the message before a fatal error ends the
+/// process. Only the first one set counts.
+pub fn set_fatal_handler(handler: fn(&str)) {
+    let _ = FATAL_HANDLER.set(handler);
+}
+
 /// Stop the game with a message. Panicking is not an option here: these
 /// functions are called from C, and a panic cannot unwind through C frames
 /// (it aborts with a confusing second message).
 fn fatal(msg: std::fmt::Arguments) -> ! {
     eprintln!("eternal-ring: stopped: {msg}");
+    if let Some(handler) = FATAL_HANDLER.get() {
+        handler(&msg.to_string());
+    }
     std::process::exit(2);
 }
 
