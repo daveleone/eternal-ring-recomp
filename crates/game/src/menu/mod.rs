@@ -871,6 +871,22 @@ mod tests {
     }
 
     #[test]
+    fn turning_the_gamepad_off_dims_its_settings() {
+        let cfg = test_config();
+        let mut menu = test_menu(cfg.clone());
+        menu.open();
+        menu.set_tab(Tab::Controls);
+        assert!(!is_dimmed(RowKind::StickDeadzone, &cfg.snapshot()));
+        menu.selected = CONTROLS_ROWS.iter().position(|&r| r == RowKind::Gamepad).unwrap();
+        menu.handle_key(KeyCode::Enter);
+        assert!(!cfg.snapshot().controls.gamepad);
+        for row in [RowKind::StickSensitivity, RowKind::StickDeadzone, RowKind::Rumble, RowKind::Pad(0)] {
+            assert!(is_dimmed(row, &cfg.snapshot()));
+        }
+        assert!(!is_dimmed(RowKind::Gamepad, &cfg.snapshot()));
+    }
+
+    #[test]
     fn rumble_toggles_from_the_controls_tab_and_resets_on() {
         let cfg = test_config();
         let mut menu = test_menu(cfg.clone());
