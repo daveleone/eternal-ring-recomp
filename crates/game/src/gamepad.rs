@@ -1,11 +1,12 @@
 //! Gamepads, read through gilrs on a thread of their own. The last one used
-//! drives the controller. With modern controls its sticks also walk and
-//! look around (see `controls`), as the settings tune them, and it rumbles
-//! as the game drives the DualShock 2's motors.
+//! drives the controller; other devices Windows lists as game controllers
+//! (wheels, pedals, virtual joysticks) are left alone. With modern controls
+//! its sticks also walk and look around (see `controls`), as the settings tune
+//! them, and it rumbles as the game drives the DualShock 2's motors.
 
 use crate::config::{ControlsConfig, SharedConfig};
 use gilrs::ff::{self, BaseEffect, BaseEffectType, Effect, EffectBuilder};
-use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
+use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs, MappingSource};
 use runtime::player::Steering;
 use runtime::prompts::ActiveInput;
 use runtime::sif::pad::{self, Input, Motors, State, button};
@@ -15,6 +16,9 @@ use std::time::Duration;
 
 /// Radians per second with the right stick all the way at sensitivity 1: (yaw, pitch).
 const LOOK_SPEED: (f32, f32) = (3.0, 2.0);
+/// How far a stick must go for its gamepad to take over: more than one that
+/// drifts or rests off its middle.
+const WAKE: f32 = 0.5;
 /// How soon a change of settings reaches a stick held still.
 const POLL: Duration = Duration::from_millis(250);
 /// How soon the motors follow the game on a gamepad that can rumble.
@@ -50,6 +54,15 @@ pub struct Gamepads {
     pub menu_input: Arc<Input>,
     pub steering: Arc<Steering>,
     pub rumble: Arc<Rumble>,
+}
+
+impl Gamepads {
+    /// Lets go of everything the gamepad held.
+    fn release(&self) {
+        self.input.set(State::default());
+        self.menu_input.set(State::default());
+        self.steering.stop();
+    }
 }
 
 /// The motors as the game sets them, and what keeps the gamepad still anyway.
@@ -150,7 +163,7 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) 
         }
     };
     for (_, gamepad) in gilrs.gamepads() {
-        eprintln!("[pad] gamepad: {}", gamepad.name());
+        announce("gamepad", gamepad);
     }
     let mut active = None;
     let mut vibration = Vibration::default();
@@ -158,27 +171,40 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) 
     loop {
         let rumbling = controls.rumble && active.is_some_and(|id| can_rumble(&gilrs, id));
         let wait = if rumbling || vibration.is_playing() { RUMBLE_POLL } else { POLL };
-        if let Some(Event { id, event, .. }) = gilrs.next_event_blocking(Some(wait)) {
+        let event = gilrs.next_event_blocking(Some(wait));
+        if config.generation() != generation {
+            (generation, controls) = (config.generation(), config.snapshot().controls);
+        }
+        if let Some(Event { id, event, .. }) = event {
             match event {
-                EventType::Connected => eprintln!("[pad] gamepad connected: {}", gilrs.gamepad(id).name()),
+                EventType::Connected => announce("gamepad connected", gilrs.gamepad(id)),
                 EventType::Disconnected => {
                     eprintln!("[pad] gamepad disconnected: {}", gilrs.gamepad(id).name());
                     if active == Some(id) {
                         active = None;
-                        input.set(State::default());
-                        menu_input.set(State::default());
-                        steering.stop();
+                        gamepads.release();
                     }
                 }
-                _ => active = Some(id),
+                _ if active != Some(id) => {
+                    let gamepad = gilrs.gamepad(id);
+                    let picked_up = match event {
+                        EventType::ButtonPressed(..) => true,
+                        EventType::AxisChanged(..) => pushed(sticks(gamepad)),
+                        _ => false,
+                    };
+                    if controls.gamepad && picked_up && is_gamepad(gamepad) {
+                        active = Some(id);
+                    }
+                }
+                _ => {}
             }
         }
-        if config.generation() != generation {
-            (generation, controls) = (config.generation(), config.snapshot().controls);
+        if !controls.gamepad && active.take().is_some() {
+            gamepads.release();
         }
         if let Some(id) = active {
             let gamepad = gilrs.gamepad(id);
-            let mut pad_state = state(gamepad);
+            let mut pad_state = state(gamepad, controls.stick_deadzone);
             // Physical navigation remains stable while bindings are being changed.
             menu_input.set(pad_state);
             pad_state.buttons = controls
@@ -197,6 +223,25 @@ fn poll(gamepads: &Gamepads, config: &SharedConfig, active_input: &ActiveInput) 
         vibration.play(&mut gilrs, target);
         rumble.set_playing(vibration.is_playing());
     }
+}
+
+fn announce(what: &str, gamepad: Gamepad) {
+    let ignored = if is_gamepad(gamepad) { "" } else { " (ignored: its layout is unknown)" };
+    eprintln!("[pad] {what}: {}{ignored}", gamepad.name());
+}
+
+/// Whether what gilrs calls its sticks and buttons are really those. Windows
+/// also lists wheels, pedals and virtual joysticks, whose axes gilrs numbers
+/// as sticks unless it knows the device; one resting at its end would be a
+/// stick held all the way.
+fn is_gamepad(gamepad: Gamepad) -> bool {
+    // gilrs gives a nil UUID to those Windows itself maps as gamepads.
+    !cfg!(windows) || gamepad.mapping_source() == MappingSource::SdlMappings || gamepad.uuid() == [0; 16]
+}
+
+/// Whether either stick is far enough out to be the player's doing.
+fn pushed(sticks: [(f32, f32); 2]) -> bool {
+    sticks.iter().any(|&(x, y)| x.hypot(y) >= WAKE)
 }
 
 fn can_rumble(gilrs: &Gilrs, id: GamepadId) -> bool {
@@ -253,9 +298,7 @@ fn magnitudes(motors: Motors) -> (u16, u16) {
 
 /// Left stick walks, right stick looks. Returns true when either stick is outside the deadzone.
 fn steer(steering: &Steering, gamepad: Gamepad, controls: &ControlsConfig) -> bool {
-    let stick = |x, y| deadzone(gamepad.value(x), gamepad.value(y), controls.stick_deadzone);
-    let (right, forward) = stick(Axis::LeftStickX, Axis::LeftStickY);
-    let right_stick = stick(Axis::RightStickX, Axis::RightStickY);
+    let [(right, forward), right_stick] = sticks(gamepad).map(|(x, y)| deadzone(x, y, controls.stick_deadzone));
     let moved = right != 0.0 || forward != 0.0 || right_stick.0 != 0.0 || right_stick.1 != 0.0;
     if !controls.modern {
         steering.stop();
@@ -285,12 +328,23 @@ fn look_rate((x, y): (f32, f32), controls: &ControlsConfig) -> (f32, f32) {
     (x * speed * LOOK_SPEED.0, pitch * speed * LOOK_SPEED.1)
 }
 
-fn state(gamepad: Gamepad) -> State {
+/// Left and right.
+fn sticks(gamepad: Gamepad) -> [(f32, f32); 2] {
+    [(Axis::LeftStickX, Axis::LeftStickY), (Axis::RightStickX, Axis::RightStickY)]
+        .map(|(x, y)| (gamepad.value(x), gamepad.value(y)))
+}
+
+fn state(gamepad: Gamepad, dead: f32) -> State {
     let buttons = BUTTONS.iter().filter(|(b, _)| gamepad.is_pressed(*b)).fold(0, |all, (_, bit)| all | bit);
+    State { buttons, sticks: pad_sticks(sticks(gamepad), dead) }
+}
+
+/// As the DualShock 2 sends them. The game's menus scroll with the left
+/// stick, so one that drifts must read as centred there too.
+fn pad_sticks(sticks: [(f32, f32); 2], dead: f32) -> [u8; 4] {
+    let [left, right] = sticks.map(|(x, y)| deadzone(x, y, dead));
     // gilrs has up positive; the PS2 has it at 0.
-    let x = |axis| stick(gamepad.value(axis));
-    let y = |axis| stick(-gamepad.value(axis));
-    State { buttons, sticks: [x(Axis::RightStickX), y(Axis::RightStickY), x(Axis::LeftStickX), y(Axis::LeftStickY)] }
+    [stick(right.0), stick(-right.1), stick(left.0), stick(-left.1)]
 }
 
 fn stick(value: f32) -> u8 {
@@ -304,6 +358,18 @@ mod tests {
     #[test]
     fn sticks_centre_on_0x80() {
         assert_eq!([stick(-1.0), stick(0.0), stick(1.0), stick(2.0)], [0, 0x80, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn a_drifting_stick_reads_as_centred() {
+        assert_eq!(pad_sticks([(0.1, -0.15), (-0.19, 0.0)], 0.2), [0x80; 4]);
+        assert_eq!(pad_sticks([(0.0, 1.0), (1.0, 0.0)], 0.2), [0xFF, 0x80, 0x80, 0]);
+    }
+
+    #[test]
+    fn a_stick_must_be_pushed_to_pick_a_gamepad() {
+        assert!(!pushed([(0.3, -0.3), (0.0, 0.0)]), "drifting");
+        assert!(pushed([(0.0, 0.0), (0.0, -0.6)]));
     }
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {

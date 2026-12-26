@@ -433,6 +433,8 @@ impl<'de> Deserialize<'de> for KeyBindings {
 pub struct ControlsConfig {
     pub modern: bool,
     pub button_prompts: PromptStyle,
+    /// Off: gamepads are ignored.
+    pub gamepad: bool,
     #[serde(serialize_with = "short_f32")]
     pub mouse_sensitivity: f32,
     pub invert_mouse_y: bool,
@@ -452,6 +454,7 @@ impl Default for ControlsConfig {
         ControlsConfig {
             modern: true,
             button_prompts: PromptStyle::Auto,
+            gamepad: true,
             mouse_sensitivity: 1.0,
             invert_mouse_y: false,
             stick_sensitivity: 1.0,

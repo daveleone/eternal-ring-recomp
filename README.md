@@ -68,7 +68,7 @@ eternal-ring-setup --iso path/to/game.iso --out <output-dir> [--compiler <path>]
 
 ## Controls
 
-Any gamepad supported by [gilrs](https://crates.io/crates/gilrs) works as a DualShock 2 in port 1, including rumble (toggleable in Options). Prompt icons switch automatically between Keyboard & Mouse and PlayStation buttons based on whichever device you used last.
+Any gamepad supported by [gilrs](https://crates.io/crates/gilrs) works as a DualShock 2 in port 1, including rumble (toggleable in Options). On Windows, controllers whose layout is unknown (wheels, pedals, virtual joysticks) are ignored; a mapping in the `SDL_GAMECONTROLLERCONFIG` environment variable makes one work. If a controller still moves you on its own, turn **Gamepad** off in Options. Prompt icons switch automatically between Keyboard & Mouse and PlayStation buttons based on whichever device you used last.
 
 In **Modern** mode (default), WASD or the left stick moves and strafes, and the mouse or right stick looks around. Click the window during gameplay to capture the mouse. Keys bind by physical position so non-QWERTY layouts keep the same shape:
 
@@ -98,7 +98,7 @@ In **Modern** mode (default), WASD or the left stick moves and strafes, and the 
 <summary><strong>What's in the PC Options menu</strong></summary>
 
 - **Display:** Window mode, window resolution, aspect ratio (`Auto`, `16:9`, `16:10`, `21:9`, `4:3`), widescreen HUD (`Anchored`, `4:3 Safe`, `Stretched`), field of view (`75%–135%`), internal scale (`1×–4×`), anti-aliasing (`Off`, `FXAA`, `MSAA 4×`, `MSAA 4× + FXAA`), anisotropic filtering (`Off`–`16×`), custom textures toggle (rescans on enable), scaling filter, VSync, frame rate limit (`60`–`240` / `Uncapped`), FPS counter, reset defaults, Quit to Desktop.
-- **Controls:** Control scheme (`Modern` / `Classic`), button prompts (`Auto`, `KB & Mouse`, `Controller`), mouse & stick sensitivity, invert Y (mouse and stick separately), stick deadzone, rumble, full keyboard/mouse & gamepad button remapping.
+- **Controls:** Control scheme (`Modern` / `Classic`), button prompts (`Auto`, `KB & Mouse`, `Controller`), mouse & stick sensitivity, invert Y (mouse and stick separately), gamepad on/off, stick deadzone, rumble, full keyboard/mouse & gamepad button remapping.
 - **Audio:** Master volume, mute when unfocused, output device selection, reset defaults.
 
 Settings live in `settings.toml` next to the game (or wherever `ER_CONFIG` points). Any `ER_*` environment variables apply to a single run only and will not overwrite `settings.toml`. A value that cannot be read falls back to its default without touching the others, and the file as it was is kept in `settings.toml.bak` (except for an unknown key name in the bindings, which is only logged).

@@ -50,6 +50,7 @@ pub(super) enum RowKind {
     StickSensitivity,
     InvertStickY,
     StickDeadzone,
+    Gamepad,
     Rumble,
     Bind(Action),
     ResetControls,
@@ -86,6 +87,7 @@ pub(super) const CONTROLS_ROWS: &[RowKind] = &[
     RowKind::ButtonPrompts,
     RowKind::MouseSensitivity,
     RowKind::InvertMouseY,
+    RowKind::Gamepad,
     RowKind::StickSensitivity,
     RowKind::InvertStickY,
     RowKind::StickDeadzone,
@@ -148,12 +150,9 @@ pub(super) fn is_dimmed(row: RowKind, cfg: &Config) -> bool {
     match row {
         RowKind::WindowResolution => cfg.display.fullscreen,
         RowKind::HudAspect => cfg.display.aspect == AspectPreset::Ratio4x3,
-        RowKind::MouseSensitivity
-        | RowKind::InvertMouseY
-        | RowKind::StickSensitivity
-        | RowKind::InvertStickY
-        | RowKind::StickDeadzone
-        | RowKind::Bind(_) => !cfg.controls.modern,
+        RowKind::MouseSensitivity | RowKind::InvertMouseY | RowKind::Bind(_) => !cfg.controls.modern,
+        RowKind::StickSensitivity | RowKind::InvertStickY => !cfg.controls.modern || !cfg.controls.gamepad,
+        RowKind::StickDeadzone | RowKind::Rumble | RowKind::Pad(_) => !cfg.controls.gamepad,
         _ => false,
     }
 }
@@ -266,6 +265,7 @@ pub(super) fn row_label(row: RowKind) -> &'static str {
         RowKind::StickSensitivity => "Right Stick Sensitivity",
         RowKind::InvertStickY => "Invert Right Stick Y",
         RowKind::StickDeadzone => "Stick Deadzone",
+        RowKind::Gamepad => "Gamepad",
         RowKind::Rumble => "Rumble",
         RowKind::Bind(action) => action.label(),
         RowKind::ResetControls => "Reset Controls Defaults",
@@ -316,6 +316,7 @@ pub(super) fn row_widget(row: RowKind, cfg: &Config) -> ValueWidget {
         RowKind::ButtonPrompts => ValueWidget::Stepper(cfg.controls.button_prompts.label().into()),
         RowKind::InvertMouseY => ValueWidget::OnOff(cfg.controls.invert_mouse_y),
         RowKind::InvertStickY => ValueWidget::OnOff(cfg.controls.invert_stick_y),
+        RowKind::Gamepad => ValueWidget::OnOff(cfg.controls.gamepad),
         RowKind::Rumble => ValueWidget::OnOff(cfg.controls.rumble),
         RowKind::Bind(action) => ValueWidget::Input(cfg.controls.bindings.get(action), action),
         RowKind::ResetControls => ValueWidget::Action("Confirm"),
@@ -446,6 +447,10 @@ pub(super) fn row_description(row: RowKind, cfg: &Config) -> (String, &'static s
         RowKind::StickDeadzone => {
             (format!("[{:.0}%]", cfg.controls.stick_deadzone * 100.0), "Ignores small stick deflections near center.")
         }
+        RowKind::Gamepad => (
+            if cfg.controls.gamepad { "[ON]".into() } else { "[OFF]".into() },
+            "Turn off if a controller moves you on its own.",
+        ),
         RowKind::Rumble => {
             (if cfg.controls.rumble { "[ON]".into() } else { "[OFF]".into() }, "Lets the game vibrate your gamepad.")
         }
@@ -508,6 +513,7 @@ pub(super) fn toggle(row: RowKind) -> Option<Toggle> {
         RowKind::ShowFps => |c| &mut c.display.show_fps,
         RowKind::InvertMouseY => |c| &mut c.controls.invert_mouse_y,
         RowKind::InvertStickY => |c| &mut c.controls.invert_stick_y,
+        RowKind::Gamepad => |c| &mut c.controls.gamepad,
         RowKind::Rumble => |c| &mut c.controls.rumble,
         RowKind::MuteInBackground => |c| &mut c.audio.mute_in_background,
         _ => return None,
